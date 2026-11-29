@@ -63,7 +63,10 @@ announced and not yet started:
 5. **Worth it**: the day is simulated twice with the planner's own walk, from the charge the
    planner would arrange, with and without the candidate hours. Useful energy is the free energy
    the battery takes **less any sunshine it pushes out**. An hour is added only while it brings at
-   least 5 kWh (about half of what an hour can). Ties go to later slots.
+   least 5 kWh (about half of what an hour can). From 5.150.0 the hours are **chosen** by that
+   figure plus the house's own load in them, which the grid serves for nothing, so an hour over
+   the Sunday wash or the roast (see the Sunday routine settings) beats an equal one over an empty
+   kitchen. Whether to book at all is still the battery's figure alone. Ties go to later slots.
 6. **No forecast** for the day: only the must-spend hours, latest slots first.
 
 With the plugin's flat-sun test fixture and a 23 kWh house, that books two hours on a Sunday of

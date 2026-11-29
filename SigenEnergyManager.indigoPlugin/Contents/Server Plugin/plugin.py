@@ -108,8 +108,9 @@
 #              Claude Fable 5.2 (5.148.0 - a grid-only day priced half hour by half hour; /api/status flux block)
 #              Claude Fable 5.2 (5.148.1 - older days priced from the prices Octopus published for them)
 #              Claude Opus 5.5 (5.149.0 - a running record of what the house's energy cost)
-# Date:        28-11-2026 13:35 GMT
-# Version:     5.149.0
+#              Claude Opus 5.5 (5.150.0 - the Sunday wash and roast in the plan and the free-hour booking)
+# Date:        29-11-2026 11:20 GMT
+# Version:     5.150.0
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of
@@ -695,6 +696,17 @@ SHAPED_WEEKDAYS                 = tuple(sorted(wd for g in DAY_SHAPE_GROUPS for 
 # (tuefri, monday, saturday, sunday).
 _NEED_SCALE_INDEX               = {0: 1, 1: 0, 2: 0, 3: 0, 4: 0, 5: 2, 6: 3}
 DAY_SHAPE_MIN_DAYS              = 6       # whole, covered days of that weekday before its shape is used
+# 5.150.0 (CliveS, 29-Nov-2026): the Sunday routine the planner allows for, as
+# (name, hours pref, kWh pref, default hours, default kWh). "washing and tumble drier
+# is usually done in the morning and the roast dinner between 13:30/14:00 to
+# 15:30/16:00". Measured from the half-hourly records: the two laundry Sundays
+# (8 and 15 Nov) drew 3 to 4 kWh over a weekday between 10:30 and 1pm, and the roast
+# 1.5 to 3 kWh between 13:30 and 4pm. Settings in Configure; blank hours switch one off.
+WEEKLY_ROUTINE_PREFS = (
+    ("the washing and drying", "sundayLaundryHours", "sundayLaundryKwh", "09:00-12:00", "3.5"),
+    ("the roast",              "sundayRoastHours",   "sundayRoastKwh",   "13:30-16:00", "2.0"),
+)
+WEEKLY_ROUTINE_WEEKDAY = 6               # Sunday
 _WEEKDAY_NAMES = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
                   "Saturday", "Sunday")
 STORM_WATCH_INTERVAL = 7200  # 2 hours
@@ -7092,7 +7104,8 @@ class Plugin(indigo.PluginBase):
         try:
             house = _flux_strategy.HalfHourProfile(
                 self.store.get("consumption_profile", []), tz,
-                day_slots=self._day_profiles() or None)
+                day_slots=self._day_profiles() or None,
+                routine=self._weekly_routine())
         except (ValueError, TypeError):
             house = None
         soc = (self.latest_inverter_data or {}).get("batterySoc")
@@ -10229,6 +10242,34 @@ class Plugin(indigo.PluginBase):
             except Exception as exc:                                # noqa: BLE001
                 # The five-minute save carries it; at worst a restart repeats the line.
                 self.logger.debug(f"[Profile] day-pattern note not saved yet: {exc}")
+
+    def _weekly_routine(self):
+        """The Sunday habits the Flux planner and the booking allow for. 5.150.0.
+
+        A tuple of flux_strategy.RoutineLoad, () while the house is empty (the
+        habits belong to people at home, as the day shapes do). A setting that
+        cannot be read is left out with one warning per value, not once a tick.
+        """
+        if self.store.get("away_active"):
+            return ()
+        warned = self.store.setdefault("routine_warned", [])
+        out = []
+        for name, hours_key, kwh_key, d_hours, d_kwh in WEEKLY_ROUTINE_PREFS:
+            span = self.pluginPrefs.get(hours_key, d_hours)
+            kwh  = self.pluginPrefs.get(kwh_key, d_kwh)
+            try:
+                habit = _flux_strategy.routine_from_settings(
+                    WEEKLY_ROUTINE_WEEKDAY, span, kwh, name)
+            except ValueError as exc:
+                key = f"{hours_key}={span}|{kwh_key}={kwh}"
+                if key not in warned:
+                    warned.append(key)
+                    log(f"[Profile] The Sunday setting for {name} is not used: {exc}. "
+                        f"Correct it in Configure.", level="WARNING")
+                continue
+            if habit is not None:
+                out.append(habit)
+        return tuple(out)
 
     def _day_profiles(self, levels=None):
         """{weekday: 48 kWh figures} for the days with their own pattern, or {}.
@@ -16700,7 +16741,8 @@ class Plugin(indigo.PluginBase):
         try:
             house = _flux_strategy.HalfHourProfile(
                 self.store.get("consumption_profile", []), tz,
-                day_slots=self._day_profiles() or None)
+                day_slots=self._day_profiles() or None,
+                routine=self._weekly_routine())
         except (ValueError, TypeError) as exc:
             self.logger.debug(f"[Flux] no usable consumption profile: {exc}")
 
@@ -18248,6 +18290,16 @@ class Plugin(indigo.PluginBase):
                     errors["batteryCapacityKwh"] = "Enter the battery capacity in kWh (1-1000, e.g. 35.04)."
             except ValueError:
                 errors["batteryCapacityKwh"] = "Enter a number (kWh, e.g. 35.04)."
+        # 5.150.0: the Sunday routine. Blank hours, blank energy or 0 switch one off.
+        for _name, hours_key, kwh_key, _dh, _dk in WEEKLY_ROUTINE_PREFS:
+            try:
+                _flux_strategy.routine_from_settings(
+                    WEEKLY_ROUTINE_WEEKDAY, values_dict.get(hours_key, ""),
+                    values_dict.get(kwh_key, ""))
+            except ValueError as exc:
+                text = str(exc)
+                field_id = kwh_key if text.startswith("the energy") else hours_key
+                errors[field_id] = text[0].upper() + text[1:] + "."
         if errors:
             return (False, values_dict, errors)
         return (True, values_dict)

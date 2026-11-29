@@ -79,6 +79,17 @@ Needed for the plugin to know your tariff and prices, and for the costs. You can
 
 Leave the four daily figures alone unless you want to override them. The plugin measures what the house really uses, half hour by half hour, and works them out for itself. A figure you set more than 1 kWh away from its starting value is taken as you meaning it, and the plugin then uses your figure for that day.
 
+## SUNDAY ROUTINE
+
+| Setting | What it does |
+|---|---|
+| **Washing and drying (hours)** | When the Sunday wash and tumble dryer usually run, as `09:00-12:00`, on the hour or half hour. 9am to midday to start with. Clear it to switch this off. |
+| **Energy the washing and drying adds (kWh)** | What the wash and dry use on top of an ordinary morning. 3.5 to start with. |
+| **Roast dinner (hours)** | When the Sunday oven is on. 1:30pm to 4pm to start with. |
+| **Energy the roast adds (kWh)** | What the roast uses on top of an ordinary afternoon. 2 to start with. |
+
+The 2am charge buys for these as well as the normal day, and a booked Happy Hour prefers the hours they fall in. [What your house uses](daily-plan.md#your-sunday-routine) explains how they are used.
+
 ## AWAY MODE
 
 | Setting | What it does |

@@ -78,7 +78,10 @@ def _mk(pv_kwh=8.0, day=SUNDAY, prefs=None, book_result=None):
     p.pluginPrefs = {"happyHourAutoBook": True, "happyHourImport": True,
                      "inverterMaxKw": "10", "batteryCapacityKwh": "35.04",
                      "fluxReservePct": "20", "happyHourTokensRequired": "2",
-                     "batteryHealthCutoff": "1.0"}
+                     "batteryHealthCutoff": "1.0",
+                     # 5.150.0: these cases are about booking, not the Sunday
+                     # routine, which test_sunday_routine.py covers.
+                     "sundayLaundryHours": "", "sundayRoastHours": ""}
     p.pluginPrefs.update(prefs or {})
     p.store = {
         "consumption_profile": [23.0 / 48.0] * 48,

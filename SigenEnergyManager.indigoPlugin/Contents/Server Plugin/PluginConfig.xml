@@ -187,6 +187,26 @@
         <Label>Leave these alone unless you want to override them. The plugin measures what the house actually gets through, half hour by half hour, over a rolling nine weeks, and works the four figures out for itself. Monday, Saturday and Sunday get their own because they are rarely like the rest of the week: measured here, Saturday runs about 2.6 kWh above Sunday and Monday about 1.3 kWh above Tuesday to Friday. A value more than 1 kWh from the default is read as you meaning it, and auto-calibration then leaves that day alone.</Label>
     </Field>
 
+    <Field id="separator_routine" type="separator"/>
+    <Field id="label_routine" type="label">
+        <Label>SUNDAY ROUTINE</Label>
+    </Field>
+    <Field id="sundayLaundryHours" type="textfield" defaultValue="09:00-12:00">
+        <Label>Washing and drying (hours, e.g. 09:00-12:00):</Label>
+    </Field>
+    <Field id="sundayLaundryKwh" type="textfield" defaultValue="3.5">
+        <Label>Energy the washing and drying adds (kWh):</Label>
+    </Field>
+    <Field id="sundayRoastHours" type="textfield" defaultValue="13:30-16:00">
+        <Label>Roast dinner (hours, e.g. 13:30-16:00):</Label>
+    </Field>
+    <Field id="sundayRoastKwh" type="textfield" defaultValue="2.0">
+        <Label>Energy the roast adds (kWh):</Label>
+    </Field>
+    <Field id="label_routine_info" type="label" fontSize="small">
+        <Label>The house's Sunday habits, so the plan does not have to guess them from an average. The 2am charge buys enough for the washing in the morning and the roast in the afternoon as well as the normal day, so a free Happy Hour still fills the battery. When the plugin books a Happy Hour it prefers the hours these fall in, because everything the house uses then is free too. Times are on the hour or half hour; the energy is what each adds on top of an ordinary day. Clear the hours to switch one off.</Label>
+    </Field>
+
     <Field id="separator_away" type="separator"/>
     <Field id="label_away" type="label">
         <Label>AWAY MODE (empty house)</Label>

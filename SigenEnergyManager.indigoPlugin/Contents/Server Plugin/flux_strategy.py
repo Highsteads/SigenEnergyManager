@@ -16,7 +16,21 @@
 #              2.16: Claude Opus 5.5, 02-11-2026 (the night charge keeps a 4 kWh margin)
 #              2.17: Claude Opus 5.5, 03-11-2026 (a late charge is not one that will not fit)
 #              2.18: Claude Opus 5.5, 03-11-2026 (the peak sale keeps a margin for the night)
-# Version:     2.19
+#              2.20: Claude Opus 5.5, 29-11-2026 (the household's weekly routine)
+# Version:     2.20
+#
+# v2.20 (SigenEnergyManager 5.150.0, CliveS 29-11-2026): THE HOUSEHOLD'S WEEKLY ROUTINE.
+# "washing and tumble drier is usually done in the morning and the roast dinner between
+# 13:30/14:00 to 15:30/16:00". The learned Sunday curve averages 17 Sundays, so a wash
+# done on some of them is spread thin: on 29-Nov the 2am charge stopped at 84% for a
+# 12-1pm free hour, and a morning wash would have left the battery at about 54% at
+# midday, more than one free hour at the 10 kW charge limit can put back. A
+# RoutineLoad names a weekday, a half-hour-aligned span and the extra kWh it brings;
+# HalfHourProfile then never plans that span below the blended curve plus that extra.
+# A floor rather than an addition, so a span the learned curve already carries (the
+# roast mostly is) is not counted twice. WalkResult.free_house_kwh is the house load
+# a free-import window serves, so the booking can tell a free hour over the roast
+# from one over an empty kitchen.
 #
 # v2.19 (SigenEnergyManager 5.145.0, CliveS 06-11-2026): A DULL DAY FILLS THE BATTERY.
 # "if the solar for the day is less than 10kw fill the battery full between 2-5am".
@@ -573,6 +587,85 @@ def _profile_slots(slots, scale, what):
     return tuple(out)
 
 
+@dataclass(frozen=True)
+class RoutineLoad:
+    """A household habit the learned curves cannot be trusted to carry. v2.20.
+
+    `weekday` is a Python weekday (Mon=0 .. Sun=6); `start` and `end` are local
+    wall times on the half hour, start before end, on the same day; `kwh` is the
+    energy the habit adds on top of an ordinary day across the whole span.
+    """
+    weekday: int
+    start:   time
+    end:     time
+    kwh:     float
+    name:    str = ""
+
+    @property
+    def hours(self):
+        return ((self.end.hour * 60 + self.end.minute)
+                - (self.start.hour * 60 + self.start.minute)) / 60.0
+
+    def usable(self):
+        """True when every field is something the profile can apply."""
+        try:
+            return (0 <= int(self.weekday) <= 6
+                    and self.start.minute in (0, 30) and self.end.minute in (0, 30)
+                    and self.start.second == 0 and self.end.second == 0
+                    and self.hours > 0
+                    and isinstance(self.kwh, (int, float)) and not isinstance(self.kwh, bool)
+                    and math.isfinite(float(self.kwh)) and float(self.kwh) > 0)
+        except (TypeError, ValueError, AttributeError):
+            return False
+
+    def covers(self, local):
+        """True when the LOCAL instant `local` falls inside this habit."""
+        return (local.weekday() == int(self.weekday)
+                and self.start <= local.time().replace(tzinfo=None) < self.end)
+
+
+_SPAN_RE = re.compile(r"^\s*(\d{1,2})[:.](\d{2})\s*(?:-|to)\s*(\d{1,2})[:.](\d{2})\s*$",
+                      re.IGNORECASE)
+
+
+def routine_from_settings(weekday, span_text, kwh_text, name=""):
+    """A RoutineLoad from two settings fields, None when switched off. v2.20.
+
+    `span_text` is "HH:MM-HH:MM" in local time ("09:00-12:00", "13:30 to 16:00"),
+    on the half hour, start before end; blank switches the habit off. `kwh_text`
+    is the extra energy across the span; blank or 0 also switches it off. Anything
+    else raises ValueError with a sentence saying what is wrong.
+    """
+    span = str(span_text if span_text is not None else "").strip()
+    if not span:
+        return None
+    raw = str(kwh_text if kwh_text is not None else "").strip()
+    if not raw:
+        return None
+    try:
+        kwh = float(raw)
+    except ValueError:
+        raise ValueError(f"the energy '{raw}' is not a number of kWh") from None
+    if not math.isfinite(kwh) or kwh < 0 or kwh > 30:
+        raise ValueError(f"the energy '{raw}' should be between 0 and 30 kWh")
+    if kwh == 0:
+        return None
+    m = _SPAN_RE.match(span)
+    if not m:
+        raise ValueError(f"the hours '{span}' should look like 09:00-12:00")
+    h1, m1, h2, m2 = (int(x) for x in m.groups())
+    if not (0 <= h1 <= 23 and 0 <= h2 <= 23 and m1 in (0, 30) and m2 in (0, 30)):
+        raise ValueError(f"the hours '{span}' must start and end on the hour or "
+                         f"half hour, within the day")
+    start, end = time(h1, m1), time(h2, m2)
+    if end <= start:
+        raise ValueError(f"the hours '{span}' must end after they start, on the same day")
+    habit = RoutineLoad(weekday=int(weekday), start=start, end=end, kwh=kwh, name=name)
+    if not habit.usable():
+        raise ValueError(f"the hours '{span}' cannot be used")
+    return habit
+
+
 class HalfHourProfile:
     """48 half-hourly kWh figures, indexed by LOCAL half-hour.
 
@@ -582,9 +675,14 @@ class HalfHourProfile:
     Sunday's roast in the afternoon, where the blended curve spreads both through
     the day. Chosen per instant, so a walk from Friday night into Saturday changes
     curve at midnight. Left out, every day uses `slots`, exactly as before.
+
+    `routine` (v2.20) is a sequence of RoutineLoad. Inside one, a half-hour is
+    planned at no less than the blended curve plus the habit's own rate. A floor,
+    not an addition: where the learned day curve already carries the habit, it
+    stands. Unusable entries are dropped, as a bad day curve is.
     """
 
-    def __init__(self, slots, tz, scale=1.0, day_slots=None):
+    def __init__(self, slots, tz, scale=1.0, day_slots=None, routine=None):
         if tz is None:
             raise ValueError("a local timezone is required")
         self.slots = _profile_slots(slots, scale, "consumption profile")
@@ -599,13 +697,19 @@ class HalfHourProfile:
                     self.day_slots[wd] = _profile_slots(day, scale, f"weekday {wd} profile")
             except (TypeError, ValueError):
                 continue
+        self.routine = tuple(r for r in (routine or ())
+                             if isinstance(r, RoutineLoad) and r.usable())
         self.tz = tz
 
     def _rate_kwh_per_hour(self, instant):
         local = instant.astimezone(self.tz)
         idx   = (local.hour * 2) + (1 if local.minute >= 30 else 0)
         slots = self.day_slots.get(local.weekday(), self.slots)
-        return slots[idx] * 2.0           # a half-hour figure is kWh per half hour
+        rate  = slots[idx] * 2.0          # a half-hour figure is kWh per half hour
+        for habit in self.routine:
+            if habit.covers(local):
+                rate = max(rate, self.slots[idx] * 2.0 + float(habit.kwh) / habit.hours)
+        return rate
 
     def _next_edge(self, instant):
         """Next real half-hour; UK local boundaries align with UTC half-hours."""
@@ -1042,6 +1146,8 @@ class WalkResult:
     max_kwh:     float
     spill_kwh:   float = 0.0
     free_in_kwh: float = 0.0
+    # v2.20: house load (after the sun) a free-import window served from the grid.
+    free_house_kwh: float = 0.0
 
 
 def build_steps(inputs, a, b):
@@ -1120,6 +1226,7 @@ def walk(site, steps, start_kwh, serve_house=True, no_charge_until=None):
     unmet    = 0.0
     spill    = 0.0
     free_in  = 0.0
+    free_house = 0.0
     for cursor, hours, house, pv, event, free in steps:
         max_in  = site.charge_power_w / 1000.0 * hours
         max_out = site.discharge_power_w / 1000.0 * hours
@@ -1142,6 +1249,7 @@ def walk(site, steps, start_kwh, serve_house=True, no_charge_until=None):
 
         free_step = free > 0 and event <= 0
         if free_step:
+            free_house += max(0.0, house_rem)
             house_rem = 0.0           # the grid serves the house, for nothing
 
         if serve_house and house_rem > 0:
@@ -1187,7 +1295,7 @@ def walk(site, steps, start_kwh, serve_house=True, no_charge_until=None):
         low  = min(low, energy)
         high = max(high, energy)
     return WalkResult(end_kwh=energy, min_kwh=low, unmet_kwh=unmet, max_kwh=high,
-                      spill_kwh=spill, free_in_kwh=free_in)
+                      spill_kwh=spill, free_in_kwh=free_in, free_house_kwh=free_house)
 
 
 def run_steps(site, steps, start_kwh, serve_house=True, no_charge_until=None):

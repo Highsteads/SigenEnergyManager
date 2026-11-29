@@ -5,8 +5,11 @@
 #              in plain English. Pure: slots, tokens, a solar forecast, the house
 #              profile and the battery in; a booking plan and its messages out.
 # Author:      CliveS & Claude Opus 5.5
-# Date:        10-11-2026 (1.4, Claude Fable 5.2)
-# Version:     1.4  (SigenEnergyManager 5.145.1: the result note prices the free hour as the credit
+# Date:        10-11-2026 (1.4, Claude Fable 5.2); 29-11-2026 (1.5, Claude Opus 5.5)
+# Version:     1.5  (SigenEnergyManager 5.150.0: the hours are chosen by the battery's free
+#              energy plus the house's own load in them, so the Sunday wash and roast count;
+#              whether to book is still the battery's figure)
+#              1.4  (SigenEnergyManager 5.145.1: the result note prices the free hour as the credit
 #              ledger does, and its title is singular for one hour)
 #
 # SigenEnergyManager 5.112.0. The rules, agreed with CliveS on 22-Sep-2026:
@@ -138,6 +141,21 @@ def _free_commitments(slots, per_hour_kwh):
 
 def useful_free_kwh(site, house, pv, slots, day, tz, per_hour_kwh,
                     start_kwh=None, now=None):
+    """Free grid kWh the battery would really use; see free_energy_kwh."""
+    return free_energy_kwh(site, house, pv, slots, day, tz, per_hour_kwh,
+                           start_kwh=start_kwh, now=now)[0]
+
+
+def free_energy_kwh(site, house, pv, slots, day, tz, per_hour_kwh,
+                    start_kwh=None, now=None):
+    """(battery kWh, house kWh): what booking `slots` would bring in free. 1.5.
+
+    The first is useful_free_kwh's figure. The second is the house's own load in
+    the free hours, which the grid serves for nothing: small on an ordinary
+    Sunday, a few kWh over the wash or the roast. It decides WHICH hours to ask
+    for, never WHETHER: the tokens are held back on a bright day because the
+    battery cannot use the hour, and a busy kitchen does not change that.
+    """
     """Free grid kWh the battery would really use, if `slots` were booked.
 
     Walks the day twice from the same starting charge, with and without the free
@@ -156,7 +174,7 @@ def useful_free_kwh(site, house, pv, slots, day, tz, per_hour_kwh,
     if now is not None and now > a:
         a = now
     if b <= a:
-        return 0.0
+        return 0.0, 0.0
     booked  = fs.SimInputs(site=site, house=house, pv=pv,
                            commitments=_free_commitments(slots, per_hour_kwh))
     without = fs.SimInputs(site=site, house=house, pv=pv, commitments=())
@@ -166,7 +184,8 @@ def useful_free_kwh(site, house, pv, slots, day, tz, per_hour_kwh,
     with_r    = fs.walk(site, fs.build_steps(booked, a, b), start_kwh)
     without_r = fs.walk(site, fs.build_steps(without, a, b), start_kwh)
     pushed_out = max(0.0, with_r.spill_kwh - without_r.spill_kwh)
-    return max(0.0, with_r.free_in_kwh - pushed_out)
+    return (max(0.0, with_r.free_in_kwh - pushed_out),
+            max(0.0, with_r.free_house_kwh))
 
 
 # ================================================================
@@ -247,18 +266,25 @@ def plan_day(*, day, slots, tokens, tokens_per_hour, now, tz, site, house, pv,
         return replace(plan, outcome=HOLD_NO_FORECAST)
 
     def value(extra):
-        return round(useful_free_kwh(site, house, pv, booked + tuple(extra), day, tz,
-                                     per_hour_kwh, start_kwh=start_kwh, now=now), 2)
+        battery, home = free_energy_kwh(site, house, pv, booked + tuple(extra), day, tz,
+                                        per_hour_kwh, start_kwh=start_kwh, now=now)
+        return round(battery, 2), round(home, 2)
 
-    best = {0: ((), value(()) if booked else 0.0)}
+    best = {0: ((), value(())[0] if booked else 0.0)}
     for n in range(1, n_max + 1):
+        # 1.5: the hours are chosen by ALL the free energy, battery and house, so an
+        # hour over the Sunday wash or the roast beats an equal one over an empty
+        # kitchen; whether to book at all is still the battery's figure, below.
         # Ties go to the LATER slots: the battery has had longer to run down, and
         # the popular 11am slot (Octopus point IO Flux customers at it) is left
         # for others.
-        options = sorted(((value(combo), sum(s.start.timestamp() for s in combo), combo)
-                          for combo in combinations(candidates, n)),
-                         key=lambda o: (o[0], o[1]), reverse=True)
-        best[n] = (options[0][2], options[0][0])
+        scored = []
+        for combo in combinations(candidates, n):
+            battery, home = value(combo)
+            scored.append((round(battery + home, 2), sum(s.start.timestamp() for s in combo),
+                           combo, battery))
+        options = sorted(scored, key=lambda o: (o[0], o[1]), reverse=True)
+        best[n] = (options[0][2], options[0][3])
 
     chosen = 0
     for n in range(1, n_max + 1):

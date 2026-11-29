@@ -2,7 +2,7 @@
 
 **Runs a Sigenergy solar battery from Indigo, so the house buys as little from the grid as it can.**
 
-**Version:** 5.149.0 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
+**Version:** 5.150.0 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
 
 **[Read the full guide](https://highsteads.github.io/SigenEnergyManager/)** — setting up, how it decides what the battery does, and what to do when something goes wrong.
 
@@ -53,6 +53,8 @@ My [Dashboards plugin](https://github.com/Highsteads/Dashboards) reads this plug
 The [full guide](https://highsteads.github.io/SigenEnergyManager/) goes through each step, explains every setting, and covers what to do if something does not work.
 
 ## What's new
+
+**5.150.0 (29 November 2026)** - The plugin now knows the house's Sunday routine. Two new settings, under SUNDAY ROUTINE in Configure, say when the washing and drying and the roast dinner usually happen and roughly what each adds: 9am to midday and 3.5 kWh, and 1:30pm to 4pm and 2 kWh, to start with. On a Sunday the plan never assumes less than the normal pattern plus that energy in those hours. The 2am charge therefore buys enough for a morning wash and the roast as well as the normal day, so a free Happy Hour at midday still leaves the battery full. On 29 November it stopped at 84%, and a wash before midday would have left the battery at about 54% when the free hour began, more than one hour at the 10 kW charge limit can put back. When it books a Happy Hour the plugin now prefers the hours the routine falls in, because everything the house uses during a free hour is free too. Whether to spend tokens at all still depends only on what the battery can take.
 
 **5.149.0 (28 November 2026)** - The plugin now keeps a running record of what the house's own energy cost: grid energy at the price in force when it was used, battery energy at what charging the battery cost, and solar at nothing. It publishes two running totals in the Sigenergy variable folder, `house_energy_kwh_total` and `house_energy_cost_gbp_total`, and `battery_energy_cost_p`, what a kWh now in the battery cost. Appliance Monitor 1.13.0 uses the two totals to price a washing machine or dryer cycle at what its energy really cost, where it used to use the grid price at the end of the cycle. The record starts the first time this version runs, and the battery's contents at that moment are priced at the cheap rate of a time-of-use tariff, or the price in force on any other.
 
@@ -214,6 +216,7 @@ The [full guide](https://highsteads.github.io/SigenEnergyManager/) goes through 
 
 | Version | Released | In short |
 |---|---|---|
+| 5.150.0 | 29 November 2026 | The plan knows the Sunday wash and roast, so a free Happy Hour still fills the battery. |
 | 5.149.0 | 28 November 2026 | A running record of what the house's energy cost, for Appliance Monitor. |
 | 5.148.1 | 26 November 2026 | Older days get their grid-only price from the prices Octopus published for them. |
 | 5.148.0 | 26 November 2026 | A grid-only day is priced half hour by half hour, and the dashboards are told what Flux is doing. |

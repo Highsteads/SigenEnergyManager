@@ -37,6 +37,10 @@ Each day also gets its own pattern through the day, because the days rarely run 
 
 Until it has learnt enough, it uses the four daily figures in its settings — **Weekday**, **Monday**, **Saturday** and **Sunday daily consumption**. If you change one of them by more than 1 kWh from its starting value, the plugin takes that as you meaning it, and uses your figure for that day instead of its own.
 
+### Your Sunday routine
+
+An average of 18 Sundays spreads a wash done on some of them thinly across the morning, so the plugin also takes the house's Sunday habits from its settings: **Washing and drying**, 9am to midday adding about 3.5 kWh, and **Roast dinner**, 1:30pm to 4pm adding about 2 kWh, to start with (measured here: the laundry Sundays drew 3 to 4 kWh over a weekday in the late morning, and the roast 1.5 to 3 kWh in the afternoon). In those hours the plan never assumes less than the everyday pattern plus that energy. Where the measured Sunday pattern is already higher, as it mostly is for the roast, it stands, so nothing is counted twice. The 2am charge then buys for the habits as well as the normal day, so a free Happy Hour at midday still fills the battery after a morning wash, and when the plugin books a Happy Hour it prefers the hours the habits fall in, because everything the house uses then is free too. Clear the hours to switch one off. Neither applies while the house is empty.
+
 ### When the house is empty
 
 An empty house uses a small, steady amount through the day, with none of the usual morning and evening rises. If you tick **Use a separate profile when the house is empty** and name the Indigo variable your holiday schedules set, the plugin keeps a second pattern for the days the house is empty, and plans from that while the variable says `true`. The two patterns never mix, so a long trip does not skew the everyday one. If the variable is missing or cannot be read, the plugin treats the house as occupied.
