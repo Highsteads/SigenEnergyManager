@@ -12,7 +12,7 @@ import sys
 import unittest
 from datetime import date, datetime, timezone
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "SigenEnergyManager.indigoPlugin", "Contents", "Server Plugin")))
 import axle_email as AE   # noqa: E402
 
 

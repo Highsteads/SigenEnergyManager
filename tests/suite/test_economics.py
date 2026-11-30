@@ -66,11 +66,11 @@ sys.modules.setdefault("pymodbus.client", sys.modules["pymodbus"].client)
 sys.modules.setdefault("pymodbus.exceptions", sys.modules["pymodbus"].exceptions)
 sys.modules.setdefault("requests", MagicMock())
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "SigenEnergyManager.indigoPlugin", "Contents", "Server Plugin"))
 sys.path.insert(0, HERE)
 import plugin   # noqa: E402
 
-FIXTURE = os.path.join(HERE, "test_fixtures", "daily_history_fixture.json")
+FIXTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_fixtures", "daily_history_fixture.json")
 
 # The fixture's rows are laid out around this instant: 07-14 is "yesterday",
 # 07-13 is "day before", and the 7-day window opens on 07-09.

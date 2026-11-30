@@ -46,7 +46,7 @@ sys.modules.setdefault("requests", MagicMock())
 import plugin                      # noqa: E402
 import battery_manager as bm       # noqa: E402
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "SigenEnergyManager.indigoPlugin", "Contents", "Server Plugin"))
 
 
 def _published(decision):

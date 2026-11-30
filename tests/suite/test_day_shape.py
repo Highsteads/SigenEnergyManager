@@ -45,7 +45,7 @@ sys.modules.setdefault("pymodbus", _pm)
 sys.modules.setdefault("pymodbus.client", sys.modules["pymodbus"].client)
 sys.modules.setdefault("pymodbus.exceptions", sys.modules["pymodbus"].exceptions)
 sys.modules.setdefault("requests", MagicMock())
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "SigenEnergyManager.indigoPlugin", "Contents", "Server Plugin"))
 sys.path.insert(0, HERE)
 
 import day_shape as ss                                      # noqa: E402

@@ -33,7 +33,7 @@ if "requests" not in sys.modules:
     _req.exceptions.Timeout = _Timeout
     sys.modules["requests"] = _req
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "SigenEnergyManager.indigoPlugin", "Contents", "Server Plugin")))
 import axle_api   # noqa: E402
 
 # Raise the SAME exception classes axle_api actually catches — whichever module

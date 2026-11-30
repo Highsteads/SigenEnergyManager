@@ -28,12 +28,15 @@ import os
 import sys
 import unittest
 
-# The suite lives beside the modules it tests and imports them as top-level names
-# (`from battery_manager import ...`), so discovery has to start there.
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TEST_DIR  = os.path.join(
+# The suite lives in tests/suite/, outside the bundle, so the plugin people install holds
+# only what Indigo runs (moved out 30-Nov-2026). The tests import the modules as top-level
+# names (`from battery_manager import ...`), so the plugin folder goes on sys.path and
+# stays the working directory, which a few tests and test_no_stray_artefacts rely on.
+REPO_ROOT  = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PLUGIN_DIR = os.path.join(
     REPO_ROOT, "SigenEnergyManager.indigoPlugin", "Contents", "Server Plugin"
 )
+TEST_DIR   = os.path.join(REPO_ROOT, "tests", "suite")
 
 
 def main():
@@ -41,10 +44,11 @@ def main():
         print(f"Test directory not found: {TEST_DIR}", file=sys.stderr)
         return 2
 
-    # discover() puts TEST_DIR on sys.path itself, but do it explicitly so the
-    # failure mode is an ImportError naming the module rather than an empty run.
+    # Put both folders on sys.path explicitly so the failure mode is an ImportError
+    # naming the module rather than an empty run.
+    sys.path.insert(0, PLUGIN_DIR)
     sys.path.insert(0, TEST_DIR)
-    os.chdir(TEST_DIR)   # a few tests read fixture paths relative to the module dir
+    os.chdir(PLUGIN_DIR)   # a few tests read fixture paths relative to the module dir
 
     suite  = unittest.defaultTestLoader.discover(TEST_DIR, pattern="test_*.py")
     result = unittest.TextTestRunner(verbosity=2).run(suite)

@@ -15,7 +15,7 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "SigenEnergyManager.indigoPlugin", "Contents", "Server Plugin")))
 
 import forecast_blend as fb            # noqa: E402
 import openmeteo_forecast as omf       # noqa: E402

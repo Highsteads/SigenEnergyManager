@@ -21,7 +21,7 @@ from pathlib import Path
 from unittest import mock
 from zoneinfo import ZoneInfo
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "SigenEnergyManager.indigoPlugin", "Contents", "Server Plugin")))
 
 import openmeteo_forecast as omf
 import storm_watch as sw

@@ -18,7 +18,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "SigenEnergyManager.indigoPlugin", "Contents", "Server Plugin")))
 
 import test_plugin_daily_energy as DE      # noqa: E402  (the repo's own plugin factory)
 import test_web_dashboard as WD            # noqa: E402  (its handler factory)

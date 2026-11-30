@@ -20,7 +20,7 @@ import os
 import unittest
 import xml.etree.ElementTree as ET
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "SigenEnergyManager.indigoPlugin", "Contents", "Server Plugin"))
 XML_FILES = sorted(glob.glob(os.path.join(HERE, "*.xml")))
 
 
@@ -97,7 +97,7 @@ class TestCurrentModeTokensMatchDevicesXml(unittest.TestCase):
 
     def test_every_token_has_an_option(self):
         import re
-        here = os.path.dirname(os.path.abspath(__file__))
+        here = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "SigenEnergyManager.indigoPlugin", "Contents", "Server Plugin"))
         with open(os.path.join(here, "Devices.xml"), encoding="utf-8") as fh:
             xml = fh.read()
         block = re.search(r'<State id="currentMode">.*?</ValueType>', xml, re.S)

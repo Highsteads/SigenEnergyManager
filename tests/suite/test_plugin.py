@@ -50,7 +50,7 @@ sys.modules.setdefault("pymodbus.client", sys.modules["pymodbus"].client)
 sys.modules.setdefault("pymodbus.exceptions", sys.modules["pymodbus"].exceptions)
 sys.modules.setdefault("requests", MagicMock())
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "SigenEnergyManager.indigoPlugin", "Contents", "Server Plugin")))
 import plugin   # noqa: E402
 
 
@@ -3711,7 +3711,7 @@ class TestNoTestsStrandedBelowMain(unittest.TestCase):
         import ast
         import glob
         import os
-        here = os.path.dirname(os.path.abspath(__file__))
+        here = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "SigenEnergyManager.indigoPlugin", "Contents", "Server Plugin"))
         offenders = []
         for path in sorted(glob.glob(os.path.join(here, "test_*.py"))):
             tree = ast.parse(open(path, encoding="utf-8").read())
@@ -6785,7 +6785,7 @@ class TestRatesFollowActiveTariff(unittest.TestCase):
     def test_build_tariff_data_and_the_log_line_share_one_owner(self):
         # Both must go through _rates_for_tariff or they drift apart again, which
         # is the whole bug. Assert the source calls it exactly twice.
-        src = io.open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+        src = io.open(os.path.join(os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "SigenEnergyManager.indigoPlugin", "Contents", "Server Plugin")),
                                    "plugin.py"), encoding="utf-8").read()
         # FOUR call sites as of v5.109.0: _build_tariff_data, the status log line,
         # _update_tariff_device and get_dashboard_data (which read the Tracker
@@ -6846,7 +6846,7 @@ class TestTariffDeviceShowsTheActiveTariff(unittest.TestCase):
 
     def test_the_device_never_writes_the_string_none(self):
         # The shape that produced it: str(d.get(k, "")) where the key holds None.
-        src = io.open(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+        src = io.open(os.path.join(os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "SigenEnergyManager.indigoPlugin", "Contents", "Server Plugin")),
                                    "plugin.py"), encoding="utf-8").read()
         start = src.index("def _update_tariff_device")
         body  = src[start:src.index("def _vpp_event_str", start)]

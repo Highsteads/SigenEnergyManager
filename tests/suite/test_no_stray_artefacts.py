@@ -30,7 +30,7 @@ import os
 import re
 import unittest
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "SigenEnergyManager.indigoPlugin", "Contents", "Server Plugin"))
 BUNDLE = os.path.dirname(os.path.dirname(HERE))        # <name>.indigoPlugin
 
 # A stringified mock, a bare repr, or a path built from one. Deliberately narrow:
