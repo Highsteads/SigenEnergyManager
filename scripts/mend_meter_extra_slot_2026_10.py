@@ -31,7 +31,7 @@ import requests
 LON = ZoneInfo("Europe/London")
 PA = "/Library/Application Support/Perceptive Automation"
 BUNDLE_ID = "com.clives.indigoplugin.sigenergy-energy-manager"
-API = "https://api.octopus.energy/v1"
+API = "https://api.oegb-kraken.energy/v1"
 APPLY = "--apply" in sys.argv
 TOL = 0.0015            # kWh / m3: readings are given to 3 dp
 

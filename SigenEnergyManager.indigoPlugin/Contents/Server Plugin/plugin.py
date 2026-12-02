@@ -109,8 +109,9 @@
 #              Claude Fable 5.2 (5.148.1 - older days priced from the prices Octopus published for them)
 #              Claude Opus 5.5 (5.149.0 - a running record of what the house's energy cost)
 #              Claude Opus 5.5 (5.150.0 - the Sunday wash and roast in the plan and the free-hour booking)
-# Date:        30-11-2026 11:20 GMT
-# Version:     5.150.1
+#              Claude Opus 5.5 (5.150.2 - the new Octopus API address)
+# Date:        02-12-2026 UK
+# Version:     5.150.2
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of

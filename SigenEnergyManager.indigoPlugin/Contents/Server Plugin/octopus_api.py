@@ -47,7 +47,7 @@
 #     configurable calorific factor.
 #
 # Octopus REST v1 API: https://docs.octopus.energy/rest/guides/endpoints/
-# Kraken GraphQL API: https://api.octopus.energy/v1/graphql/
+# Kraken GraphQL API: https://api.oegb-kraken.energy/v1/graphql/
 #
 # Auth:
 #   - Rate endpoints (30xxx): no auth required (public)
@@ -80,8 +80,13 @@ except ImportError:
 # Constants
 # ============================================================
 
-OCTOPUS_API_BASE  = "https://api.octopus.energy/v1"
-KRAKEN_GRAPHQL    = "https://api.octopus.energy/v1/graphql/"
+# Octopus moved its API to api.oegb-kraken.energy (Dec-2026). The old api.octopus.energy
+# host now answers some requests with HTTP 410 "This API address has changed" (first seen
+# 02-Dec-2026 on a rate fetch; a signed-in account read was refused the same day). The new
+# host serves every endpoint used here, signed-in reads and GraphQL included, and puts
+# itself in its own next-page links.
+OCTOPUS_API_BASE  = "https://api.oegb-kraken.energy/v1"
+KRAKEN_GRAPHQL    = "https://api.oegb-kraken.energy/v1/graphql/"
 # Saving Sessions is served ONLY from the backend host — the main KRAKEN_GRAPHQL host 404s
 # it. Confirmed live 03-Sep-2026 (and matches barnybug/savingsessions, the only public
 # reference for this query). The JWT from obtainKrakenToken on the main host works

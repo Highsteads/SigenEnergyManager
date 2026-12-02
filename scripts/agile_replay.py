@@ -41,7 +41,7 @@ def fetch_rates(product, region, period_from, period_to):
     if os.path.exists(cache):
         return json.load(open(cache))
     tariff = f"E-1R-{product}-{region}"
-    url = (f"https://api.octopus.energy/v1/products/{product}/electricity-tariffs/{tariff}/"
+    url = (f"https://api.oegb-kraken.energy/v1/products/{product}/electricity-tariffs/{tariff}/"
            f"standard-unit-rates/?" + urllib.parse.urlencode(
                {"period_from": f"{period_from}T00:00Z", "period_to": f"{period_to}T00:00Z",
                 "page_size": 1500}))
