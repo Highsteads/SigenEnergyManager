@@ -111,8 +111,9 @@
 #              Claude Opus 5.5 (5.150.0 - the Sunday wash and roast in the plan and the free-hour booking)
 #              Claude Opus 5.5 (5.150.2 - the new Octopus API address)
 #              Claude Sonnet 5.5 (5.150.3 - clip telemetry ignores a discharging battery; a stop is not a Flux fault)
+#              Claude Sonnet 5.5 (5.150.4 - the balance check waits while power flows hard)
 # Date:        04-12-2026 UK
-# Version:     5.150.3
+# Version:     5.150.4
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of
@@ -639,6 +640,15 @@ ENERGY_BALANCE_ABS_KWH    = 0.5
 ENERGY_BALANCE_FRACTION   = 0.03
 ENERGY_HOUSE_FRACTION     = 0.05
 ENERGY_REARM_FRACTION     = 0.5    # a tripped check clears below half its bound
+# 4-Dec-2026: the balance check is skipped while power flows hard. During the 10 kW
+# Flux charge at 2am the inverter's grid-import lifetime counter updates a few minutes
+# behind its battery-charge counter, so the residual sat at about -0.52 to -0.57 kWh
+# (once -0.72) for the whole charge and the warning tripped and cleared every ~9.5
+# minutes: 130 warnings in 20 days, all between 02:00 and 04:00, all negative, all
+# cleared within 25 s (02-12 02:03:56: pv 0.00 + import 0.14 + discharge 1.54 -
+# export 0.00 - charge 0.58 - house 1.62 = -0.52). The check exists to catch a wrong
+# midnight anchor (10.5 kWh on 4-Sep-2026), which persists when flows are quiet.
+ENERGY_BALANCE_QUIET_W    = 2000.0
 # How long the midnight task waits for a post-midnight lifetime read to replace
 # the provisional anchor before recording the day anyway.
 MIDNIGHT_ANCHOR_WAIT_S    = 600
@@ -4587,7 +4597,15 @@ class Plugin(indigo.PluginBase):
         v = de.today()["values"]
         checks = []
         residual = de.residual()
-        if residual is not None:
+        # The balance check (warn and all-clear alike) waits while power flows hard:
+        # the lifetime counters update at different times, so the residual is not
+        # meaningful then (see ENERGY_BALANCE_QUIET_W). Unknown power is not quiet-able.
+        heavy = False
+        for key in ("batteryPowerWatts", "gridPowerWatts"):
+            w = (data or {}).get(key)
+            if isinstance(w, (int, float)) and not isinstance(w, bool) and abs(w) > ENERGY_BALANCE_QUIET_W:
+                heavy = True
+        if residual is not None and not heavy:
             through = v["pv"] + v["gridImport"] + v["batteryDischarge"]
             checks.append((
                 "balance", abs(residual),

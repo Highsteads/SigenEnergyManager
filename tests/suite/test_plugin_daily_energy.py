@@ -436,5 +436,101 @@ class TestReconciliationTripwire(_Tmp):
             self.assertFalse([c for c in lg.call_args_list if c.kwargs.get("level") == "WARNING"])
 
 
+class TestBalanceCheckQuietDuringHeavyFlow(_Tmp):
+    """4-Dec-2026: during the 10 kW Flux charge the grid-import counter updates a few
+    minutes behind the battery-charge counter, so the balance residual sat near
+    -0.52 kWh and warned every ~9.5 minutes (130 warnings in 20 days)."""
+
+    def _flows(self, batt_w, grid_w, **over):
+        # 02-12 02:03:56: pv 0.00 + import 0.14 + discharge 1.54 - export 0.00
+        # - charge 0.58 - house 1.62 = -0.52 kWh
+        d = _data(pv=7600.0, home=4001.62, imp=57.14, exp=3590.0, chg=2470.58,
+                  dis=2391.54, read_at=MID_D1 + 3600)
+        d["batteryPowerWatts"] = batt_w
+        d["gridPowerWatts"]    = grid_w
+        d.update(over)
+        return d
+
+    def _run(self, p, second):
+        with patch.object(plugin, "_local_today_str", return_value=D1), \
+             patch.object(plugin, "log") as lg:
+            p._observe_energy_counters(_data(read_at=MID_D1 + 20))
+            p._observe_energy_counters(second)
+        return lg
+
+    def _balance_warnings(self, lg):
+        return [c for c in lg.call_args_list if c.kwargs.get("level") == "WARNING"
+                and "energy balance off by" in str(c)]
+
+    def test_heavy_flow_does_not_warn(self):
+        p = _mk(self.tmp)
+        lg = self._run(p, self._flows(9500.0, 10000.0))
+        self.assertFalse(self._balance_warnings(lg))
+        self.assertEqual(p.store["energy_reconcile_warned"], "")
+
+    def test_each_heavy_flow_alone_or_either_sign_does_not_warn(self):
+        """Fable 04-12: every heavy fixture had both flows high and positive, so a
+        guard reading one key, or dropping abs(), still passed. Each case alone."""
+        for batt_w, grid_w in ((9500.0, 300.0), (300.0, 10000.0),
+                               (-4500.0, -4000.0), (2100.0, 0.0)):
+            with self.subTest(batt_w=batt_w, grid_w=grid_w):
+                p = _mk(self.tmp)
+                lg = self._run(p, self._flows(batt_w, grid_w))
+                self.assertFalse(self._balance_warnings(lg))
+
+    def test_just_under_the_threshold_still_warns(self):
+        p = _mk(self.tmp)
+        lg = self._run(p, self._flows(1900.0, 1900.0))
+        self.assertEqual(len(self._balance_warnings(lg)), 1)
+
+    def test_quiet_flow_still_warns(self):
+        p = _mk(self.tmp)
+        lg = self._run(p, self._flows(900.0, 1500.0))
+        self.assertEqual(len(self._balance_warnings(lg)), 1)
+
+    def test_flag_set_is_kept_through_heavy_flow_and_clears_when_quiet(self):
+        p = _mk(self.tmp)
+        with patch.object(plugin, "_local_today_str", return_value=D1), \
+             patch.object(plugin, "log") as lg:
+            p._observe_energy_counters(_data(read_at=MID_D1 + 20))
+            p._observe_energy_counters(self._flows(900.0, 1500.0))      # trips
+            self.assertIn(f"{D1}:balance", p.store["energy_reconcile_warned"])
+            # counters catch up (gap 0) but power is still heavy: flag stays
+            p._observe_energy_counters(self._flows(9500.0, 10000.0, gridImportLifetimeKwh=57.72,
+                                                   _energyReadAt=MID_D1 + 3700,
+                                                   _read_at=MID_D1 + 3700))
+            self.assertIn(f"{D1}:balance", p.store["energy_reconcile_warned"])
+            self.assertFalse(any("back within bounds" in str(c) for c in lg.call_args_list))
+            # quiet cycle, gap inside the re-arm bound: clears
+            p._observe_energy_counters(self._flows(100.0, 200.0, gridImportLifetimeKwh=57.72,
+                                                   _energyReadAt=MID_D1 + 3800,
+                                                   _read_at=MID_D1 + 3800))
+            self.assertTrue(any("balance check back within bounds" in str(c)
+                                for c in lg.call_args_list))
+        self.assertEqual(p.store["energy_reconcile_warned"], "")
+
+    def test_missing_power_values_still_warn(self):
+        p = _mk(self.tmp)
+        lg = self._run(p, self._flows(None, None))
+        self.assertEqual(len(self._balance_warnings(lg)), 1)
+        p2 = _mk(self.tmp)
+        second = self._flows(9500.0, 10000.0)
+        del second["batteryPowerWatts"]
+        del second["gridPowerWatts"]
+        lg2 = self._run(p2, second)
+        self.assertEqual(len(self._balance_warnings(lg2)), 1)
+        p3 = _mk(self.tmp)
+        lg3 = self._run(p3, self._flows("n/a", "n/a"))
+        self.assertEqual(len(self._balance_warnings(lg3)), 1)
+
+    def test_house_check_still_runs_during_heavy_flow(self):
+        p = _mk(self.tmp)
+        lg = self._run(p, self._flows(9500.0, 10000.0, homeDailyDirectKwh=9.0))
+        msgs = [str(c) for c in lg.call_args_list if c.kwargs.get("level") == "WARNING"]
+        self.assertTrue(any("disagrees with the inverter's own daily counter" in m
+                            for m in msgs))
+        self.assertFalse(self._balance_warnings(lg))
+
+
 if __name__ == "__main__":
     unittest.main()
