@@ -21,6 +21,10 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.150.10 - 4 December 2026
+
+Pure move, stage 5: 22 methods (the get_dashboard_* providers except get_dashboard_vpp, the dashboard host/bind/token/url and restart helpers, menuOpenDashboard, menuShowDashboardAccess, and the helpers used only by them: _total_kwp, _calendar_months_summary, _yesterday_economics, _pv_strings_status, _tariff_sides_payload, _compute_daily_economics, _band_tiers) moved verbatim into `plugin_dashboard.py` as `DashboardMixin`, bound like the others. Audited by Fable 5.2 (19 mutations, all caught). Suite 3039.
+
 ## v5.150.9 - 4 December 2026
 
 Pure move, stage 4: 17 methods (lockout, storm, power cut, backup reserve 40046, and _resolve_powercut_email used only by the power-cut notification) moved verbatim into `plugin_resilience.py` as `ResilienceMixin`, bound like the others; `_backup_data_dir` stays in Plugin. The globals-exist scan is now `_scan_global_loads`, self-tested on a synthetic class with undefined names in a lambda, a genexpr and an inner def, and its floor is 2 loads per method of each mixin. Audited by Fable 5.2. Suite 3038.
