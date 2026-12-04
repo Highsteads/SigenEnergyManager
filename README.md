@@ -2,7 +2,7 @@
 
 **Runs a Sigenergy solar battery from Indigo, so the house buys as little from the grid as it can.**
 
-**Version:** 5.150.11 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
+**Version:** 5.150.12 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
 
 **[Read the full guide](https://highsteads.github.io/SigenEnergyManager/)** — setting up, how it decides what the battery does, and what to do when something goes wrong.
 
@@ -54,6 +54,8 @@ The [full guide](https://highsteads.github.io/SigenEnergyManager/) goes through 
 
 ## What's new
 
+**5.150.12 (4 December 2026)** - Nothing changes in what the plugin does. The tariff and price code moves into a file of its own, plugin_tariffs.py, word for word. This is the seventh of several such moves.
+
 **5.150.11 (4 December 2026)** - Nothing changes in what the plugin does. The plugin's menu items and actions move into a file of their own, plugin_menus.py, word for word. This is the sixth of several such moves.
 
 **5.150.10 (4 December 2026)** - Nothing changes in what the plugin does. The web dashboard code moves into a file of its own, plugin_dashboard.py, word for word. This is the fifth of several such moves.
@@ -67,8 +69,6 @@ The [full guide](https://highsteads.github.io/SigenEnergyManager/) goes through 
 **5.150.6 (4 December 2026)** - The 4pm to 7pm sale no longer stops and starts over and over near the end of the evening. Once it has stopped because less than half a kilowatt-hour was left to sell, it starts again that evening only if at least one kilowatt-hour is spare. On 4 December the spare sat between 0.5 and 0.8 kWh after 6pm, because the house used a little less than forecast, and the sale stopped and started five times in 22 minutes. The first sale of each evening still starts at half a kilowatt-hour.
 
 **5.150.5 (4 December 2026)** - Nothing changes in what the plugin does. Its largest file has been split so it is easier to read and check: the Flux controller's code now lives in a file of its own, plugin_flux.py, moved over word for word. This is the first of several such moves.
-
-**5.150.4 (4 December 2026)** - The plugin no longer warns about an energy balance gap during a heavy charge. At 2am the inverter's grid-import counter updates a few minutes behind its battery-charge counter, so the balance check read about half a kilowatt-hour out for the whole charge and the warning came and went about every ten minutes, 130 times in 20 days. The balance check now waits while the battery or the grid is moving more than 2 kW, and carries on as before once power is quiet, so a genuinely wrong midnight figure is still caught. The house check is unchanged.
 
 Every version is listed in the [version history](https://highsteads.github.io/SigenEnergyManager/changelog.html).
 

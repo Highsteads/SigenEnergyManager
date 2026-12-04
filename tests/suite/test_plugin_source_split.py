@@ -7,6 +7,7 @@
 #              stage 4: plugin_resilience.py, class ResilienceMixin;
 #              stage 5: plugin_dashboard.py, class DashboardMixin;
 #              stage 6: plugin_menus.py, class MenusActionsMixin;
+#              stage 7: plugin_tariffs.py, class TariffsMixin;
 #              every plugin_*.py that defines a *Mixin class is covered automatically):
 #              the methods are found by the source helper, bound to plugin.py's globals,
 #              and defined in one place only.
@@ -74,7 +75,14 @@ MIXINS = _mixins()
 MIN_METHODS = {"FluxMixin": 45, "VppMixin": 57, "OctopusEventsMixin": 37,
                 "ResilienceMixin": 17,
                 "DashboardMixin": 22,
-                "MenusActionsMixin": 23}
+                "MenusActionsMixin": 23,
+                "TariffsMixin": 33}
+
+
+# Tariff methods that left Plugin in stage 7 (checked by name so none comes back by accident).
+TARIFF_METHODS_MOVED = {"_build_tariff_data", "_rates_for_tariff", "_rate_str", "_tariff_line_changed",
+                        "_refresh_octopus_rates", "_refresh_flux_rates", "_banded_rate_for_day",
+                        "_spans_from_slots", "_update_tariff_device", "_log_tariff_override_setting"}
 
 
 def _own_functions(cls):
@@ -86,7 +94,7 @@ class TestThePluginSourceSplit(unittest.TestCase):
 
     def test_the_helper_finds_a_moved_method_and_a_remaining_one_and_fails_on_a_missing_one(self):
         for name in ("_flux_supervisor_tick", "_vpp_transition", "_poll_axle_account",
-                     "_check_saving_sessions", "_apply_storm_result", "get_dashboard_data", "menuShowStatus", "actionPauseManager", "_tick"):
+                     "_check_saving_sessions", "_apply_storm_result", "get_dashboard_data", "menuShowStatus", "actionPauseManager", "_build_tariff_data", "_tick"):
             self.assertEqual(_plugin_source.find_method(name).name, name)
         self.assertIn("def _flux_supervisor_tick", _plugin_source.method_source("_flux_supervisor_tick"))
         self.assertIn("def _vpp_transition", _plugin_source.method_source("_vpp_transition"))
@@ -102,12 +110,13 @@ class TestThePluginSourceSplit(unittest.TestCase):
         self.assertIn("plugin_resilience.py", files)
         self.assertIn("plugin_dashboard.py", files)
         self.assertIn("plugin_menus.py", files)
+        self.assertIn("plugin_tariffs.py", files)
         src = _plugin_source.plugin_source()
         self.assertGreaterEqual(len(MIXINS), 2)
         for mod, cname in MIXINS:
             self.assertIn(f"class {cname}:", src)
             self.assertIn(getattr(plugin, cname), plugin.Plugin.__mro__)
-        self.assertIn("class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, DashboardMixin, MenusActionsMixin, indigo.PluginBase)", src)
+        self.assertIn("class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, DashboardMixin, MenusActionsMixin, TariffsMixin, indigo.PluginBase)", src)
 
     def test_every_mixin_has_a_size_floor(self):
         self.assertEqual(sorted(MIN_METHODS), sorted(c for _m, c in MIXINS),
@@ -159,6 +168,7 @@ class TestThePluginSourceSplit(unittest.TestCase):
         self.assertEqual([n for n in own if re.search(r"storm|power_cut|lockout|backup_(reserve|written|is)", n)], [])
         self.assertEqual([n for n in own if re.search(r"dashboard|status_page", n, re.I)], [])
         self.assertEqual([n for n in own if re.match(r"(menu|action)", n) or n == "showPluginInfo"], [])
+        self.assertEqual([n for n in own if n in TARIFF_METHODS_MOVED], [])
 
     def test_the_events_mixin_holds_the_helpers_only_it_uses(self):
         """The five helpers whose names do not say happy/saving/free-hour live in the events
@@ -279,6 +289,23 @@ class TestThePluginSourceSplit(unittest.TestCase):
         bad = self._unresolved_self_uses({"m.py": src}, Host, {"sleep": "stub lacks it"})
         self.assertEqual(bad, [("m.py", "_worker_typo"), ("m.py", "dropped_method"),
                                ("m.py", "misspelt_call")])
+
+    def test_the_tariff_methods_live_in_the_tariffs_mixin(self):
+        """Checks WHERE the methods live, not who calls them: the tariff, rate-band and
+        Octopus refresh methods are on TariffsMixin and not in Plugin's own body, while the
+        class-level tables they read, and the accounting and decision methods that use them,
+        stay on Plugin."""
+        held = set(_own_functions(plugin.TariffsMixin))
+        for name in TARIFF_METHODS_MOVED:
+            self.assertIn(name, held)
+            self.assertNotIn(name, vars(plugin.Plugin))
+        for name in ("_BAND_SIDES", "_BAND_AGREEMENT", "_RATE_FIELDS", "_FLUX_SIDE_NAMES",
+                     "_TIER_LABELS", "GRID_ONLY_BACKFILL_FETCHES"):
+            self.assertIn(name, vars(plugin.Plugin))
+        for name in ("_resettle_day_money", "_house_cost_prices", "_note_day_rate_import",
+                     "_tariff_pending", "_shadow_tariff_baseline"):
+            self.assertNotIn(name, held)
+            self.assertIn(name, vars(plugin.Plugin))
 
     def _every_code_object(self, code):
         yield code

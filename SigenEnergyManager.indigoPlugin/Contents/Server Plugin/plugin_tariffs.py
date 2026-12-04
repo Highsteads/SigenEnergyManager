@@ -1,0 +1,958 @@
+#! /usr/bin/env python
+# -*- coding: utf-8 -*-
+# Filename:    plugin_tariffs.py
+# Description: The tariff, price-band and Octopus rate methods of the Plugin class, moved out of plugin.py unchanged.
+# Author:      CliveS & Claude Sonnet 5.5
+# Date:        04-12-2026
+# Version:     1.0
+
+"""The tariff, price-band and Octopus rate methods of the Plugin class, moved out of plugin.py unchanged.
+
+This file is a PURE MOVE (stage 7 of splitting plugin.py): every method below was
+cut from class Plugin verbatim, in order, and nothing in it was edited.
+
+It imports nothing, on purpose. Every name these methods use (log, indigo, datetime,
+the constants, the helper modules) is a global of plugin.py, and the tests replace
+those globals (plugin.log, plugin._local_today_str, plugin.datetime, ...) about two
+hundred times. So plugin.py calls _bind_to_plugin_globals(TariffsMixin, globals())
+right after importing this class: that rebuilds each function with plugin.py's module
+dictionary as its globals, so a patched name is seen here exactly as it was before the
+move. Without that call these methods would look names up in THIS module and fail.
+
+Because the names resolve in plugin.py, ruff.toml ignores F821 for this file by name
+(plugin_tariffs.py), not for plugin_*.py; each new mixin file is added there by hand.
+Do not add imports here, and do not run this file on its own.
+"""
+
+
+class TariffsMixin:
+    @staticmethod
+    def _rate_str(value):
+        """A rate for a device state: blank when there isn't one, never "None".
+
+        `str(d.get(k, ""))` returns the STRING "None" whenever the key exists
+        holding None — which is every unmonitored rate — and a control page then
+        displays the word None where a price should be. Blank is what the other
+        fields on this device already use for absent, so absent reads as absent.
+        """
+        return "" if value is None else str(value)
+
+    @staticmethod
+    def _rates_for_tariff(tariff_key, rates):
+        """(today_p, tomorrow_p) for the ACTIVE tariff — the one owner of that choice.
+
+        Extracted in v5.98.1. _build_tariff_data already selected per tariff and
+        carried a comment warning that falling through to the Tracker branch
+        "would display a price from a tariff we are not on" — and the status log
+        line 40 lines away did exactly that, reading monitored["tracker"] whatever
+        the tariff was. Caught the first time the Agile override was switched on:
+        it printed "today: Nonep" because the Tracker bucket is not filled when
+        Tracker is not the active tariff. One intent, one function.
+        """
+        if tariff_key == TARIFF_FLEXIBLE:
+            return rates.get(TARIFF_FLEXIBLE, {}).get("today_p"), None
+        if tariff_key == TARIFF_AGILE:
+            # Agile has 48 prices a day, so "today's rate" is the slot in force right
+            # now (octopus_api fills it). There is no single tomorrow rate.
+            return rates.get(TARIFF_AGILE, {}).get("today_p"), None
+        if tariff_key in (TARIFF_GO, TARIFF_IGO, TARIFF_FLUX, TARIFF_IFLUX):
+            # A TIME-OF-USE tariff has no single "today's rate" either — it has
+            # bands. These buckets hold cheap_p / standard_p / peak_p and the
+            # local window strings, and NONE of them is called today_p, so the
+            # Tracker fall-through below returned None for every one: live on
+            # Flux the status line and the tariff device both read "Nonep".
+            # The rate in force NOW is the honest answer, the same choice Agile
+            # already makes. No tomorrow figure: the bands repeat daily and a
+            # second number would only invite the question of which band it is.
+            return _tou_rate_now_p(rates.get(tariff_key, {})), None
+        if tariff_key != TARIFF_TRACKER:
+            # Unknown, or not yet fetched: no price, rather than Tracker's.
+            return None, None
+        tracker = rates.get(TARIFF_TRACKER, {})
+        return tracker.get("today_p"), tracker.get("tomorrow_p")
+
+    @staticmethod
+    def _tariff_line_changed(tariff_key, today_rate, last_key, last_rate):
+        """Should the status line speak? Lifted out in v5.98.1 so a test can drive it.
+
+        On Agile the price moves every half hour BY DESIGN, so gating on it would
+        put 48 lines a day in the event log. The tariff key alone gates it there;
+        the live slot price is on the device and the dashboard. Left inline in
+        _refresh_rates this was reachable only by a structural assertion, and a
+        mutation walked straight through it.
+        """
+        if tariff_key != last_key:
+            return True
+        if tariff_key == TARIFF_AGILE:
+            return False
+        return today_rate != last_rate
+
+    def _build_tariff_data(self):
+        """Build a TariffData object from the latest Octopus rates."""
+        rates       = self.latest_rates_data
+        tariff_info = rates.get("tariff_info", {})
+        # UNKNOWN until Octopus has said, never Tracker (5.124.0). Straight after a
+        # restart the first plan runs before the first rate refresh, and a Tracker
+        # guess made that plan a flat-rate one on a Flux house ("tariff=tracker" in
+        # the audit on 17 and 27-Sep-2026). An unknown tariff plans self
+        # consumption and buys nothing (_plan_import holds), which is the right
+        # thing to do with no prices.
+        tariff_key  = tariff_info.get("tariff_key", TARIFF_UNKNOWN)
+
+        tou = rates.get(tariff_key, {})          # cheap window data for Go/Flux/iGo/iFlux
+        # A FIXED-BAND TARIFF KEEPS ITS WINDOWS WITHOUT A FETCH (5.132.3). Flux, Go,
+        # iGo and iFlux run on the clock, so a rate block that is empty (Octopus not
+        # reached since a restart) still has known times. Without them the manager
+        # held the grid import with "the cheap window times are not known". Any price
+        # already in the block stays; only the missing window is filled from the
+        # table, and a window read from live rates is never overridden.
+        _fixed = fixed_tou_window(tariff_key)
+        if _fixed and not (tou.get("cheap_start") and tou.get("cheap_end")):
+            tou = {**tou, **_fixed}
+            _note_fixed_window(tariff_key, _fixed)
+        today_rate_p, tomorrow_rate_p = self._rates_for_tariff(tariff_key, rates)
+
+        return TariffData(
+            tariff_key      = tariff_key,
+            today_rate_p    = today_rate_p,
+            tomorrow_rate_p = tomorrow_rate_p,
+            cheap_start     = tou.get("cheap_start"),
+            cheap_end       = tou.get("cheap_end"),
+            cheap_rate_p    = tou.get("cheap_p"),
+            agile_slots     = rates.get("agile_slots", []),
+            day_rate_p      = tou.get("standard_p"),
+            peak_start      = tou.get("peak_start"),
+            peak_end        = tou.get("peak_end"),
+            peak_rate_p     = tou.get("peak_p"),
+            tariff_fetched  = bool(tariff_info),
+        )
+
+    # ================================================================
+    # Octopus Refresh
+    # ================================================================
+
+    def _start_octopus_refresh(self):
+        """Run one rate refresh on a worker. False while one is still running,
+        so the tick tries again rather than stacking refreshes."""
+        worker = getattr(self, "_octopus_worker", None)
+        if worker is not None and worker.is_alive():
+            return False
+        worker = threading.Thread(target=self._octopus_refresh_worker,
+                                  name="OctopusRefresh", daemon=True)
+        self._octopus_worker = worker
+        worker.start()
+        return True
+
+    def _octopus_refresh_worker(self):
+        try:
+            self._refresh_octopus_rates()
+        except Exception as exc:                        # noqa: BLE001
+            log(f"[Octopus] Rate refresh error: {exc}", level="ERROR")
+
+    def _refresh_octopus_rates(self, force=False):
+        """Fetch current tariff rates from Octopus API."""
+        if not self.octopus:
+            return
+
+        try:
+            tariff_info   = self.octopus.get_current_tariff(force=force)
+            monitored     = self.octopus.get_all_monitored_rates(force=force)
+
+            # Keep today's Agile slots while on Tracker for the log-only
+            # same-consumption comparison. This is one cached public-rates
+            # request, not a tariff change and not an input to current control.
+            if bool(self.pluginPrefs.get("solarOverflowShadowEnabled", True)):
+                try:
+                    monitored["shadow_agile_slots"] = self.octopus.get_agile_rates(
+                        _london_today(), force=force)
+                except Exception as exc:
+                    monitored["shadow_agile_slots"] = []
+                    self.logger.debug(f"[Shadow] Agile comparison rates unavailable: {exc!r}")
+
+            fresh = {"tariff_info": tariff_info, **monitored}
+            # Carried over until it is recomputed below: the refresh runs on a
+            # worker now, and a tick reading the new dict in between must not see
+            # no export rate and fall back to the flat 12p. Only a real number is
+            # carried — readers do float(get("export_rate_p", 0.0)), so a None
+            # would break them.
+            _prev_export = (self.latest_rates_data or {}).get("export_rate_p")
+            if isinstance(_prev_export, (int, float)):
+                fresh["export_rate_p"] = _prev_export
+            self.latest_rates_data = fresh
+            # The paired Flux schedules. Fetched when the controller is armed —
+            # it cannot price a trade without them — AND whenever the ACCOUNT is
+            # detected as Flux, even with the controller switched off, because
+            # REPORTING needs them too: the export rate written to the dashboard
+            # and into every daily history record comes from this schedule, and
+            # without it a live Flux house would go on being told its exports
+            # earned the old flat Outgoing rate.
+            _detected = str((tariff_info or {}).get("detected_key")
+                            or (tariff_info or {}).get("tariff_key") or "")
+            if self._flux_enabled() or _detected == TARIFF_FLUX:
+                self._refresh_flux_rates(force=force)
+
+            # THE EXPORT RATE, PUBLISHED — and published AFTER the schedules it
+            # reads. Nothing ever wrote this key, so every consumer (dashboard,
+            # manager snapshot, VPP revenue, daily history) fell back to the flat
+            # 12p Outgoing rate: correct while the account was on Outgoing, wrong
+            # the day it moved to paired Flux. Published BEFORE the fetch, as it
+            # first was, the first refresh after every restart still quoted 12p,
+            # because the bands it needs had not arrived yet.
+            self.latest_rates_data["export_rate_p"] = self._export_rate_now_p()
+
+            self._update_tariff_device(tariff_info, monitored)
+            self._write_tariff_schedule_variables(tariff_info, monitored)
+
+            # Log on first fetch or when tariff / rate changes; also in debug mode
+            tariff_key = tariff_info.get("tariff_key", "?")
+            today_rate, tomorrow_rate = self._rates_for_tariff(tariff_key, monitored)
+            with self._state_lock:   # v5.45.0: fetch unlocked, store merge locked
+                _changed = self._tariff_line_changed(
+                    tariff_key, today_rate,
+                    self.store.get("_last_tariff_key"),
+                    self.store.get("_last_tariff_rate"))
+                if _changed:
+                    self.store["_last_tariff_key"]  = tariff_key
+                    self.store["_last_tariff_rate"] = today_rate
+            if _changed or self.debug:
+                _now  = f"{today_rate:.3f}p" if today_rate is not None else "not published"
+                if tariff_key == TARIFF_AGILE:
+                    _slots = len(monitored.get("agile_slots", []))
+                    _tail  = f"now {_now} (this half-hour), {_slots} slots held"
+                else:
+                    _tmrw  = (f"{tomorrow_rate:.3f}p" if tomorrow_rate is not None
+                              else "not published yet")
+                    _tail  = f"today {_now}, tomorrow {_tmrw}"
+                log(
+                    f"[Octopus] Tariff: {tariff_info.get('display_name', tariff_key)} "
+                    f"({tariff_info.get('product_code', '?')}) — {_tail}"
+                )
+
+        except Exception as e:
+            log(f"[Octopus] Rate refresh error: {e}", level="ERROR")
+
+    def _write_tariff_schedule_variables(self, tariff_info, monitored):
+        """Write the rate + slot-JSON Indigo variables consumed by the openmeteo
+        battery optimiser, so the plugin is the single source of truth and the
+        standalone octopus_tracker_rate.py script can be retired.
+
+        elec_rates_*_json carry the raw Octopus slots [{valid_from, valid_to,
+        value_inc_vat}, ...]. Tomorrow's slots aren't published until ~16:00, so the
+        tomorrow variable is only overwritten when slots are available — stale is
+        softer than empty (the optimiser refuses to plan on an empty list).
+        """
+        if not self.octopus:
+            return
+        try:
+            sched   = self.octopus.get_active_rate_schedule()
+            tracker = (monitored or {}).get("tracker", {}) or {}
+            folder  = self._sigenergy_folder_id()
+            now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+            today_slots    = sched.get("today_slots") or []
+            tomorrow_slots = sched.get("tomorrow_slots") or []
+            today_p        = tracker.get("today_p")
+            tomorrow_p     = tracker.get("tomorrow_p")
+
+            # TOMORROW IS NEVER YESTERDAY'S TOMORROW (5.132.3). Before ~16:00 Octopus
+            # has not published tomorrow, and this variable was then left holding what
+            # it was given the day before, i.e. TODAY's bands with today's dates, from
+            # midnight onwards (18-Oct-2026). A fixed-band tariff (Flux, Go, iGo,
+            # iFlux) repeats every day, so the honest stand-in is today's bands moved
+            # one day on, until Octopus publishes the real ones. A price that moves
+            # each day (Tracker, Agile) gets no stand-in: it keeps the old behaviour.
+            _tkey = str((tariff_info or {}).get("tariff_key") or "")
+            if not tomorrow_slots and today_slots and fixed_tou_window(_tkey):
+                _carried = carry_slots_forward_one_day(today_slots)
+                if _carried:
+                    tomorrow_slots = _carried
+                    _mark = _london_today().isoformat()
+                    if self.store.get("tomorrow_carried_noted") != _mark:
+                        self.store["tomorrow_carried_noted"] = _mark
+                        log("[Octopus] Tomorrow's rates are not published yet, so "
+                            "tomorrow's bands are today's moved on one day until they are.")
+
+            writes = []
+            if today_slots:
+                writes.append(("elec_rates_today_json", json.dumps(today_slots)))
+            if tomorrow_slots:
+                writes.append(("elec_rates_tomorrow_json", json.dumps(tomorrow_slots)))
+            # today_p None = fetch failure (today's rate always exists once
+            # published) — keep the last good numeric value rather than
+            # destroying it with a string that breaks float() consumers;
+            # tracker_fetch_status carries the failure signal. tomorrow_p None
+            # is NORMAL before ~16:00, and "pending" is the truthful value
+            # (yesterday's tomorrow-rate would be actively wrong after midnight).
+            on_tracker = str((tariff_info or {}).get("tariff_key") or "") == TARIFF_TRACKER
+            if on_tracker:
+                if today_p is not None:
+                    writes.append(("tracker_rate_today", f"{today_p:.2f}"))
+                writes.append(("tracker_rate_tomorrow",
+                               f"{tomorrow_p:.2f}" if tomorrow_p is not None else "pending"))
+                writes.append(("tracker_fetch_status", "OK"))
+            else:
+                # v5.110.0: off Tracker these two held the last Tracker price for
+                # ever (26.21p on the first Flux day), and the morning brief read
+                # it out as today's price. "n/a" is not a number, so every float()
+                # consumer now sees no price rather than a wrong one.
+                writes.append(("tracker_rate_today", "n/a"))
+                writes.append(("tracker_rate_tomorrow", "n/a"))
+                writes.append(("tracker_fetch_status", "not on Tracker"))
+            if sched.get("product_code"):
+                writes.append(("tracker_product_code", sched["product_code"]))
+            if tariff_info and tariff_info.get("display_name"):
+                writes.append(("tracker_product_name", tariff_info["display_name"]))
+            writes.append(("tracker_last_updated", now_str))
+            # The billed export schedule for today, same slot shape as
+            # elec_rates_today_json, when the export side is banded.
+            if self._export_tariff_is_banded():
+                bounds = self._day_bounds_utc(_local_today_str())
+                if bounds is not None:
+                    exp_today = []
+                    for slot in (self.store.get("flux_export_slots") or []):
+                        try:
+                            s = datetime.fromisoformat(str(slot["valid_from"]).replace("Z", "+00:00"))
+                            e = datetime.fromisoformat(str(slot["valid_to"]).replace("Z", "+00:00"))
+                        except (KeyError, TypeError, ValueError):
+                            continue
+                        if e > bounds[0] and s < bounds[1]:
+                            exp_today.append(slot)
+                    if exp_today:
+                        writes.append(("export_rates_today_json", json.dumps(exp_today)))
+
+            for name, value in writes:
+                var_id = self._ensure_var(name, folder)
+                if var_id:
+                    indigo.variable.updateValue(var_id, value)
+            self.logger.debug(
+                f"[Octopus] Tariff vars written: today {len(today_slots)} slot(s), "
+                f"tomorrow {len(tomorrow_slots)} slot(s)"
+            )
+        except Exception as exc:
+            log(f"[Octopus] Tariff-schedule variable write failed: {exc}", level="WARNING")
+
+    def _update_tariff_device(self, tariff_info, monitored):
+        """Push Octopus tariff data to tariffMonitor device."""
+        dev = self._find_device("tariffMonitor")
+        if not dev:
+            return
+
+        active_key = tariff_info.get("tariff_key", TARIFF_UNKNOWN)
+        tracker    = monitored.get("tracker",  {})
+        go         = monitored.get("go",       {})
+        flux       = monitored.get("flux",     {})
+        flexible   = monitored.get("flexible", {})
+
+        # v5.98.2: the THIRD site that read the Tracker bucket whatever the tariff.
+        # Caught on the live Agile rehearsal, where this device showed rateToday
+        # "None" while the Battery Manager beside it correctly showed 18.543.
+        active_rate_today, active_rate_tomorrow = self._rates_for_tariff(
+            active_key, monitored)
+
+        states = [
+            {"key": "tariffActive",        "value": tariff_info.get("display_name", "")},
+            {"key": "rateToday",           "value": self._rate_str(active_rate_today)},
+            {"key": "rateTomorrow",        "value": self._rate_str(active_rate_tomorrow)},
+            {"key": "trackerRateToday",    "value": self._rate_str(tracker.get("today_p"))},
+            {"key": "trackerRateTomorrow", "value": self._rate_str(tracker.get("tomorrow_p"))},
+            {"key": "goOffPeakRate",       "value": self._rate_str(go.get("cheap_p"))},
+            {"key": "goStandardRate",      "value": self._rate_str(go.get("standard_p"))},
+            {"key": "goPeakRate",          "value": self._rate_str(go.get("peak_p"))},
+            {"key": "fluxOffPeakRate",     "value": self._rate_str(flux.get("cheap_p"))},
+            {"key": "fluxStandardRate",    "value": self._rate_str(flux.get("standard_p"))},
+            {"key": "fluxPeakRate",        "value": self._rate_str(flux.get("peak_p"))},
+            {"key": "flexibleRate",        "value": self._rate_str(flexible.get("today_p"))},
+            {"key": "lastUpdate",          "value": datetime.now().strftime("%H:%M:%S")},
+        ]
+        dev.updateStatesOnServer(states)
+
+    def _live_rates_today_p(self, import_fallback_p, export_fallback_p):
+        """(import p, export p) to value TODAY's kWh so far.
+
+        On a banded side that is today's own kWh weighted by band, not the band
+        in force at the moment somebody looks. A flat side returns its fallback
+        untouched.
+        """
+        today = _local_today_str()
+        imp, _ = self._import_rate_and_basis(today, import_fallback_p)
+        exp, _ = self._export_rate_and_basis(today, export_fallback_p)
+        return imp, exp
+
+    def _tariff_is_banded(self, side):
+        """True when the account's agreement on `side` charges more than one price."""
+        evidence = self.store.get("flux_account_evidence") or {}
+        side = self._BAND_AGREEMENT.get(side, side)
+        key = str((evidence.get(side) or {}).get("tariff_key") or "")
+        return key in (TARIFF_FLUX, "iflux")
+
+    def _grid_only_rate_and_basis(self, date_str, import_rate_p):
+        """(pence a kWh, basis) for a day with no solar and no battery (5.148.0).
+
+        "weighted" when the day's own half-hourly home use was priced at the
+        import price in force in each half hour. Otherwise the day's import
+        rate, as every day was valued before: basis "flat" on a tariff with one
+        price, where that IS the answer, and "import-rate" on a banded tariff
+        whose day could not be weighed (no half-hour record, a gap in the
+        published prices, a day before the agreement began). The second is an
+        approximation and is labelled as one."""
+        try:
+            weighted, _reason = self._banded_rate_for_day("home", date_str)
+        except Exception as exc:                        # noqa: BLE001
+            self.logger.debug(f"[Economics] grid-only weighting skipped: {exc!r}")
+            weighted = None
+        if weighted is not None:
+            return weighted, "weighted"
+        return import_rate_p, ("import-rate" if self._tariff_is_banded("home") else "flat")
+
+    def _past_day_import_spans(self, date_str):
+        """The import prices Octopus published for a past day, as spans.
+
+        ([], True) when Octopus answered with none; (None, False) when it could
+        not be asked, so the day is tried again. The stored schedule only
+        reaches back to yesterday, and a past day is priced at what was
+        published for THAT day, never at today's prices."""
+        agreement = (self.store.get("flux_account_evidence") or {}).get("import") or {}
+        code, tariff = agreement.get("product_code"), agreement.get("tariff_code")
+        if not (self.octopus and code and tariff):
+            return None, False
+        try:
+            day = datetime.strptime(date_str, "%Y-%m-%d").date()
+            slots = self.octopus._fetch_rate_schedule(code, tariff, day, failed_as_none=True)
+        except Exception as exc:                        # noqa: BLE001
+            self.logger.debug(f"[Economics] past prices for {date_str}: {exc!r}")
+            return None, False
+        if slots is None:
+            return None, False
+        return self._spans_from_slots(slots), True
+
+    def _backfill_grid_only_rates(self, max_days=400):
+        """Give past days their grid-only rate, where it can be measured (5.148.0).
+
+        Days recorded before this version carry no grid_only_rate_p, so the
+        period tables priced a grid-only day at the import rate. Each such day
+        is weighed once, from the half-hour record and the prices Octopus
+        published for that day: the stored schedule where it reaches, else that
+        day's own schedule asked of Octopus, a few days per price refresh. A
+        day that cannot be weighed (before the agreement, no half-hour record,
+        nothing published) is left as it is and not asked about again in this
+        run; one whose prices could not be fetched is tried again next time.
+        Returns how many were set."""
+        path = os.path.join(self.data_dir, "daily_history.json")
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                records = json.load(fh)
+        except (OSError, ValueError):
+            return 0
+        if not isinstance(records, list):
+            return 0
+        tried = getattr(self, "_grid_only_tried", None)
+        if tried is None:
+            tried = self._grid_only_tried = set()
+        changed = fetches = 0
+        for rec in reversed(records[-max_days:]):       # newest first: the pages show those
+            if not isinstance(rec, dict) or rec.get("grid_only_rate_p") is not None:
+                continue
+            date_str = str(rec.get("date") or "")
+            if not date_str or date_str in tried:
+                continue
+            try:
+                weighted, why = self._banded_rate_for_day("home", date_str)
+                if weighted is None and why in ("gap", "no bands"):
+                    # The stored prices do not reach this day: ask for its own.
+                    if fetches >= self.GRID_ONLY_BACKFILL_FETCHES:
+                        continue                        # next refresh
+                    fetches += 1
+                    spans, answered = self._past_day_import_spans(date_str)
+                    if not answered:
+                        continue                        # could not ask: try again
+                    if spans:
+                        weighted, why = self._banded_rate_for_day("home", date_str, spans=spans)
+            except Exception as exc:                    # noqa: BLE001
+                self.logger.debug(f"[Economics] grid-only backfill {date_str}: {exc!r}")
+                continue
+            tried.add(date_str)
+            if weighted is None:
+                continue
+            rec["grid_only_rate_p"]     = round(float(weighted), 4)
+            rec["grid_only_rate_basis"] = "weighted"
+            changed += 1
+        if changed:
+            try:
+                _atomic_write_json(path, records)
+            except Exception as exc:                    # noqa: BLE001
+                log(f"[Economics] Could not save the grid-only rates: {exc}", level="WARNING")
+                return 0
+            self.logger.info(
+                f"[Economics] {changed} past {'day' if changed == 1 else 'days'} now "
+                f"{'has' if changed == 1 else 'have'} a grid-only price worked out half hour by half hour.")
+        return changed
+
+    def _import_tariff_is_banded(self):
+        """True when the account's import agreement charges more than one price."""
+        return self._tariff_is_banded("import")
+
+    def _export_tariff_is_banded(self):
+        """True when the account's export agreement pays more than one price.
+
+        Flux and Intelligent Flux do. Outgoing at a flat 12p does not, which is
+        why a single number was right for three years and stopped being right
+        the day the export agreement changed.
+        """
+        return self._tariff_is_banded("export")
+
+    def _export_rate_now_p(self):
+        """The export price in force right now. ONE owner for that question.
+
+        Order: the account's banded export schedule, then whatever the rate feed
+        published, then the flat Outgoing default. The default is the last
+        resort and no longer the silent answer — `export_rate_p` was never
+        populated anywhere, so every consumer had been quoting 12p regardless of
+        what the account was on.
+        """
+        if self._export_tariff_is_banded():
+            band = self._flux_export_band_p()
+            if band is not None:
+                return band
+            # 5.142.0: NOT the "published" value below on a banded tariff. Only
+            # this method writes that key (the refresh carries it forward), so
+            # falling back to it re-published whatever band was in force at the
+            # last good refresh — a 16:00 peak price, say — all night. The last
+            # published day carried forward gives the right band for the hour.
+            try:
+                now = datetime.now(timezone.utc)
+                for span in self._flux_planning_spans("flux_export_slots"):
+                    if span.start <= now < span.end:
+                        return round(float(span.p), 4)
+            except Exception as exc:                        # noqa: BLE001
+                self.logger.debug(f"[Flux] carried export band unavailable: {exc!r}")
+            return DEFAULT_EXPORT_RATE_P
+        try:
+            published = float((self.latest_rates_data or {}).get("export_rate_p", 0.0))
+            if published > 0:
+                return published
+        except (TypeError, ValueError):
+            pass
+        return DEFAULT_EXPORT_RATE_P
+
+    def _import_rate_and_basis(self, date_str, fallback_p):
+        """(rate, basis) for one day's imports. Mirror of _export_rate_and_basis."""
+        return self._banded_rate_and_basis("import", date_str, fallback_p)
+
+    def _export_rate_and_basis(self, date_str, fallback_p):
+        """(rate, basis) for one day's exports. ONE owner for that decision.
+
+        `basis` is "weighted" when the day's own half-hourly exports were priced
+        against the published bands, "flat" when a single price genuinely applied
+        all day, and **"estimated"** when the tariff IS banded but the weighting
+        could not be done — no series, a gap in the bands, or a day before the
+        agreement began. That third label matters: calling an unweighted figure
+        "flat" on a banded tariff reads as exact, and it is a guess.
+        """
+        return self._banded_rate_and_basis("export", date_str, fallback_p)
+
+    def _banded_rate_and_basis(self, side, date_str, fallback_p):
+        """(rate, basis) for one side of one day.
+
+        Beyond the three labels above, a banded day on which nothing flowed in
+        that direction is "time-average": the day's bands averaged by the hours
+        each ran. The kWh are zero so the money is unaffected, but a history row
+        with no rate at all reads to every consumer as "rate missing".
+        """
+        try:
+            weighted, reason = self._banded_rate_for_day(side, date_str)
+        except Exception as exc:                        # noqa: BLE001
+            self.logger.debug(f"[Economics] {side} weighting skipped: {exc!r}")
+            weighted, reason = None, "error"
+        if weighted is not None:
+            return weighted, "weighted"
+        if not self._tariff_is_banded(side):
+            return fallback_p, "flat"
+        if reason == "nothing flowed":
+            mean = self._band_day_mean_p(side, date_str)
+            if mean is not None:
+                return mean, "time-average"
+        if reason in ("gap", "no bands"):
+            # 5.129.2: Octopus has not published this side for the day yet. Weigh
+            # it at the last published day's prices (the planner's own figures) and
+            # say so; _reprice_provisional_days puts the published figure in its
+            # place the day Octopus publishes. "estimated" stays for a day that
+            # cannot be priced even that way.
+            try:
+                carried, _ = self._banded_rate_for_day(
+                    side, date_str,
+                    spans=self._flux_planning_spans(self._BAND_SIDES[side][0]))
+            except Exception as exc:                    # noqa: BLE001
+                self.logger.debug(f"[Economics] {side} provisional weighting: {exc!r}")
+                carried = None
+            if carried is not None:
+                return carried, "provisional"
+        return fallback_p, "estimated"
+
+    def _agreement_started(self, side):
+        """When the account's agreement on `side` began, as an aware UTC instant.
+
+        None when unknown — and unknown is not "always". A day before the
+        agreement started was billed on the previous tariff.
+        """
+        raw = str((self.store.get("flux_account_evidence") or {}).get(
+            self._BAND_SIDES[side][2]) or "")
+        if not raw:
+            return None
+        try:
+            started = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return None
+        if started.tzinfo is None:
+            return None
+        return started.astimezone(timezone.utc)
+
+    def _export_agreement_started(self):
+        """When the account's export agreement began, or None."""
+        return self._agreement_started("export")
+
+    def _day_bounds_utc(self, date_str):
+        """[start, end) of a local day as aware UTC instants, or None."""
+        try:
+            day = datetime.strptime(str(date_str), "%Y-%m-%d").date()
+        except (TypeError, ValueError):
+            return None
+        a = _london_localise(datetime(day.year, day.month, day.day))
+        nxt = day + timedelta(days=1)
+        b = _london_localise(datetime(nxt.year, nxt.month, nxt.day))
+        if a is None or b is None:
+            return None
+        return a.astimezone(timezone.utc), b.astimezone(timezone.utc)
+
+    def _day_is_before_agreement(self, side, date_str):
+        """True when the day began before the banded agreement did."""
+        started = self._agreement_started(side)
+        bounds  = self._day_bounds_utc(date_str)
+        return bool(started is not None and bounds is not None and bounds[0] < started)
+
+    def _band_day_mean_p(self, side, date_str):
+        """The day's bands averaged by how long each ran, or None if not covered."""
+        if not self._tariff_is_banded(side) or self._day_is_before_agreement(side, date_str):
+            return None
+        spans  = self._flux_rate_spans(self._BAND_SIDES[side][0])
+        bounds = self._day_bounds_utc(date_str)
+        if not spans or bounds is None:
+            return None
+        priced = self._export_price_over(bounds[0], bounds[1], spans)
+        return round(priced, 4) if priced is not None else None
+
+    def _export_rate_for_day_p(self, date_str):
+        """A day's exports valued at the bands they were sold in, or None."""
+        return self._banded_rate_for_day("export", date_str)[0]
+
+    def _import_rate_for_day_p(self, date_str):
+        """A day's imports valued at the bands they were bought in, or None."""
+        return self._banded_rate_for_day("import", date_str)[0]
+
+    def _banded_rate_for_day(self, side, date_str, spans=None):
+        """(weighted pence, reason). The pence are None whenever the answer would
+        not be a measurement, and `reason` says which refusal it was.
+
+        On a banded tariff one daily number is only meaningful weighted by WHEN
+        the kWh moved: the same day's export is worth roughly six times as much
+        at 17:00 as at 03:00, and import costs more than twice as much.
+
+        REFUSES, rather than approximating, whenever:
+          * the tariff on that side is not banded — the caller's flat rate is exact;
+          * the day started before the agreement did. The switch to Flux is a
+            date: 16 September was billed Tracker and Outgoing and must stay so;
+          * any slot that moved energy is not FULLY covered by published bands.
+            Averaging the covered subset and calling it weighted is the failure
+            this guard exists for;
+          * nothing moved in that direction ("nothing flowed").
+
+        Each slot is apportioned across every band it overlaps rather than priced
+        at the band its start falls in. The rows are written by a 30-minute tick,
+        not on the half hour, so a slot beginning at 15:58 straddles the 16:00
+        peak boundary and the two parts are worth very different money.
+
+        `slot_start`/`slot_end` are naive LOCAL wall time (`datetime.now()` in
+        _log_halfhourly_to_db_impl), so they are localised, not stamped as UTC.
+        """
+        if not self._tariff_is_banded(side):
+            return None, "not banded"
+        slots_key, column, _ = self._BAND_SIDES[side]
+        # `spans` is only passed for a provisional figure (5.129.2); the record of
+        # money otherwise reads what Octopus published and nothing else.
+        if spans is None:
+            spans = self._flux_rate_spans(slots_key)
+        if not spans:
+            return None, "no bands"
+        if self._day_bounds_utc(date_str) is None:
+            return None, "bad date"
+        if self._day_is_before_agreement(side, date_str):
+            return None, "before agreement"
+        db_path = os.path.join(self.data_dir, "energy_timeseries.db")
+        if not os.path.exists(db_path):
+            return None, "no series"
+        con = None
+        try:
+            con = sqlite3.connect(db_path, timeout=5.0)
+            # `column` comes from the fixed _BAND_SIDES table, never from input.
+            rows = con.execute(
+                f"""SELECT slot_start, slot_end, {column}
+                      FROM halfhourly
+                     WHERE slot_start >= ? AND slot_start < ?
+                       AND {column} > 0""",
+                (f"{date_str}T00:00:00", f"{date_str}T23:59:59"),
+            ).fetchall()
+        except Exception as exc:                        # noqa: BLE001
+            self.logger.debug(f"[Flux] {side} weighting unavailable: {exc!r}")
+            return None, "no series"
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+
+        total_kwh = 0.0
+        total_p   = 0.0
+        for slot_start, slot_end, kwh in rows:
+            try:
+                value = float(kwh)
+                a = _london_localise(datetime.strptime(str(slot_start),
+                                                       "%Y-%m-%dT%H:%M:%S"))
+                b = _london_localise(datetime.strptime(str(slot_end),
+                                                       "%Y-%m-%dT%H:%M:%S"))
+            except (TypeError, ValueError):
+                return None, "gap"   # an unreadable row is a gap, not a nothing
+            if a is None or b is None:
+                return None, "gap"
+            a = a.astimezone(timezone.utc)
+            b = b.astimezone(timezone.utc)
+            if value <= 0 or b <= a:
+                continue
+            priced = self._export_price_over(a, b, spans)
+            if priced is None:
+                return None, "gap"   # PARTIAL COVERAGE — refuse the whole day
+            total_kwh += value
+            total_p   += value * priced
+        if total_kwh <= 0:
+            return None, "nothing flowed"
+        return round(total_p / total_kwh, 4), "weighted"
+
+    def _reprice_provisional_days(self, max_days=62):
+        """Put the published price in place of a provisional one (5.129.2).
+
+        A day recorded while Octopus had not published one side of the Flux prices
+        was valued at the last published day's prices and marked "provisional".
+        Once the published schedule covers it, the day is weighed again exactly as
+        any other day, its rate and basis replaced, and — if the whole-house cost
+        had already been settled on the provisional rate — the settled money worked
+        out again from the same kWh and bill, so the tables carry the real figure.
+        A day still not covered is left as it is and tried on the next refresh.
+        """
+        path = os.path.join(self.data_dir, "daily_history.json")
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                records = json.load(fh)
+        except (OSError, ValueError):
+            return 0
+        if not isinstance(records, list):
+            return 0
+        changed = 0
+        for rec in records[-max_days:]:
+            if not isinstance(rec, dict):
+                continue
+            date_str = str(rec.get("date") or "")
+            for side, (rate_key, basis_key) in self._RATE_FIELDS.items():
+                if rec.get(basis_key) != "provisional":
+                    continue
+                try:
+                    weighted, _why = self._banded_rate_for_day(side, date_str)
+                except Exception as exc:                # noqa: BLE001
+                    self.logger.debug(f"[Economics] re-pricing {date_str}: {exc!r}")
+                    continue
+                if weighted is None:
+                    continue
+                old = rec.get(rate_key)
+                rec[rate_key]  = round(float(weighted), 4)
+                rec[basis_key] = "weighted"
+                rec[f"{rate_key}_provisional"] = old
+                self._resettle_day_money(rec)
+                changed += 1
+                try:
+                    shown = datetime.strptime(date_str, "%Y-%m-%d")
+                    shown = f"{shown.day} {shown:%B}"
+                except ValueError:
+                    shown = date_str
+                log(f"[Economics] {shown} re-priced at the {side} prices Octopus has now "
+                    f"published: {float(weighted):.2f}p a kWh, in place of the provisional "
+                    f"{float(old or 0):.2f}p.")
+        if changed:
+            try:
+                _atomic_write_json(path, records)
+            except Exception as exc:                    # noqa: BLE001
+                log(f"[Economics] Could not save the re-priced days: {exc}", level="WARNING")
+                return 0
+        return changed
+
+    @staticmethod
+    def _export_price_over(a, b, spans):
+        """Time-weighted export price across [a, b), or None if not fully covered.
+
+        None is the important half: a slot only partly inside a published
+        schedule cannot be priced, and pricing the part that is covered would
+        report an average of a different period from the one asked about.
+        """
+        total_seconds = (b - a).total_seconds()
+        if total_seconds <= 0:
+            return None
+        covered = 0.0
+        value   = 0.0
+        for span in spans:
+            start = max(a, span.start)
+            end   = min(b, span.end)
+            overlap = (end - start).total_seconds()
+            if overlap > 0:
+                covered += overlap
+                value   += float(span.p) * overlap
+        # A second of slack for boundary arithmetic; anything more is a real gap.
+        if covered < total_seconds - 1.0:
+            return None
+        return value / covered
+
+    @staticmethod
+    def _spans_from_slots(slots):
+        """Octopus rate slots as spans. One reader for the stored schedule and
+        for a past day's schedule fetched to price it (5.148.0)."""
+        spans = []
+        for slot in (slots or []):
+            try:
+                start = datetime.fromisoformat(str(slot["valid_from"]).replace("Z", "+00:00"))
+                raw_to = slot.get("valid_to")
+                if not raw_to:
+                    continue            # open-ended: a flat tariff, not Flux
+                end = datetime.fromisoformat(str(raw_to).replace("Z", "+00:00"))
+                p   = float(slot["value_inc_vat"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            spans.append(_flux_strategy.RateSpan(start=start, end=end, p=p))
+        return spans
+
+    def _refresh_flux_rates(self, force=False):
+        """Fetch the paired Flux import and export schedules, and the ACCOUNT's
+        export agreement.
+
+        Today and tomorrow both, because every decision looks forward to the next
+        02:00 and the planner requires contiguous price coverage to that point.
+        Last-good data and its timestamp are only replaced on success.
+
+        The export side is new: nothing in this plugin has ever fetched an export
+        tariff, because `export_rate_p` has always fallen back to the flat 12p
+        Outgoing rate. On Flux that would price every sale wrongly.
+        """
+        if not self.octopus or _flux_strategy is None:
+            return
+        try:
+            # FAIL CLOSED. A failed account read CLEARS the evidence rather than
+            # leaving the last one standing: keeping stale proof while stamping
+            # fresh public prices is exactly how a house that had left Flux would
+            # go on trading it.
+            evidence = self.octopus.get_account_agreements(force=force)
+            if not evidence:
+                # A FAILED READ KEEPS THE LAST PROOF UNTIL ITS OWN AGE RUNS OUT
+                # (CliveS, review 02-10-2026). Wiping it turned one Octopus
+                # timeout into Flux control switched off until the next good read:
+                # 19:06-19:36 on 1 Oct after a restart. The old worry above was
+                # stale proof kept alive by something else succeeding; the proof
+                # now carries its own fetched_at, which _flux_tariff_verified
+                # holds to FLUX_ACCOUNT_EVIDENCE_MAX_AGE_S, and nothing here
+                # re-stamps it or the prices. A read that SUCCEEDS and says the
+                # house is not on Flux still replaces it at once.
+                self.store["flux_rates_problem"] = (
+                    "the account's agreements could not be read this time; the last "
+                    "proof stands until it is too old")
+                return
+            self.store["flux_account_evidence"] = evidence
+            imp_agreement = evidence.get("import") or {}
+            exp_agreement = evidence.get("export") or {}
+            # THE BILLED PRODUCT, never a probe. `_probe_product_by_prefix`
+            # returns the most recently LAUNCHED matching product, which on a
+            # re-versioned tariff is not the one this house is on — so the rates
+            # would come from a product nobody is billed for. No probe and no
+            # fallback may arm trading.
+            imp_code   = imp_agreement.get("product_code")
+            exp_code   = exp_agreement.get("product_code")
+            imp_tariff = imp_agreement.get("tariff_code")
+            exp_tariff = exp_agreement.get("tariff_code")
+            if not (imp_code and exp_code and imp_tariff and exp_tariff):
+                self.store["flux_rates_problem"] = (
+                    "the account's own Flux import and export products could not both "
+                    "be identified, and no probed product may stand in for them")
+                return
+            # YESTERDAY, today and tomorrow. Yesterday is not optional: the
+            # daily history is written just after midnight for the day that has
+            # just ENDED, and without its bands that write cannot be weighted —
+            # it would silently fall back to a flat rate every single night.
+            #
+            # 5.141.0: ALL SIX FETCHES OR NOTHING. A single failed day (a timeout, the
+            # rate-limit guard) used to come back as [] and be stitched in with the
+            # other days, so the stored schedule had a hole where today should be,
+            # flux_rates_at was re-stamped as fresh, and Flux refused to plan until
+            # the next good refresh. A failure now keeps the last good schedule and
+            # its own timestamp. A day Octopus answers with no slots is not a
+            # failure: that is the unpublished-side case _flux_planning_spans
+            # carries forward.
+            today = _london_today()
+            imp, exp, failed = [], [], []
+            for day in (today - timedelta(days=1), today, today + timedelta(days=1)):
+                for side, code, tariff, into in (("import", imp_code, imp_tariff, imp),
+                                                 ("export", exp_code, exp_tariff, exp)):
+                    got = self.octopus._fetch_rate_schedule(code, tariff, day,
+                                                            failed_as_none=True)
+                    if got is None:
+                        failed.append(f"{side} {day.isoformat()}")
+                    else:
+                        into.extend(got)
+            if failed:
+                problem = ("the Flux rate fetch failed for " + ", ".join(failed)
+                           + "; keeping the last good schedule")
+                if self.store.get("flux_rates_problem") != problem:
+                    log(f"[Flux] {problem[0].upper()}{problem[1:]}", level="WARNING")
+                self.store["flux_rates_problem"] = problem
+                return
+            if not imp or not exp:
+                self.store["flux_rates_problem"] = "the Flux rate schedules came back empty"
+                return
+            self.store["flux_import_slots"]  = imp
+            self.store["flux_export_slots"]  = exp
+            self.store["flux_rates_at"]      = time.time()
+            self.store["flux_rates_problem"] = ""
+            # 5.129.2: a day valued on carried prices gets the published ones now.
+            try:
+                self._reprice_provisional_days()
+            except Exception as exc:                    # noqa: BLE001
+                self.logger.debug(f"[Economics] provisional re-pricing failed: {exc!r}")
+            try:
+                self._backfill_grid_only_rates()
+            except Exception as exc:                    # noqa: BLE001
+                self.logger.debug(f"[Economics] grid-only backfill failed: {exc!r}")
+        except Exception as exc:                        # noqa: BLE001
+            self.store["flux_rates_problem"] = f"{type(exc).__name__}: {exc}"
+            self.logger.debug(f"[Flux] rate refresh failed: {exc!r}")
+
+    def _log_tariff_override_setting(self):
+        """Say loudly, at startup and on every prefs save, that a tariff is being forced.
+
+        An override that is quietly left on is worse than no override at all: the
+        planner would keep making decisions for a tariff the house is not on, and
+        nothing in the log would say so. Announcing it on every prefs save and every
+        start is what makes the armed state observable.
+        """
+        try:
+            forced = (self.pluginPrefs.get("tariffOverride") or "").strip().lower()
+            if forced in ("", "auto", "none"):
+                return
+            log(f"[Octopus] TARIFF OVERRIDE IS ON — the plugin is planning as though the "
+                f"house were on '{forced}'. This is a rehearsal setting: it does not "
+                f"change what Octopus bills, and it should be set back to Automatic once "
+                f"the real tariff matches. Plugins -> Sigenergy Manager -> Configure.",
+                level="WARNING")
+        except Exception as exc:
+            self.logger.debug(f"[Octopus] override announcement skipped: {exc!r}")
