@@ -21,6 +21,10 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.150.15 - 4 December 2026
+
+Pure move, stage 10: 19 methods (away detection, the home profile accumulate/prune/rebuild/day shapes, weekly routine, day profiles, measured uplifts, home today kWh, the profile save and load, PV tracking, _forecast_kwh_between, _refresh_forecast) moved verbatim into `plugin_profile.py` as `ProfileMixin`. New tests: StopThread leaves _cold_warmup_tick with its lock released, and _check_scheduled_import runs inside _state_lock; the Plugin method floor is exact (69). Audited by Fable 5.2 (all 30 stage mutations and all 8 lock mutations caught). Suite 3049.
+
 ## v5.150.14 - 4 December 2026
 
 Pure move, stage 9: 36 methods (cheap-window import, cold warm-up, _force_charge, _import_ems_mode, _check_pv_first_charge, _verify_ems_registers, scheduled import, the safe-baseline disengage, the policy and absolute floors, the day-rate import record) moved verbatim into `plugin_import.py` as `ImportControlMixin`. Audited by Fable 5.2 (21 of 24 mutations caught; the three misses predate the move: the StopThread re-raise in _cold_warmup_tick and the lock in _check_scheduled_import have no test). Suite 3045.

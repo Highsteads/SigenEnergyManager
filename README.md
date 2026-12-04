@@ -2,7 +2,7 @@
 
 **Runs a Sigenergy solar battery from Indigo, so the house buys as little from the grid as it can.**
 
-**Version:** 5.150.14 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
+**Version:** 5.150.15 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
 
 **[Read the full guide](https://highsteads.github.io/SigenEnergyManager/)** — setting up, how it decides what the battery does, and what to do when something goes wrong.
 
@@ -54,6 +54,8 @@ The [full guide](https://highsteads.github.io/SigenEnergyManager/) goes through 
 
 ## What's new
 
+**5.150.15 (4 December 2026)** - Nothing changes in what the plugin does. The home consumption profile, away detection and solar tracking code moves into a file of its own, plugin_profile.py, word for word. This is the tenth of several such moves.
+
 **5.150.14 (4 December 2026)** - Nothing changes in what the plugin does. The cheap-window charge, cold warm-up, scheduled import and inverter register code moves into a file of its own, plugin_import.py, word for word. This is the ninth of several such moves.
 
 **5.150.13 (4 December 2026)** - Nothing changes in what the plugin does. The energy accounting, daily history and cost code moves into a file of its own, plugin_accounting.py, word for word. This is the eighth of several such moves.
@@ -67,8 +69,6 @@ The [full guide](https://highsteads.github.io/SigenEnergyManager/) goes through 
 **5.150.9 (4 December 2026)** - Nothing changes in what the plugin does. The storm, power-cut, export lockout and backup reserve code moves into a file of its own, plugin_resilience.py, word for word. This is the fourth of several such moves.
 
 **5.150.8 (4 December 2026)** - Nothing changes in what the plugin does. The Happy Hour, Saving Sessions and free-hour code moves into a file of its own, plugin_events.py, word for word. This is the third of several such moves.
-
-**5.150.7 (4 December 2026)** - Nothing changes in what the plugin does. The VPP and Axle code moves out of the plugin's largest file into a file of its own, plugin_vpp.py, word for word. This is the second of several such moves.
 
 Every version is listed in the [version history](https://highsteads.github.io/SigenEnergyManager/changelog.html).
 

@@ -2387,6 +2387,53 @@ class TestDisabledAndRestartRecovery(unittest.TestCase):
         self.assertEqual(ex.targets(), [])
 
 
+class _RecordingLock:
+    """A lock double that records acquire and release, and the calls made between them."""
+
+    def __init__(self, events):
+        self.events = events
+
+    def __enter__(self):
+        self.events.append("acquire")
+        return self
+
+    def __exit__(self, *exc):
+        self.events.append("release")
+        return False
+
+
+class TestImportControlLocking(unittest.TestCase):
+    """The import-control methods that take the state lock themselves (5.150.14 review)."""
+
+    def test_the_cold_warmup_tick_lets_stop_thread_out_and_releases_the_lock(self):
+        p = _mk_plugin()
+        events = []
+        p._state_lock = _RecordingLock(events)
+        p._cold_warmup_step = MagicMock(side_effect=p.StopThread())
+        with self.assertRaises(p.StopThread):
+            p._cold_warmup_tick()
+        self.assertEqual(events, ["acquire", "release"])
+        p.logger.exception.assert_not_called()
+
+    def test_the_cold_warmup_tick_still_swallows_an_ordinary_error_and_logs_it(self):
+        p = _mk_plugin()
+        events = []
+        p._state_lock = _RecordingLock(events)
+        p._cold_warmup_step = MagicMock(side_effect=RuntimeError("boom"))
+        p._cold_warmup_tick()
+        self.assertEqual(events, ["acquire", "release"])
+        p.logger.exception.assert_called_once()
+
+    def test_check_scheduled_import_runs_its_impl_under_the_state_lock(self):
+        p = _mk_plugin()
+        events = []
+        p._state_lock = _RecordingLock(events)
+        p._check_scheduled_import_impl = MagicMock(
+            side_effect=lambda: events.append("impl") or "result")
+        self.assertEqual(p._check_scheduled_import(), "result")
+        self.assertEqual(events, ["acquire", "impl", "release"])
+
+
 class TestSupervisorShutdown(unittest.TestCase):
     """A Modbus read stopped by plugin shutdown raises StopThread from self.sleep().
     The supervisor's broad except must let it through, not log it as a fault and run
