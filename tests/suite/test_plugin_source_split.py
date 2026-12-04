@@ -12,6 +12,7 @@
 #              stage 9: plugin_import.py, class ImportControlMixin;
 #              stage 10: plugin_profile.py, class ProfileMixin;
 #              stage 11: plugin_devices.py, class DevicesMixin;
+#              stage 12: plugin_manager.py, class ManagerMixin;
 #              every plugin_*.py that defines a *Mixin class is covered automatically):
 #              the methods are found by the source helper, bound to plugin.py's globals,
 #              and defined in one place only.
@@ -85,7 +86,8 @@ MIN_METHODS = {"FluxMixin": 45, "VppMixin": 57, "OctopusEventsMixin": 37,
                 "AccountingMixin": 40,
                 "ImportControlMixin": 36,
                 "ProfileMixin": 19,
-                "DevicesMixin": 10}
+                "DevicesMixin": 10,
+                "ManagerMixin": 20}
 
 
 # Tariff methods that left Plugin in stage 7 (checked by name so none comes back by accident).
@@ -125,6 +127,14 @@ DEVICES_METHODS_MOVED = {"_ensure_pause_variable", "_set_device_initial_state", 
                          "_sigenergy_folder_id", "_ensure_var", "_find_device"}
 
 
+# Decision-engine methods that left Plugin in stage 12.
+MANAGER_METHODS_MOVED = {"_evaluate_manager", "_evaluate_manager_impl", "_hold_dawn_forecast",
+                         "_build_manager_snapshot", "_act_on_decision", "_apply_seasonal_override",
+                         "_dawn_target_pct", "_solar_refill_outlook", "_set_manager_paused",
+                         "_set_flood_prev_target", "_record_bank_first_metrics",
+                         "_log_manager_decision", "_event_cover", "_tariff_pending"}
+
+
 def _own_functions(cls):
     """Every function-like member the class defines itself: plain functions, staticmethods,
     classmethods and properties (a property is a method too, e.g. AccountingMixin._econ)."""
@@ -146,7 +156,7 @@ class TestThePluginSourceSplit(unittest.TestCase):
 
     def test_the_helper_finds_a_moved_method_and_a_remaining_one_and_fails_on_a_missing_one(self):
         for name in ("_flux_supervisor_tick", "_vpp_transition", "_poll_axle_account",
-                     "_check_saving_sessions", "_apply_storm_result", "get_dashboard_data", "menuShowStatus", "actionPauseManager", "_build_tariff_data", "_write_daily_history", "_verify_ems_registers", "_load_home_profile", "_update_inverter_device", "_tick"):
+                     "_check_saving_sessions", "_apply_storm_result", "get_dashboard_data", "menuShowStatus", "actionPauseManager", "_build_tariff_data", "_write_daily_history", "_verify_ems_registers", "_load_home_profile", "_update_inverter_device", "_evaluate_manager_impl", "_tick"):
             self.assertEqual(_plugin_source.find_method(name).name, name)
         self.assertIn("def _flux_supervisor_tick", _plugin_source.method_source("_flux_supervisor_tick"))
         self.assertIn("def _vpp_transition", _plugin_source.method_source("_vpp_transition"))
@@ -167,12 +177,13 @@ class TestThePluginSourceSplit(unittest.TestCase):
         self.assertIn("plugin_import.py", files)
         self.assertIn("plugin_profile.py", files)
         self.assertIn("plugin_devices.py", files)
+        self.assertIn("plugin_manager.py", files)
         src = _plugin_source.plugin_source()
         self.assertGreaterEqual(len(MIXINS), 2)
         for mod, cname in MIXINS:
             self.assertIn(f"class {cname}:", src)
             self.assertIn(getattr(plugin, cname), plugin.Plugin.__mro__)
-        self.assertIn("class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, DashboardMixin, MenusActionsMixin, TariffsMixin, AccountingMixin, ImportControlMixin, ProfileMixin, DevicesMixin, indigo.PluginBase)", src)
+        self.assertIn("class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, DashboardMixin, MenusActionsMixin, TariffsMixin, AccountingMixin, ImportControlMixin, ProfileMixin, DevicesMixin, ManagerMixin, indigo.PluginBase)", src)
 
     def test_every_mixin_has_a_size_floor(self):
         self.assertEqual(sorted(MIN_METHODS), sorted(c for _m, c in MIXINS),
@@ -229,6 +240,7 @@ class TestThePluginSourceSplit(unittest.TestCase):
         self.assertEqual([n for n in own if n in IMPORT_METHODS_MOVED], [])
         self.assertEqual([n for n in own if n in PROFILE_METHODS_MOVED], [])
         self.assertEqual([n for n in own if n in DEVICES_METHODS_MOVED], [])
+        self.assertEqual([n for n in own if n in MANAGER_METHODS_MOVED], [])
 
     def test_the_events_mixin_holds_the_helpers_only_it_uses(self):
         """The five helpers whose names do not say happy/saving/free-hour live in the events
@@ -364,8 +376,9 @@ class TestThePluginSourceSplit(unittest.TestCase):
             self.assertIn(name, vars(plugin.Plugin))
         # Stage 8 moved the accounting ones (_resettle_day_money, _house_cost_prices,
         # _shadow_tariff_baseline) to AccountingMixin; the decision ones stay on Plugin.
+        # Stage 12 moved _tariff_pending to ManagerMixin with the rest of the decision engine.
         self.assertNotIn("_tariff_pending", held)
-        self.assertIn("_tariff_pending", vars(plugin.Plugin))
+        self.assertIn("_tariff_pending", vars(plugin.ManagerMixin))
         # Stage 9 moved the day-rate import records to ImportControlMixin.
         for name in ("_note_day_rate_import", "_day_rate_import_today"):
             self.assertNotIn(name, held)
@@ -386,10 +399,13 @@ class TestThePluginSourceSplit(unittest.TestCase):
         for name in ACCOUNTING_METHODS_MOVED:
             self.assertIn(name, held)
             self.assertNotIn(name, vars(plugin.Plugin))
-        for name in ("_tick", "_poll_modbus", "_apply_modbus_result", "_evaluate_manager_impl",
-                     "_act_on_decision", "shutdown", "startup", "_backup_data_dir"):
+        for name in ("_tick", "_poll_modbus", "_apply_modbus_result",
+                     "shutdown", "startup", "_backup_data_dir"):
             self.assertNotIn(name, held)
             self.assertIn(name, vars(plugin.Plugin))
+        for name in ("_evaluate_manager_impl", "_act_on_decision"):   # ManagerMixin since stage 12
+            self.assertNotIn(name, held)
+            self.assertIn(name, vars(plugin.ManagerMixin))
         # Stage 10 moved the home-profile load and save to ProfileMixin.
         for name in ("_save_home_profile", "_load_home_profile"):
             self.assertNotIn(name, held)
@@ -404,11 +420,13 @@ class TestThePluginSourceSplit(unittest.TestCase):
         for name in IMPORT_METHODS_MOVED:
             self.assertIn(name, held)
             self.assertNotIn(name, vars(plugin.Plugin))
-        for name in ("_act_on_decision", "_evaluate_manager_impl", "_build_manager_snapshot",
-                     "_hand_back_for_stop", "prepare_to_sleep", "shutdown", "_set_flood_prev_target",
-                     "_record_bank_first_metrics"):
+        for name in ("_hand_back_for_stop", "prepare_to_sleep", "shutdown"):
             self.assertNotIn(name, held)
             self.assertIn(name, vars(plugin.Plugin))
+        for name in ("_act_on_decision", "_evaluate_manager_impl", "_build_manager_snapshot",
+                     "_set_flood_prev_target", "_record_bank_first_metrics"):   # ManagerMixin since stage 12
+            self.assertNotIn(name, held)
+            self.assertIn(name, vars(plugin.ManagerMixin))
 
     def test_the_profile_methods_live_in_the_profile_mixin(self):
         """Checks WHERE the methods live, not who calls them: the consumption profile, away
@@ -420,10 +438,12 @@ class TestThePluginSourceSplit(unittest.TestCase):
         for name in PROFILE_METHODS_MOVED:
             self.assertIn(name, held)
             self.assertNotIn(name, vars(plugin.Plugin))
+        self.assertNotIn("__init__", held)
+        self.assertIn("__init__", vars(plugin.Plugin))
         for name in ("_hold_dawn_forecast", "_apply_seasonal_override", "_dawn_target_pct",
-                     "_solar_refill_outlook", "__init__"):
+                     "_solar_refill_outlook"):   # ManagerMixin since stage 12
             self.assertNotIn(name, held)
-            self.assertIn(name, vars(plugin.Plugin))
+            self.assertIn(name, vars(plugin.ManagerMixin))
         self.assertIs(plugin.Plugin._load_home_profile, plugin.ProfileMixin._load_home_profile)
 
     def test_the_device_and_variable_methods_live_in_the_devices_mixin(self):
@@ -437,8 +457,28 @@ class TestThePluginSourceSplit(unittest.TestCase):
             self.assertIn(name, held)
             self.assertNotIn(name, vars(plugin.Plugin))
         for name in ("deviceStartComm", "deviceStopComm", "didDeviceCommPropertyChange",
-                     "triggerStartProcessing", "triggerStopProcessing", "_set_manager_paused",
-                     "_write_site_config", "_pack_count", "_hold_dawn_forecast"):
+                     "triggerStartProcessing", "triggerStopProcessing",
+                     "_write_site_config", "_pack_count"):
+            self.assertNotIn(name, held)
+            self.assertIn(name, vars(plugin.Plugin))
+        for name in ("_set_manager_paused", "_hold_dawn_forecast"):   # ManagerMixin since stage 12
+            self.assertNotIn(name, held)
+            self.assertIn(name, vars(plugin.ManagerMixin))
+
+    def test_the_decision_engine_methods_live_in_the_manager_mixin(self):
+        """Checks WHERE the methods live, not who calls them: evaluation, the decision, the
+        snapshot, the bank-first metrics and the pause control are on ManagerMixin and not in
+        Plugin's own body, while the lifecycle, the tick, the Modbus poll, the Axle ledger
+        and VPP event helpers, the shared price helper and the notification helpers stay."""
+        held = set(_own_functions(plugin.ManagerMixin))
+        for name in MANAGER_METHODS_MOVED:
+            self.assertIn(name, held)
+            self.assertNotIn(name, vars(plugin.Plugin))
+        for name in ("__init__", "startup", "shutdown", "runConcurrentThread", "_tick",
+                     "_poll_modbus", "_apply_modbus_result", "_init_modules", "_get_data_dir",
+                     "_send_pushover", "_wear_p_per_kwh", "_cover_track_factor",
+                     "_check_ledger_freshness", "_window_for_event_date", "_ledger_has_figure_for",
+                     "_event_is_daytime", "_export_is_daylight", "variableUpdated"):
             self.assertNotIn(name, held)
             self.assertIn(name, vars(plugin.Plugin))
 

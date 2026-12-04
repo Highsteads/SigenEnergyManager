@@ -21,6 +21,10 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.150.17 - 4 December 2026
+
+Pure move, stage 12: 20 methods (_evaluate_manager and its impl, _hold_dawn_forecast, _build_manager_snapshot, _act_on_decision, _apply_seasonal_override, _dawn_target_pct, _set_manager_paused, _set_flood_prev_target, the bank-first and solar-overflow shadow records, _publish_flood_preview, _note_import_hold, _tariff_pending, the three log methods, _solar_refill_outlook, _event_cover) moved verbatim into `plugin_manager.py` as `ManagerMixin`. New tests/suite/test_device_lifecycle.py pins seven device and trigger behaviours no test held. Plugin method floor exact at 39; plugin.py is 4,380 lines. Audited by Fable 5.2. Suite 3060.
+
 ## v5.150.16 - 4 December 2026
 
 Pure move, stage 11: 10 methods (_set_device_initial_state, the inverter/manager/forecast device updates, _ensure_var, _ensure_pause_variable, _sigenergy_folder_id, _find_device, _trigger_event) moved verbatim into `plugin_devices.py` as `DevicesMixin`. New tests: Plugin built through its real __init__ restores the home profile; _refresh_consumption_profile runs its impl inside _state_lock. Every mkdtemp in tests/suite goes through tests/suite/_tmpdirs.py and is removed at exit (a run left 1238 empty folders before, 0 now). Plugin method floor exact at 59. Audited by Fable 5.2. Suite 3052.
