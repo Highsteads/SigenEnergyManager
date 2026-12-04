@@ -1355,3 +1355,22 @@ class FluxMixin:
         if decision.reason == _flux_strategy.OUTSIDE_WINDOWS_REASON:
             return
         log(f"[Flux] {_flux_strategy.describe(decision)}")
+
+    def _cover_track_factor(self):
+        """Today's PV tracking with no lower limit, for the Axle cover (5.125.4).
+
+        The manager's factor stops at 0.6 so a dark morning cannot write off the
+        afternoon. For the cover that limit is the wrong way round: on a day
+        forecast at 34 kWh that brought 6, it still counted on about 20, bought
+        too little and left the house on the grid after the event. The same
+        accumulators and weighting, and the same "1.0 until there is enough to
+        judge" and partial-day rules as the manager's factor.
+        """
+        if self.store.get("pv_track_date") != _local_today_str():
+            return 1.0
+        if self.store.get("pv_track_ratio") is None:
+            return 1.0
+        factor, _ratio = _pv_tracking_factor(self.store.get("pv_track_actual_kwh", 0.0),
+                                             self.store.get("pv_track_forecast_kwh", 0.0),
+                                             min_factor=0.0)
+        return factor

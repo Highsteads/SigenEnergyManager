@@ -7,6 +7,10 @@ nav_order: 9
 
 The newest version is at the top. A fuller, technical record of the recent versions is in the [developer changelog](plugin-changelog.md).
 
+## 5.150.18 - 4 December 2026
+
+Nothing changes in what the plugin does. The last few VPP, ledger and Flux helpers move into the files that use them, word for word. This finishes splitting the plugin's largest file, which has gone from about 19,200 lines to about 4,200.
+
 ## 5.150.17 - 4 December 2026
 
 Nothing changes in what the plugin does. The code that decides what the battery does each tick moves into a file of its own, plugin_manager.py, word for word. This is the twelfth of these moves.

@@ -21,6 +21,10 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.150.18 - 4 December 2026
+
+Pure move, stage 13: _check_ledger_freshness, _window_for_event_date, _ledger_has_figure_for, _event_is_daytime and _export_is_daylight appended verbatim to VppMixin; _cover_track_factor appended to FluxMixin; _wear_p_per_kwh stays on Plugin (manager and Flux share it). New tests/suite/test_manager_behaviour.py pins behaviours no test held: the October-to-March winter buffer and its month boundaries, variableUpdated pause and resume, the Pause and Resume actions, the crash-safe flood target save, the first tick running the ledger check, and the cover forecast using _cover_track_factor. Plugin now holds 33 methods (floor exact). Audited by Fable 5.2, including a whole-split comparison with installed 5.150.6: 412 methods, none changed. Suite 3073.
+
 ## v5.150.17 - 4 December 2026
 
 Pure move, stage 12: 20 methods (_evaluate_manager and its impl, _hold_dawn_forecast, _build_manager_snapshot, _act_on_decision, _apply_seasonal_override, _dawn_target_pct, _set_manager_paused, _set_flood_prev_target, the bank-first and solar-overflow shadow records, _publish_flood_preview, _note_import_hold, _tariff_pending, the three log methods, _solar_refill_outlook, _event_cover) moved verbatim into `plugin_manager.py` as `ManagerMixin`. New tests/suite/test_device_lifecycle.py pins seven device and trigger behaviours no test held. Plugin method floor exact at 39; plugin.py is 4,380 lines. Audited by Fable 5.2. Suite 3060.

@@ -2779,3 +2779,198 @@ class VppMixin:
                     event=True)
         except Exception as exc:
             self.logger.debug(f"[VPP] Axle account setting log skipped: {exc}")
+
+    def _check_ledger_freshness(self):
+        """Compare the ledger's age against the threshold and report through
+        _record_vpp_ledger_status. Pure local work — the summary is served from
+        an mtime-keyed cache, so this costs nothing on a quiet tick.
+
+        NEVER IMPORTED is reported distinctly from OLD. An empty ledger has an
+        age of None, and treating that as fresh would be the absent-state fault
+        this estate keeps meeting: a feed that has never delivered once would
+        read healthier than one a day late.
+        """
+        if not self.pluginPrefs.get("axleEnabled", False):
+            self._record_vpp_ledger_status("")   # not an Axle user; nothing to feed
+            return
+
+        try:
+            summary = self._vpp_ledger_summary() or {}
+        except Exception as exc:
+            self.logger.debug(f"[VPP] Ledger freshness check skipped: {exc}")
+            return
+
+        # The verdict itself lives in vpp_ledger.ledger_problem, so a test can
+        # drive it directly - see the note there. This method's remaining job is
+        # to fetch the summary, read the pref and report.
+        limit_days = _as_float(self.pluginPrefs.get("ledgerStaleDays"), 7.0)
+        self._record_vpp_ledger_status(_vpp_ledger.ledger_problem(summary, limit_days))
+
+    def _window_for_event_date(self, event_date):
+        """(start_iso, end_iso) for the VPP window this plugin drove on a date.
+
+        The settlement email never states the event's clock times in text - in
+        the specimen they are drawn inside the chart image, where no parser can
+        reach them. It does not matter: we DROVE the window, so we hold it to the
+        second in our own ledger rows. The email brings the money, this brings
+        the window.
+
+        Matches on the LOCAL calendar date, because that is the date the email
+        names ("Sun 16th August"), while the rows are stored in UTC - a summer
+        evening event at 19:00 UTC is the 16th in both, but a late one is not.
+        """
+        try:
+            ledger = _vpp_ledger.load_ledger(self._vpp_ledger_path())
+        except Exception as exc:
+            self.logger.debug(f"[VPP] Window lookup failed: {exc}")
+            return None
+        # Our own rows first - we drove those windows. Then Axle's own event
+        # list, which covers events from BEFORE self-drive shipped and any we
+        # did not drive at all (the plugin down, or an event we never saw).
+        # Without the second source, a settlement for an event we missed can
+        # never be filed, and the money would arrive with nothing recording it.
+        rows = list(ledger.get("local") or [])
+        rows += [e for e in ((ledger.get("axle") or {}).get("events") or [])
+                 if isinstance(e, dict)]
+        for row in rows:
+            start = row.get("start_time")
+            end   = row.get("end_time")
+            if not start or not end:
+                continue
+            try:
+                local = _to_london(datetime.fromisoformat(str(start)))
+            except (TypeError, ValueError):
+                continue
+            if local.date() == event_date:
+                return (str(start), str(end))
+        return None
+
+    def _ledger_has_figure_for(self, start_iso):
+        """Does the ledger already hold Axle's own settled figure for this window?
+
+        The question a refusal has to ask before it complains. A message we
+        cannot parse matters only when nothing else has supplied the money —
+        once the account import has, there is nothing for anyone to do and
+        nothing to say.
+
+        A genuine 0p row counts as a figure: Axle record a nil event as a real
+        transaction, and treating it as missing would nag for ever about an
+        event that settled correctly at nothing.
+        """
+        if not start_iso:
+            return False
+        try:
+            ledger = _vpp_ledger.load_ledger(self._vpp_ledger_path())
+            if ledger.get("load_error"):
+                return False        # unknown is not "already held"
+            key = str(start_iso)[:16]
+            for tx in (ledger.get("axle") or {}).get("transactions") or []:
+                if not isinstance(tx, dict):
+                    continue
+                if (tx.get("transaction_type") or "").strip() != "flex event":
+                    continue
+                if str(tx.get("start_time") or "")[:16] == key:
+                    return True
+        except Exception as exc:
+            self.logger.debug(f"[VPP] Ledger check skipped: {exc}")
+        return False
+
+    def _event_is_daytime(self, event_start):
+        """Return True if event_start falls within the solar generation window.
+
+        Uses _dawn_times (first PV slot above threshold) and the hourly forecast
+        (last non-zero slot) to bracket the solar window for the event's date.
+        Returns False if event_start is None or solar data is unavailable —
+        night-event behaviour is the safe fallback.
+        """
+        if event_start is None:
+            return False
+
+        fcast      = self.latest_forecast_data or {}
+        dawn_times = fcast.get("_dawn_times", {})
+
+        # Convert event start to local (London) time for date lookup. An hour's
+        # error here flips a dusk-edge window to "daytime" and runs mode 0x05
+        # when it should run 0x06 (or the reverse — the 15-Jun-2026 PV
+        # curtailment), so this must not degrade silently.
+        if _london_tz() is None:
+            _warn_no_tzdb()
+        event_local = _to_london(event_start)
+
+        event_date_str = event_local.strftime("%Y-%m-%d")
+
+        # Dawn: first PV-generating slot on the event's date
+        dawn = dawn_times.get(event_date_str)
+        if dawn is None:
+            return False   # no solar expected that day
+
+        # Dusk: last slot with non-zero generation on the event's date
+        # Check both today and tomorrow hourly dicts
+        dusk = None
+        for hourly_key in ("_hourly_p50_today", "_hourly_p50_tomorrow"):
+            hourly = fcast.get(hourly_key, {})
+            for slot_str in sorted(hourly.keys(), reverse=True):
+                if slot_str.startswith(event_date_str) and hourly[slot_str] > 0:
+                    try:
+                        dt_naive = datetime.strptime(slot_str, "%Y-%m-%d %H:%M:%S")
+                        # Forecast slots are local wall-clock, so localise (not
+                        # stamp) — see _london_localise on why that distinction
+                        # cannot be hand-rolled per site.
+                        dusk = _london_localise(dt_naive) or dt_naive
+                    except Exception:
+                        pass
+                    break
+            if dusk is not None:
+                break
+
+        if dusk is None:
+            return False   # can't determine dusk — treat as night
+
+        # Compare event_start against the solar window
+        try:
+            return dawn <= event_start <= dusk
+        except TypeError:
+            # Mixed tz-aware / naive — strip timezone for comparison
+            def _naive(dt):
+                return dt.replace(tzinfo=None) if getattr(dt, "tzinfo", None) else dt
+            return _naive(dawn) <= _naive(event_start) <= _naive(dusk)
+
+    def _export_is_daylight(self, now_utc=None):
+        """Is there sun on the roof RIGHT NOW? Picks 0x05 (PV-first) over 0x06 (ESS-first).
+
+        READ AT DRIVE TIME, NEVER LATCHED. _drive_vpp_export used to read
+        store["vpp_is_daytime"], which ONLY the VPP state machine ever writes
+        (_vpp_transition, on entry to VPP_ACTIVE). Every other caller of the driver
+        — today the Octopus Saving Session — therefore steered on a flag left behind
+        by the last VPP window, which can be days old and is not about now at all.
+
+        Live cost, 07-Sep-2026: a Saving Session ran 18:00-19:00 BST with the flag
+        stale-False from a plugin restart, so the driver chose night_export (0x06).
+        PV read 932 W at 17:00:45 UTC and 0 W at 17:01:06 — twenty-one seconds after
+        the mode commit — and stayed at zero for the next 57 minutes, with sunset
+        still 1h42m away. Roughly 0.3-0.5 kWh of free solar thrown away and taken
+        out of the battery instead (estimated from the 932 W measured at the commit
+        decaying to the 25-66 W measured an hour later under 0x05; the uncurtailed
+        case was never run, so it cannot be measured exactly).
+
+        UNKNOWN RESOLVES TO DAYLIGHT, and the asymmetry is the whole argument. The
+        two modes are not equal-and-opposite: daytime_export's own docstring records
+        that at PV == 0 mode 0x05 "behaves exactly like night_export", so guessing
+        daylight in the dark costs nothing whatever, while guessing dark in daylight
+        curtails the array to zero for the length of the window. So a missing
+        forecast must not fall through to 0x06. (_event_is_daytime keeps its own
+        night-is-safe fallback: its other callers ask a different question — what
+        the discharge floor should be, and whether a zero-PV window deserves a
+        "curtailed" verdict — where an unwarranted daylight answer is the costly one.)
+
+        The latched store flag is left alone: the post-window summary wants
+        "was this a daylight window", decided once, and that is a fair question.
+        """
+        fcast = self.latest_forecast_data or {}
+        if not fcast.get("_dawn_times") and not fcast.get("_hourly_p50_today"):
+            return True   # no forecast to reason from — assume sun, the cheap error
+        try:
+            return bool(self._event_is_daytime(now_utc or datetime.now(timezone.utc)))
+        except Exception as exc:
+            self.logger.debug(f"[VPP] Daylight check failed ({exc}) — assuming daylight")
+            return True

@@ -13,6 +13,8 @@
 #              stage 10: plugin_profile.py, class ProfileMixin;
 #              stage 11: plugin_devices.py, class DevicesMixin;
 #              stage 12: plugin_manager.py, class ManagerMixin;
+#              stage 13: five Axle ledger and VPP daylight methods appended to VppMixin,
+#              _cover_track_factor appended to FluxMixin;
 #              every plugin_*.py that defines a *Mixin class is covered automatically):
 #              the methods are found by the source helper, bound to plugin.py's globals,
 #              and defined in one place only.
@@ -78,7 +80,7 @@ MIXINS = _mixins()
 
 # The fewest methods each mixin may hold. A new mixin has no entry, so this table has to
 # be extended when one is added (test_every_mixin_has_a_size_floor).
-MIN_METHODS = {"FluxMixin": 45, "VppMixin": 57, "OctopusEventsMixin": 37,
+MIN_METHODS = {"FluxMixin": 46, "VppMixin": 62, "OctopusEventsMixin": 37,
                 "ResilienceMixin": 17,
                 "DashboardMixin": 22,
                 "MenusActionsMixin": 23,
@@ -468,19 +470,34 @@ class TestThePluginSourceSplit(unittest.TestCase):
     def test_the_decision_engine_methods_live_in_the_manager_mixin(self):
         """Checks WHERE the methods live, not who calls them: evaluation, the decision, the
         snapshot, the bank-first metrics and the pause control are on ManagerMixin and not in
-        Plugin's own body, while the lifecycle, the tick, the Modbus poll, the Axle ledger
-        and VPP event helpers, the shared price helper and the notification helpers stay."""
+        Plugin's own body, while the lifecycle, the tick, the Modbus poll, the shared price helper
+        and the notification helpers stay."""
         held = set(_own_functions(plugin.ManagerMixin))
         for name in MANAGER_METHODS_MOVED:
             self.assertIn(name, held)
             self.assertNotIn(name, vars(plugin.Plugin))
         for name in ("__init__", "startup", "shutdown", "runConcurrentThread", "_tick",
                      "_poll_modbus", "_apply_modbus_result", "_init_modules", "_get_data_dir",
-                     "_send_pushover", "_wear_p_per_kwh", "_cover_track_factor",
-                     "_check_ledger_freshness", "_window_for_event_date", "_ledger_has_figure_for",
-                     "_event_is_daytime", "_export_is_daylight", "variableUpdated"):
+                     "_send_pushover", "_wear_p_per_kwh", "variableUpdated"):
             self.assertNotIn(name, held)
             self.assertIn(name, vars(plugin.Plugin))
+        # Stage 13 moved the ledger and VPP daylight methods to VppMixin, the cover factor to FluxMixin.
+        for name in ("_check_ledger_freshness", "_window_for_event_date", "_ledger_has_figure_for",
+                     "_event_is_daytime", "_export_is_daylight", "_cover_track_factor"):
+            self.assertNotIn(name, held)
+            self.assertNotIn(name, vars(plugin.Plugin))
+
+    def test_the_ledger_vpp_and_cover_methods_were_appended_to_the_existing_mixins(self):
+        """Stage 13: moves INTO existing mixins. The Axle ledger and VPP daylight methods are
+        the last five on VppMixin, in their original order; _cover_track_factor is the last
+        on FluxMixin; _wear_p_per_kwh, shared by the manager and Flux, stays on Plugin."""
+        vpp = _own_functions(plugin.VppMixin)
+        self.assertEqual(list(vpp)[-5:], ["_check_ledger_freshness", "_window_for_event_date",
+                                          "_ledger_has_figure_for", "_event_is_daytime",
+                                          "_export_is_daylight"])
+        self.assertEqual(list(_own_functions(plugin.FluxMixin))[-1], "_cover_track_factor")
+        self.assertIn("_wear_p_per_kwh", vars(plugin.Plugin))
+        self.assertNotIn("_wear_p_per_kwh", _own_functions(plugin.FluxMixin))
 
     def _every_code_object(self, code):
         yield code

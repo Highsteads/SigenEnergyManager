@@ -2,7 +2,7 @@
 
 **Runs a Sigenergy solar battery from Indigo, so the house buys as little from the grid as it can.**
 
-**Version:** 5.150.17 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
+**Version:** 5.150.18 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
 
 **[Read the full guide](https://highsteads.github.io/SigenEnergyManager/)** — setting up, how it decides what the battery does, and what to do when something goes wrong.
 
@@ -54,6 +54,8 @@ The [full guide](https://highsteads.github.io/SigenEnergyManager/) goes through 
 
 ## What's new
 
+**5.150.18 (4 December 2026)** - Nothing changes in what the plugin does. The last few VPP, ledger and Flux helpers move into the files that use them, word for word. This finishes splitting the plugin's largest file, which has gone from about 19,200 lines to about 4,200.
+
 **5.150.17 (4 December 2026)** - Nothing changes in what the plugin does. The code that decides what the battery does each tick moves into a file of its own, plugin_manager.py, word for word. This is the twelfth of these moves.
 
 **5.150.16 (4 December 2026)** - Nothing changes in what the plugin does. The code that updates the plugin's Indigo devices and variables moves into a file of its own, plugin_devices.py, word for word. This is the eleventh of several such moves.
@@ -67,8 +69,6 @@ The [full guide](https://highsteads.github.io/SigenEnergyManager/) goes through 
 **5.150.12 (4 December 2026)** - Nothing changes in what the plugin does. The tariff and price code moves into a file of its own, plugin_tariffs.py, word for word. This is the seventh of several such moves.
 
 **5.150.11 (4 December 2026)** - Nothing changes in what the plugin does. The plugin's menu items and actions move into a file of their own, plugin_menus.py, word for word. This is the sixth of several such moves.
-
-**5.150.10 (4 December 2026)** - Nothing changes in what the plugin does. The web dashboard code moves into a file of its own, plugin_dashboard.py, word for word. This is the fifth of several such moves.
 
 Every version is listed in the [version history](https://highsteads.github.io/SigenEnergyManager/changelog.html).
 

@@ -3527,7 +3527,7 @@ class TestPluginClassStructure(unittest.TestCase):
         _tree, cls = self._plugin_class()
         methods = [n for n in cls.body if isinstance(n, ast.FunctionDef)]
         # Exact floor: each split stage lowers it to the new exact count of methods left in Plugin.
-        self.assertGreaterEqual(len(methods), 39,
+        self.assertGreaterEqual(len(methods), 33,
                            f"Plugin has only {len(methods)} methods — class body truncated?")
 
     def test_module_helpers_are_not_nested_inside_the_class(self):
