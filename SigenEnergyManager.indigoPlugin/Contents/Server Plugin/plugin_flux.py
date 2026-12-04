@@ -19,7 +19,8 @@ after importing this class: that rebuilds each function with plugin.py's module
 dictionary as its globals, so a patched name is seen here exactly as it was before the
 move. Without that call these methods would look names up in THIS module and fail.
 
-Because the names resolve in plugin.py, ruff.toml ignores F821 for plugin_*.py.
+Because the names resolve in plugin.py, ruff.toml ignores F821 for this file by name
+(plugin_flux.py), not for plugin_*.py; each new mixin file is added there by hand.
 Do not add imports here, and do not run this file on its own.
 """
 

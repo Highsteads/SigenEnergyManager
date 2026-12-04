@@ -21,6 +21,10 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.150.7 - 4 December 2026
+
+Pure move, stage 2: 57 methods (49 vpp/axle by name, plus the VPP-only helpers _note_account_problem, _note_money_problem, _check_unsettled_money, _note_mail_scan_problem, _check_settlement_divergence, _ingest_settlement_email, _forecast_pv_peak_w, _restore_discharge_cutoff) moved verbatim into `plugin_vpp.py` as `VppMixin`, bound like FluxMixin; `class Plugin(FluxMixin, VppMixin, indigo.PluginBase)`. New test: every XML CallbackMethod and every name web_dashboard.py calls on the plugin must be callable on Plugin. Two source-slicing tests now use `method_source()`. Audited by Fable 5.2. Suite 3036.
+
 ## v5.150.6 - 4 December 2026
 
 flux_strategy 2.21: new `MIN_RESTART_KWH` = 1.0, `FluxInputs.sale_paused_at` and `FluxDecision.sale_tail`. In the peak branch the sale bar is `MIN_RESTART_KWH` when `sale_paused_at` falls inside the current peak window (same `next_local(..., FLUX_PEAK_END)`, not in the future), else `MIN_TRADE_KWH`. The supply-house return sets `sale_tail = tail_of_sale and not holding`; a spare between the two bars logs "under the 1.0 kWh it takes to start selling again". `_flux_supervisor_tick` stores `decision.decision_at` in `store["flux_sale_paused_at"]` when `sale_tail`, and `_flux_inputs` passes it back. The store is in memory, so a restart forgets it (at most one more restart of the sale). Live case 04-12-2026: export/supply-house changes at 18:03, 18:04, 18:08, 18:24, 18:25 with the spare at 0.5-0.8 kWh. Tests: `tests/suite/test_flux_restart_bar.py` (9; the dull-evening replay made 6 mode changes with the bar set back to 0.5, at most 2 now) and `TestThePausedSaleIsRemembered` in `test_flux_supervisor.py` (3; 2 failed without the plugin wiring). Suite 3034.

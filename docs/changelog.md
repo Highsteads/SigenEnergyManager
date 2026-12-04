@@ -7,6 +7,10 @@ nav_order: 9
 
 The newest version is at the top. A fuller, technical record of the recent versions is in the [developer changelog](plugin-changelog.md).
 
+## 5.150.7 - 4 December 2026
+
+Nothing changes in what the plugin does. The VPP and Axle code moves out of the plugin's largest file into a file of its own, plugin_vpp.py, word for word. This is the second of several such moves.
+
 ## 5.150.6 - 4 December 2026
 
 The 4pm to 7pm sale no longer stops and starts over and over near the end of the evening. Once it has stopped because less than half a kilowatt-hour was left to sell, it starts again that evening only if at least one kilowatt-hour is spare. On 4 December the spare sat between 0.5 and 0.8 kWh after 6pm, because the house used a little less than forecast, and the sale stopped and started five times in 22 minutes. The first sale of each evening still starts at half a kilowatt-hour.

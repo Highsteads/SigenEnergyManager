@@ -2,8 +2,10 @@
 # -*- coding: utf-8 -*-
 # Filename:    test_plugin_source_split.py
 # Description: Guards the split of plugin.py into plugin_*.py mixin files (stage 1:
-#              plugin_flux.py, class FluxMixin): the methods are found by the source
-#              helper, bound to plugin.py's globals, and defined in one place only.
+#              plugin_flux.py, class FluxMixin; stage 2: plugin_vpp.py, class VppMixin;
+#              every plugin_*.py that defines a *Mixin class is covered automatically):
+#              the methods are found by the source helper, bound to plugin.py's globals,
+#              and defined in one place only.
 # Author:      CliveS & Claude Sonnet 5.5
 # Date:        04-12-2026
 # Version:     1.0
@@ -13,6 +15,7 @@ import builtins
 import dis
 import importlib.util
 import os
+import re
 import sys
 import types
 import unittest
@@ -44,8 +47,27 @@ sys.modules.setdefault("pymodbus.exceptions", _pm.exceptions)
 sys.modules.setdefault("requests", MagicMock())
 
 import plugin                 # noqa: E402
-import plugin_flux            # noqa: E402
 import _plugin_source         # noqa: E402
+
+
+def _mixins():
+    """(source module, class name) for every plugin_*.py *Mixin class the helper finds."""
+    out = []
+    for path in _plugin_source.plugin_source_files()[1:]:
+        modname = os.path.splitext(os.path.basename(path))[0]
+        with open(path, encoding="utf-8") as fh:
+            tree = ast.parse(fh.read())
+        for n in tree.body:
+            if isinstance(n, ast.ClassDef) and n.name.endswith("Mixin"):
+                out.append((importlib.import_module(modname), n.name))
+    return out
+
+
+MIXINS = _mixins()
+
+# The fewest methods each mixin may hold. A new mixin has no entry, so this table has to
+# be extended when one is added (test_every_mixin_has_a_size_floor).
+MIN_METHODS = {"FluxMixin": 45, "VppMixin": 57}
 
 
 def _own_functions(cls):
@@ -56,29 +78,37 @@ def _own_functions(cls):
 class TestThePluginSourceSplit(unittest.TestCase):
 
     def test_the_helper_finds_a_moved_method_and_a_remaining_one_and_fails_on_a_missing_one(self):
-        self.assertEqual(_plugin_source.find_method("_flux_supervisor_tick").name,
-                         "_flux_supervisor_tick")
-        self.assertEqual(_plugin_source.find_method("_tick").name, "_tick")
+        for name in ("_flux_supervisor_tick", "_vpp_transition", "_poll_axle_account", "_tick"):
+            self.assertEqual(_plugin_source.find_method(name).name, name)
         self.assertIn("def _flux_supervisor_tick", _plugin_source.method_source("_flux_supervisor_tick"))
+        self.assertIn("def _vpp_transition", _plugin_source.method_source("_vpp_transition"))
         with self.assertRaises(AssertionError):
             _plugin_source.find_method("_no_such_method_zz")
 
-    def test_the_combined_source_holds_both_files(self):
+    def test_the_combined_source_holds_every_file(self):
         files = [os.path.basename(p) for p in _plugin_source.plugin_source_files()]
         self.assertEqual(files[0], "plugin.py")
         self.assertIn("plugin_flux.py", files)
+        self.assertIn("plugin_vpp.py", files)
         src = _plugin_source.plugin_source()
-        self.assertIn("class Plugin(FluxMixin", src)
-        self.assertIs(plugin.Plugin.__mro__[1], plugin.FluxMixin)
-        self.assertIn("class FluxMixin:", src)
+        self.assertGreaterEqual(len(MIXINS), 2)
+        for mod, cname in MIXINS:
+            self.assertIn(f"class {cname}:", src)
+            self.assertIn(getattr(plugin, cname), plugin.Plugin.__mro__)
+        self.assertIn("class Plugin(FluxMixin, VppMixin, indigo.PluginBase)", src)
+
+    def test_every_mixin_has_a_size_floor(self):
+        self.assertEqual(sorted(MIN_METHODS), sorted(c for _m, c in MIXINS),
+                         "add the new mixin to MIN_METHODS")
 
     def test_every_moved_method_runs_in_pluginpys_globals(self):
-        funcs = _own_functions(plugin.FluxMixin)
-        self.assertGreaterEqual(len(funcs), 45, "the mixin has lost methods")
-        for name, attr in funcs.items():
-            f = attr.__func__ if isinstance(attr, (staticmethod, classmethod)) else attr
-            self.assertIs(f.__globals__, vars(plugin), name)
-            self.assertEqual(f.__module__, "plugin", name)
+        for mod, cname in MIXINS:
+            funcs = _own_functions(getattr(plugin, cname))
+            self.assertGreaterEqual(len(funcs), MIN_METHODS[cname], f"{cname} has lost methods")
+            for name, attr in funcs.items():
+                f = attr.__func__ if isinstance(attr, (staticmethod, classmethod)) else attr
+                self.assertIs(f.__globals__, vars(plugin), f"{cname}.{name}")
+                self.assertEqual(f.__module__, "plugin", f"{cname}.{name}")
 
     def test_a_patched_plugin_global_is_seen_by_a_moved_method(self):
         marker = object()
@@ -86,17 +116,27 @@ class TestThePluginSourceSplit(unittest.TestCase):
         from unittest.mock import patch
         with patch.object(plugin, "_flux_strategy", marker):
             self.assertIs(plugin.Plugin._flux_supervisor_tick.__globals__["_flux_strategy"], marker)
+        with patch.object(plugin, "vpp_log", marker):
+            self.assertIs(plugin.Plugin._poll_vpp.__globals__["vpp_log"], marker)
+        with patch.object(plugin, "_axle_account", marker):
+            self.assertIs(plugin.Plugin._poll_axle_account.__globals__["_axle_account"], marker)
 
-    def test_no_method_is_defined_in_both_plugin_and_a_mixin(self):
+    def test_no_method_is_defined_in_two_places(self):
         tree = ast.parse(open(os.path.join(_plugin_source.plugin_dir(), "plugin.py"),
                               encoding="utf-8").read())
         cls  = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "Plugin")
         own  = {n.name for n in cls.body if isinstance(n, ast.FunctionDef)}
-        moved = set(_own_functions(plugin_flux.FluxMixin))
-        self.assertEqual(sorted(own & moved), [], "the mixin's method would be hidden by Plugin's")
-        # And the pure move left no Flux method behind in plugin.py's class body.
+        seen = []
+        for mod, cname in MIXINS:
+            moved = set(_own_functions(getattr(mod, cname)))
+            self.assertEqual(sorted(own & moved), [], f"{cname}'s method would be hidden by Plugin's")
+            for other_moved, other_name in seen:
+                self.assertEqual(sorted(moved & other_moved), [],
+                                 f"{cname} and {other_name} both define a method")
+            seen.append((moved, cname))
+        # And the pure moves left nothing behind in plugin.py's class body.
         self.assertEqual([n for n in own if n.lstrip("_").startswith("flux")], [])
-
+        self.assertEqual([n for n in own if "vpp" in n.lower() or "axle" in n.lower()], [])
 
     def _every_code_object(self, code):
         yield code
@@ -104,20 +144,44 @@ class TestThePluginSourceSplit(unittest.TestCase):
             if isinstance(c, types.CodeType):
                 yield from self._every_code_object(c)
 
+    def test_every_name_indigo_or_the_dashboard_calls_by_name_is_on_the_class(self):
+        """Indigo reaches <CallbackMethod> and list method= names, and the web dashboard
+        reaches _plugin_ref.<name>, by name at run time. A method that moves to a mixin
+        (or is renamed) must still be callable on plugin.Plugin."""
+        here   = _plugin_source.plugin_dir()
+        wanted = {}
+        for fname in ("Actions.xml", "MenuItems.xml", "Devices.xml", "Events.xml", "PluginConfig.xml"):
+            with open(os.path.join(here, fname), encoding="utf-8") as fh:
+                text = fh.read()
+            for n in re.findall(r"<CallbackMethod>\s*([A-Za-z_]\w*)\s*</CallbackMethod>", text):
+                wanted.setdefault(n, f"{fname} CallbackMethod")
+            for n in re.findall(r"""\bmethod\s*=\s*["']([A-Za-z_]\w*)["']""", text):
+                wanted.setdefault(n, f"{fname} method=")
+        n_xml = len(wanted)
+        with open(os.path.join(here, "web_dashboard.py"), encoding="utf-8") as fh:
+            for n in re.findall(r"_plugin_ref\.([A-Za-z_]\w*)", fh.read()):
+                wanted.setdefault(n, "web_dashboard.py _plugin_ref")
+        self.assertGreater(n_xml, 20, "the XML scan found almost nothing: it is not looking")
+        self.assertGreaterEqual(len(wanted) - n_xml, 5, "the dashboard scan found almost nothing")
+        missing = sorted(f"{n} ({src})" for n, src in wanted.items()
+                         if not callable(getattr(plugin.Plugin, n, None)))
+        self.assertEqual(missing, [], "named by Indigo or the dashboard but not callable on Plugin")
+
     def test_every_global_a_mixin_method_loads_exists_in_plugin_or_builtins(self):
         """The net that replaces ruff's F821 for the mixin files: names are looked up in
         plugin.py's globals, so each one a method loads must be defined there."""
-        known   = set(vars(plugin)) | set(vars(builtins))
-        checked = 0
-        for name, attr in _own_functions(plugin_flux.FluxMixin).items():
-            f = attr.__func__ if isinstance(attr, (staticmethod, classmethod)) else attr
-            for code in self._every_code_object(f.__code__):
-                for ins in dis.get_instructions(code):
-                    if ins.opname in ("LOAD_GLOBAL", "LOAD_NAME"):
-                        checked += 1
-                        self.assertIn(ins.argval, known,
-                                      f"{name} loads {ins.argval!r}, which plugin.py does not define")
-        self.assertGreater(checked, 200, "the scan found almost nothing: it is not looking")
+        known = set(vars(plugin)) | set(vars(builtins))
+        for mod, cname in MIXINS:
+            checked = 0
+            for name, attr in _own_functions(getattr(mod, cname)).items():
+                f = attr.__func__ if isinstance(attr, (staticmethod, classmethod)) else attr
+                for code in self._every_code_object(f.__code__):
+                    for ins in dis.get_instructions(code):
+                        if ins.opname in ("LOAD_GLOBAL", "LOAD_NAME"):
+                            checked += 1
+                            self.assertIn(ins.argval, known,
+                                          f"{cname}.{name} loads {ins.argval!r}, which plugin.py does not define")
+            self.assertGreater(checked, 200, f"the scan of {cname} found almost nothing: it is not looking")
 
     def test_the_global_scan_can_fail(self):
         """Prove the scan above bites: an undefined name inside a lambda is reported."""
@@ -137,15 +201,19 @@ class TestThePluginSourceSplit(unittest.TestCase):
         finally:
             sys.modules.pop("plugin_second_copy", None)
         self.assertIsNot(two.Plugin, plugin.Plugin)
+        for mod_unused, cname in MIXINS:
+            self.assertIsNot(getattr(two, cname), getattr(plugin, cname))
         for mod in (plugin, two):
-            for name in _own_functions(mod.FluxMixin):
-                f = getattr(mod.Plugin, name)
-                f = getattr(f, "__func__", f)
-                self.assertIs(f.__globals__, vars(mod), f"{mod.__name__}.{name}")
-        # and the shared source mixin was never touched
-        for name, attr in _own_functions(plugin_flux.FluxMixin).items():
-            f = attr.__func__ if isinstance(attr, (staticmethod, classmethod)) else attr
-            self.assertIsNot(f.__globals__, vars(plugin), name)
+            for _m, cname in MIXINS:
+                for name in _own_functions(getattr(mod, cname)):
+                    f = getattr(mod.Plugin, name)
+                    f = getattr(f, "__func__", f)
+                    self.assertIs(f.__globals__, vars(mod), f"{mod.__name__}.{cname}.{name}")
+        # and the shared source mixins were never touched
+        for src_mod, cname in MIXINS:
+            for name, attr in _own_functions(getattr(src_mod, cname)).items():
+                f = attr.__func__ if isinstance(attr, (staticmethod, classmethod)) else attr
+                self.assertIsNot(f.__globals__, vars(plugin), f"{cname}.{name}")
 
 
 class TestBindToPluginGlobals(unittest.TestCase):

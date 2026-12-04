@@ -14,3 +14,4 @@ select = ["F"]
 # thing at the bytecode level.
 [lint.per-file-ignores]
 "**/plugin_flux.py" = ["F821"]
+"**/plugin_vpp.py" = ["F821"]

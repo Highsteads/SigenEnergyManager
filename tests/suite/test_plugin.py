@@ -3509,11 +3509,18 @@ class TestPluginClassStructure(unittest.TestCase):
                           if isinstance(n, ast.ClassDef) and n.name == "Plugin")
 
     def test_core_methods_are_really_on_the_class(self):
-        import ast
-        _tree, cls = self._plugin_class()
-        methods = {n.name for n in cls.body if isinstance(n, ast.FunctionDef)}
-        missing = [m for m in self.CORE_METHODS if m not in methods]
-        self.assertEqual(missing, [], f"not methods of Plugin: {missing}")
+        # A core method may live in class Plugin or in one of its plugin_*.py mixins
+        # (find_method looks in all of them and fails when there is none); either way
+        # it must be reachable on the finished class.
+        import _plugin_source
+        missing = []
+        for m in self.CORE_METHODS:
+            try:
+                _plugin_source.find_method(m)
+            except AssertionError:
+                missing.append(m)
+        self.assertEqual(missing, [], f"not methods of Plugin or its mixins: {missing}")
+        self.assertEqual([m for m in self.CORE_METHODS if not hasattr(plugin.Plugin, m)], [])
 
     def test_the_class_still_holds_the_bulk_of_the_code(self):
         """A dedent mid-class silently moves everything below it out. If this
@@ -6886,9 +6893,7 @@ class TestTariffDeviceShowsTheActiveTariff(unittest.TestCase):
     def test_the_device_never_writes_the_string_none(self):
         # The shape that produced it: str(d.get(k, "")) where the key holds None.
         import _plugin_source
-        src = _plugin_source.plugin_source()
-        start = src.index("def _update_tariff_device")
-        body  = src[start:src.index("def _vpp_event_str", start)]
+        body = _plugin_source.method_source("_update_tariff_device")
         # Match the BARE str() form only. A naive 'str(tracker.get(' also matches
         # the CORRECT `_rate_str(tracker.get(` — a guard that fails on the fix it
         # is guarding, which is the source-text-scanning trap.

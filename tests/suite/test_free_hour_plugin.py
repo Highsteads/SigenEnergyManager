@@ -146,9 +146,7 @@ class TestDailyCheck(unittest.TestCase):
 
     def test_the_check_is_on_the_tick(self):
         import _plugin_source
-        src = _plugin_source.plugin_source()
-        tick = src[src.index("    def _tick(self, now):"):]
-        tick = tick[:tick.index("\n    def ", 10)]
+        tick = _plugin_source.method_source("_tick")
         self.assertIn("self._check_free_hour_credits()", tick)
 
 
