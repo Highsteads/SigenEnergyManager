@@ -2387,6 +2387,45 @@ class TestDisabledAndRestartRecovery(unittest.TestCase):
         self.assertEqual(ex.targets(), [])
 
 
+class TestSupervisorShutdown(unittest.TestCase):
+    """A Modbus read stopped by plugin shutdown raises StopThread from self.sleep().
+    The supervisor's broad except must let it through, not log it as a fault and run
+    the release path on the way out (04-Dec-2026)."""
+
+    def _enabled(self):
+        p = _mk_plugin(_flux_prefs())
+        p._flux_release = MagicMock()
+        return p
+
+    def test_stop_thread_propagates_and_runs_no_release(self):
+        p = self._enabled()
+        p._flux_supervisor_step = MagicMock(side_effect=p.StopThread())
+        with self.assertRaises(p.StopThread):
+            p._flux_supervisor_tick()
+        p._flux_release.assert_not_called()
+        p.logger.exception.assert_not_called()
+
+    def test_an_ordinary_error_is_still_caught_logged_and_released(self):
+        p = self._enabled()
+        p._flux_supervisor_step = MagicMock(side_effect=RuntimeError("boom"))
+        p._flux_supervisor_tick()
+        p.logger.exception.assert_called_once()
+        self.assertIn("Supervisor raised", p.logger.exception.call_args[0][0])
+        p._flux_release.assert_called_once()
+
+    def test_stop_thread_inside_a_release_step_is_not_reported_as_a_hand_back_fault(self):
+        p  = _mk_plugin(_flux_prefs())
+        ex = MagicMock()
+        ex.owns_control = True
+        ex.step.side_effect = p.StopThread()
+        p.flux_executor = ex
+        p._flux_baseline = MagicMock(return_value={})
+        with self.assertRaises(p.StopThread):
+            p._flux_release("test")
+        for call in p.logger.mock_calls:
+            self.assertNotIn("Hand-back raised", str(call))
+
+
 class TestStartupAndReconfiguration(unittest.TestCase):
     """_init_modules must not disarm a backstop it has not yet read about."""
 

@@ -29,6 +29,9 @@ _indigo = types.ModuleType("indigo")
 
 
 class _PluginBase:
+    class StopThread(Exception):   # plugin.py re-raises it on shutdown
+        pass
+
     def __init__(self, *a, **k):
         pass
 
@@ -4961,8 +4964,9 @@ class TestBankFirstMetrics(unittest.TestCase):
         battery high enough that it is the battery that stopped taking it. Any one
         relaxed and a windy evening reads as clipping."""
         pinned = {"gridPowerWatts": -3950, "batteryPowerWatts": 50, "batterySoc": 99.0}
+        carrying = self._Snap(pv_watts=5000, house_load_watts=620)
         st = self._stub(inverter=pinned)
-        self._record(st, self._decision(), self._Snap(), soc_pct=99.0)
+        self._record(st, self._decision(), carrying, soc_pct=99.0)
         self.assertEqual(st.store["bank_first_clip_boundary_min"], 1)
 
         for relaxed, soc in ((dict(pinned, gridPowerWatts=-2000), 99.0),
@@ -4970,8 +4974,47 @@ class TestBankFirstMetrics(unittest.TestCase):
                              (dict(pinned), 96.0)):
             with self.subTest(inverter=relaxed, soc=soc):
                 st = self._stub(inverter=relaxed)
-                self._record(st, self._decision(), self._Snap(), soc_pct=soc)
+                self._record(st, self._decision(), carrying, soc_pct=soc)
                 self.assertEqual(st.store["bank_first_clip_boundary_min"], 0)
+
+    def test_the_clip_boundary_ignores_a_discharging_battery(self):
+        """Flux peak export at 16:00 and Axle VPP run the battery DISCHARGING (batt_w
+        negative, charge positive) while export sits at the cap and SOC is high. The
+        old `batt_w < 200` test counted every one of those minutes as clipping."""
+        for batt_w in (-3000, -250):
+            with self.subTest(batt_w=batt_w):
+                st = self._stub(inverter={"gridPowerWatts": -3950,
+                                          "batteryPowerWatts": batt_w,
+                                          "batterySoc": 98.0})
+                self._record(st, self._decision(),
+                             self._Snap(pv_watts=1000, house_load_watts=500),
+                             soc_pct=98.0)
+                self.assertEqual(st.store["bank_first_clip_boundary_min"], 0)
+
+    def test_the_clip_boundary_ignores_a_discharging_battery_even_with_pv_covering(self):
+        """The battery bound must stand on its own: a slow discharge with PV covering
+        house plus export (so the PV cross-check passes) is still not clipping."""
+        st = self._stub(inverter={"gridPowerWatts": -3950, "batteryPowerWatts": -250,
+                                  "batterySoc": 98.0})
+        self._record(st, self._decision(),
+                     self._Snap(pv_watts=5000, house_load_watts=600), soc_pct=98.0)
+        self.assertEqual(st.store["bank_first_clip_boundary_min"], 0)
+
+    def test_the_clip_boundary_counts_an_idle_battery_with_the_array_carrying_export(self):
+        st = self._stub(inverter={"gridPowerWatts": -3950, "batteryPowerWatts": 0,
+                                  "batterySoc": 98.0})
+        self._record(st, self._decision(),
+                     self._Snap(pv_watts=5000, house_load_watts=600), soc_pct=98.0)
+        self.assertEqual(st.store["bank_first_clip_boundary_min"], 1)
+
+    def test_the_clip_boundary_needs_the_array_to_cover_house_and_export(self):
+        """Idle battery, export at the cap, but PV below house + export - 300: the
+        export is coming from somewhere else, so the array is not being clipped."""
+        st = self._stub(inverter={"gridPowerWatts": -3950, "batteryPowerWatts": 0,
+                                  "batterySoc": 98.0})
+        self._record(st, self._decision(),
+                     self._Snap(pv_watts=3000, house_load_watts=600), soc_pct=98.0)
+        self.assertEqual(st.store["bank_first_clip_boundary_min"], 0)
 
     def test_arming_counts_measured_surplus_not_forecast(self):
         st = self._stub()

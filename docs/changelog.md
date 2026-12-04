@@ -7,6 +7,10 @@ nav_order: 9
 
 The newest version is at the top. A fuller, technical record of the recent versions is in the [developer changelog](plugin-changelog.md).
 
+## 5.150.3 - 4 December 2026
+
+The plugin no longer counts a battery that is selling to the grid as clipped solar, and a normal stop no longer logs a Flux fault. The bank-first record of minutes when export sat at the cap with the battery full counted every minute the battery was discharging, such as the Flux peak sale at 4pm or an Axle VPP export, because it only checked that the battery was not charging. It now needs the battery idle and the solar array itself supplying the export, so those minutes are left out. Separately, stopping or restarting the plugin while it was reading the inverter could log "[Flux] Supervisor raised" with a traceback and run the hand-back on the way out. A stop request now passes straight through that check, and through the other checks in the main loop that read or write the inverter, so a restart is quiet.
+
 ## 5.150.2 - 2 December 2026
 
 Octopus has moved its price and account service to a new web address, api.oegb-kraken.energy. The old address had started refusing some requests with the message that it had changed. The plugin now uses the new address for everything it reads from Octopus. Nothing else changes.

@@ -110,8 +110,9 @@
 #              Claude Opus 5.5 (5.149.0 - a running record of what the house's energy cost)
 #              Claude Opus 5.5 (5.150.0 - the Sunday wash and roast in the plan and the free-hour booking)
 #              Claude Opus 5.5 (5.150.2 - the new Octopus API address)
-# Date:        02-12-2026 UK
-# Version:     5.150.2
+#              Claude Sonnet 5.5 (5.150.3 - clip telemetry ignores a discharging battery; a stop is not a Flux fault)
+# Date:        04-12-2026 UK
+# Version:     5.150.3
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of
@@ -5135,11 +5136,18 @@ class Plugin(indigo.PluginBase):
                 store["bank_first_minutes_soc_ge_99"] = int(
                     store.get("bank_first_minutes_soc_ge_99", 0)) + 1
 
-            # Export pinned at the cap AND the battery no longer absorbing AND the
-            # battery high enough that it is the battery, not the house, that stopped
-            # taking it. All three, or a windy evening reads as clipping.
-            if (max_exp_w > 0.0 and -grid_w >= max_exp_w - 100.0
-                    and batt_w < 200.0 and soc_pct >= 97.0):
+            # Export pinned at the cap AND the battery idle (not absorbing, and not
+            # discharging: a Flux peak or VPP export also leaves batt_w under 200,
+            # because discharge is negative) AND the battery high enough that it is the
+            # battery, not the house, that stopped taking it. The battery bound is the
+            # test that keeps a battery sale out. The PV term is only a cross-check:
+            # house_load_watts is derived as pv + grid - batt (sigenergy_modbus), so on
+            # live data it reduces to batt_w >= -300 and adds nothing to the bound.
+            export_w = max(0.0, -grid_w)
+            if (max_exp_w > 0.0 and export_w >= max_exp_w - 100.0
+                    and -200.0 < batt_w < 200.0 and soc_pct >= 97.0
+                    and float(snapshot.pv_watts)
+                        >= float(snapshot.house_load_watts) + export_w - 300.0):
                 store["bank_first_clip_boundary_min"] = int(
                     store.get("bank_first_clip_boundary_min", 0)) + 1
 
@@ -7963,6 +7971,8 @@ class Plugin(indigo.PluginBase):
                 log("[Manager] Happy Hour import still running with no live window — "
                     "force-ending it", level="WARNING")
                 self._end_happy_hour_import("overrun backstop: no live window")
+        except self.StopThread:
+            raise    # plugin shutdown (self.sleep in a Modbus read): not a fault
         except Exception as exc:                                # noqa: BLE001
             log(f"[Manager] Happy Hour overrun check failed: {exc}", level="WARNING")
 
@@ -8789,6 +8799,8 @@ class Plugin(indigo.PluginBase):
         with self._state_lock:
             try:
                 self._cold_warmup_step()
+            except self.StopThread:
+                raise    # plugin shutdown (self.sleep in a Modbus read): not a fault
             except Exception:                           # noqa: BLE001
                 self.logger.exception("[Warm-up] The cold-night warm-up raised")
 
@@ -11270,6 +11282,8 @@ class Plugin(indigo.PluginBase):
                 f"closed it, so the manager is force-ending it now. Check why "
                 f"_poll_vpp stopped advancing the state machine.", level="WARNING")
             self._end_vpp_export(now, stored)
+        except self.StopThread:
+            raise    # plugin shutdown (self.sleep in a Modbus read): not a fault
         except Exception as exc:
             # Never let the backstop break the evaluate it is protecting.
             vpp_log(f"[VPP] Over-run backstop failed: {exc}", level="ERROR")
@@ -11602,6 +11616,8 @@ class Plugin(indigo.PluginBase):
             path = self._vpp_event_log_path(event)
             with open(path, "a", encoding="utf-8") as fh:
                 fh.write(_json.dumps(record) + "\n")
+        except self.StopThread:
+            raise    # plugin shutdown (self.sleep in a Modbus read): not a fault
         except Exception:
             pass   # snapshot is best-effort, never raise during active event
 
@@ -11617,6 +11633,8 @@ class Plugin(indigo.PluginBase):
         # was the whole point of the read, and vice versa.
         try:
             self._verify_vpp_export_registers(ems_mode, chg_lim, dis_lim)
+        except self.StopThread:
+            raise    # plugin shutdown (self.sleep in a Modbus read): not a fault
         except Exception as exc:
             self.logger.debug(f"[VPP] Snapshot-side register check skipped: {exc}")
 
@@ -15343,6 +15361,8 @@ class Plugin(indigo.PluginBase):
                 self._set_vpp_discharge_cutoff(event, bool(self.store.get("vpp_is_daytime")))
                 self.store["last_manager"] = 0.0
                 self._save_accumulators()
+            except self.StopThread:
+                raise    # plugin shutdown (self.sleep in a Modbus read): not a fault
             except Exception as exc:                         # noqa: BLE001
                 vpp_log(f"[VPP] Carried window watch failed: {exc}", level="ERROR")
 
@@ -16897,6 +16917,8 @@ class Plugin(indigo.PluginBase):
                     log(f"[Flux] Hand-back is not yet confirmed ({result}; "
                         f"{ex.last_error or 'no detail'}) — the supervisor keeps the "
                         f"claim and retries.", level="WARNING")
+        except self.StopThread:
+            raise    # plugin shutdown (self.sleep in a Modbus read): not a fault
         except Exception as exc:                        # noqa: BLE001
             log(f"[Flux] Hand-back raised {exc!r} — keeping the claim and retrying",
                 level="ERROR")
@@ -16971,11 +16993,17 @@ class Plugin(indigo.PluginBase):
         with self._state_lock:
             try:
                 self._flux_supervisor_step()
+            except self.StopThread:
+                # Plugin shutdown, raised by self.sleep() inside a Modbus read: a
+                # normal stop, not a fault, so no release path and no traceback.
+                raise
             except Exception:
                 self.logger.exception(
                     "[Flux] Supervisor raised — releasing control and continuing")
                 try:
                     self._flux_release("the supervisor hit an error", preempted=True)
+                except self.StopThread:
+                    raise
                 except Exception:
                     pass
 
@@ -17023,6 +17051,8 @@ class Plugin(indigo.PluginBase):
             ex.configure_baseline(**self._flux_baseline())
             result = ex.step(None, datetime.now(timezone.utc),
                              communications_ok=bool(self.modbus and self.modbus.connected))
+        except self.StopThread:
+            raise    # plugin shutdown (self.sleep in a Modbus read): not a fault
         except Exception as exc:
             self.logger.warning(f"[Flux] Disabled recovery still pending: {exc}")
             result = "pending"

@@ -22,6 +22,9 @@ if "indigo" not in sys.modules:
     _indigo = types.ModuleType("indigo")
 
     class _PluginBase:
+        class StopThread(Exception):   # plugin.py re-raises it on shutdown
+            pass
+
         def __init__(self, *a, **k):
             pass
     _indigo.PluginBase = _PluginBase
