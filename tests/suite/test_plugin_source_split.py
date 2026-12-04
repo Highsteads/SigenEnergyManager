@@ -3,6 +3,7 @@
 # Filename:    test_plugin_source_split.py
 # Description: Guards the split of plugin.py into plugin_*.py mixin files (stage 1:
 #              plugin_flux.py, class FluxMixin; stage 2: plugin_vpp.py, class VppMixin;
+#              stage 3: plugin_events.py, class OctopusEventsMixin;
 #              every plugin_*.py that defines a *Mixin class is covered automatically):
 #              the methods are found by the source helper, bound to plugin.py's globals,
 #              and defined in one place only.
@@ -67,7 +68,7 @@ MIXINS = _mixins()
 
 # The fewest methods each mixin may hold. A new mixin has no entry, so this table has to
 # be extended when one is added (test_every_mixin_has_a_size_floor).
-MIN_METHODS = {"FluxMixin": 45, "VppMixin": 57}
+MIN_METHODS = {"FluxMixin": 45, "VppMixin": 57, "OctopusEventsMixin": 37}
 
 
 def _own_functions(cls):
@@ -78,7 +79,8 @@ def _own_functions(cls):
 class TestThePluginSourceSplit(unittest.TestCase):
 
     def test_the_helper_finds_a_moved_method_and_a_remaining_one_and_fails_on_a_missing_one(self):
-        for name in ("_flux_supervisor_tick", "_vpp_transition", "_poll_axle_account", "_tick"):
+        for name in ("_flux_supervisor_tick", "_vpp_transition", "_poll_axle_account",
+                     "_check_saving_sessions", "_tick"):
             self.assertEqual(_plugin_source.find_method(name).name, name)
         self.assertIn("def _flux_supervisor_tick", _plugin_source.method_source("_flux_supervisor_tick"))
         self.assertIn("def _vpp_transition", _plugin_source.method_source("_vpp_transition"))
@@ -90,12 +92,13 @@ class TestThePluginSourceSplit(unittest.TestCase):
         self.assertEqual(files[0], "plugin.py")
         self.assertIn("plugin_flux.py", files)
         self.assertIn("plugin_vpp.py", files)
+        self.assertIn("plugin_events.py", files)
         src = _plugin_source.plugin_source()
         self.assertGreaterEqual(len(MIXINS), 2)
         for mod, cname in MIXINS:
             self.assertIn(f"class {cname}:", src)
             self.assertIn(getattr(plugin, cname), plugin.Plugin.__mro__)
-        self.assertIn("class Plugin(FluxMixin, VppMixin, indigo.PluginBase)", src)
+        self.assertIn("class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, indigo.PluginBase)", src)
 
     def test_every_mixin_has_a_size_floor(self):
         self.assertEqual(sorted(MIN_METHODS), sorted(c for _m, c in MIXINS),
@@ -120,6 +123,10 @@ class TestThePluginSourceSplit(unittest.TestCase):
             self.assertIs(plugin.Plugin._poll_vpp.__globals__["vpp_log"], marker)
         with patch.object(plugin, "_axle_account", marker):
             self.assertIs(plugin.Plugin._poll_axle_account.__globals__["_axle_account"], marker)
+        with patch.object(plugin, "fixed_tou_window", marker):
+            self.assertIs(plugin.Plugin._happy_hour_slots_by_day.__globals__["fixed_tou_window"], marker)
+        with patch.object(plugin, "log", marker):
+            self.assertIs(plugin.Plugin._check_saving_sessions.__globals__["log"], marker)
 
     def test_no_method_is_defined_in_two_places(self):
         tree = ast.parse(open(os.path.join(_plugin_source.plugin_dir(), "plugin.py"),
@@ -137,6 +144,19 @@ class TestThePluginSourceSplit(unittest.TestCase):
         # And the pure moves left nothing behind in plugin.py's class body.
         self.assertEqual([n for n in own if n.lstrip("_").startswith("flux")], [])
         self.assertEqual([n for n in own if "vpp" in n.lower() or "axle" in n.lower()], [])
+        self.assertEqual([n for n in own if re.search(r"happy_hour|saving_session|free_hour", n)], [])
+
+    def test_the_events_mixin_holds_the_helpers_only_it_uses(self):
+        """The five helpers whose names do not say happy/saving/free-hour live in the events
+        mixin with the code that uses them. This checks where they live, not who calls them:
+        when they moved (5.150.8), every caller was inside that code."""
+        held = set(_own_functions(plugin.OctopusEventsMixin))
+        for name in ("_session_join_verdict", "_session_inside_flux_peak", "_import_rate_at",
+                     "_recent_session_history", "_window_of_direction",
+                     "_log_saving_session_auto_join_setting", "_happy_hour_window",
+                     "_saving_session_window", "_end_happy_hour_import"):
+            self.assertIn(name, held)
+            self.assertNotIn(name, vars(plugin.Plugin))
 
     def _every_code_object(self, code):
         yield code

@@ -21,6 +21,10 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.150.8 - 4 December 2026
+
+Pure move, stage 3: 37 methods (32 happy/saving_session/free_hour by name, plus the helpers used only by them: _session_join_verdict, _session_inside_flux_peak, _import_rate_at, _recent_session_history, _window_of_direction) moved verbatim into `plugin_events.py` as `OctopusEventsMixin`, bound like the others; `class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, indigo.PluginBase)`. `_free_hour_lock` stays a Plugin class attribute. Audited by Fable 5.2 (14 mutations, all caught). Suite 3037.
+
 ## v5.150.7 - 4 December 2026
 
 Pure move, stage 2: 57 methods (49 vpp/axle by name, plus the VPP-only helpers _note_account_problem, _note_money_problem, _check_unsettled_money, _note_mail_scan_problem, _check_settlement_divergence, _ingest_settlement_email, _forecast_pv_peak_w, _restore_discharge_cutoff) moved verbatim into `plugin_vpp.py` as `VppMixin`, bound like FluxMixin; `class Plugin(FluxMixin, VppMixin, indigo.PluginBase)`. New test: every XML CallbackMethod and every name web_dashboard.py calls on the plugin must be callable on Plugin. Two source-slicing tests now use `method_source()`. Audited by Fable 5.2. Suite 3036.
