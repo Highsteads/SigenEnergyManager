@@ -21,6 +21,10 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.150.9 - 4 December 2026
+
+Pure move, stage 4: 17 methods (lockout, storm, power cut, backup reserve 40046, and _resolve_powercut_email used only by the power-cut notification) moved verbatim into `plugin_resilience.py` as `ResilienceMixin`, bound like the others; `_backup_data_dir` stays in Plugin. The globals-exist scan is now `_scan_global_loads`, self-tested on a synthetic class with undefined names in a lambda, a genexpr and an inner def, and its floor is 2 loads per method of each mixin. Audited by Fable 5.2. Suite 3038.
+
 ## v5.150.8 - 4 December 2026
 
 Pure move, stage 3: 37 methods (32 happy/saving_session/free_hour by name, plus the helpers used only by them: _session_join_verdict, _session_inside_flux_peak, _import_rate_at, _recent_session_history, _window_of_direction) moved verbatim into `plugin_events.py` as `OctopusEventsMixin`, bound like the others; `class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, indigo.PluginBase)`. `_free_hour_lock` stays a Plugin class attribute. Audited by Fable 5.2 (14 mutations, all caught). Suite 3037.

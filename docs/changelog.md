@@ -7,6 +7,10 @@ nav_order: 9
 
 The newest version is at the top. A fuller, technical record of the recent versions is in the [developer changelog](plugin-changelog.md).
 
+## 5.150.9 - 4 December 2026
+
+Nothing changes in what the plugin does. The storm, power-cut, export lockout and backup reserve code moves into a file of its own, plugin_resilience.py, word for word. This is the fourth of several such moves.
+
 ## 5.150.8 - 4 December 2026
 
 Nothing changes in what the plugin does. The Happy Hour, Saving Sessions and free-hour code moves into a file of its own, plugin_events.py, word for word. This is the third of several such moves.

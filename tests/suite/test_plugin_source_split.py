@@ -4,6 +4,7 @@
 # Description: Guards the split of plugin.py into plugin_*.py mixin files (stage 1:
 #              plugin_flux.py, class FluxMixin; stage 2: plugin_vpp.py, class VppMixin;
 #              stage 3: plugin_events.py, class OctopusEventsMixin;
+#              stage 4: plugin_resilience.py, class ResilienceMixin;
 #              every plugin_*.py that defines a *Mixin class is covered automatically):
 #              the methods are found by the source helper, bound to plugin.py's globals,
 #              and defined in one place only.
@@ -68,7 +69,8 @@ MIXINS = _mixins()
 
 # The fewest methods each mixin may hold. A new mixin has no entry, so this table has to
 # be extended when one is added (test_every_mixin_has_a_size_floor).
-MIN_METHODS = {"FluxMixin": 45, "VppMixin": 57, "OctopusEventsMixin": 37}
+MIN_METHODS = {"FluxMixin": 45, "VppMixin": 57, "OctopusEventsMixin": 37,
+                "ResilienceMixin": 17}
 
 
 def _own_functions(cls):
@@ -80,7 +82,7 @@ class TestThePluginSourceSplit(unittest.TestCase):
 
     def test_the_helper_finds_a_moved_method_and_a_remaining_one_and_fails_on_a_missing_one(self):
         for name in ("_flux_supervisor_tick", "_vpp_transition", "_poll_axle_account",
-                     "_check_saving_sessions", "_tick"):
+                     "_check_saving_sessions", "_apply_storm_result", "_tick"):
             self.assertEqual(_plugin_source.find_method(name).name, name)
         self.assertIn("def _flux_supervisor_tick", _plugin_source.method_source("_flux_supervisor_tick"))
         self.assertIn("def _vpp_transition", _plugin_source.method_source("_vpp_transition"))
@@ -93,12 +95,13 @@ class TestThePluginSourceSplit(unittest.TestCase):
         self.assertIn("plugin_flux.py", files)
         self.assertIn("plugin_vpp.py", files)
         self.assertIn("plugin_events.py", files)
+        self.assertIn("plugin_resilience.py", files)
         src = _plugin_source.plugin_source()
         self.assertGreaterEqual(len(MIXINS), 2)
         for mod, cname in MIXINS:
             self.assertIn(f"class {cname}:", src)
             self.assertIn(getattr(plugin, cname), plugin.Plugin.__mro__)
-        self.assertIn("class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, indigo.PluginBase)", src)
+        self.assertIn("class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, indigo.PluginBase)", src)
 
     def test_every_mixin_has_a_size_floor(self):
         self.assertEqual(sorted(MIN_METHODS), sorted(c for _m, c in MIXINS),
@@ -127,6 +130,8 @@ class TestThePluginSourceSplit(unittest.TestCase):
             self.assertIs(plugin.Plugin._happy_hour_slots_by_day.__globals__["fixed_tou_window"], marker)
         with patch.object(plugin, "log", marker):
             self.assertIs(plugin.Plugin._check_saving_sessions.__globals__["log"], marker)
+        with patch.object(plugin, "check_storm_level", marker):
+            self.assertIs(plugin.Plugin._check_storm_watch.__globals__["check_storm_level"], marker)
 
     def test_no_method_is_defined_in_two_places(self):
         tree = ast.parse(open(os.path.join(_plugin_source.plugin_dir(), "plugin.py"),
@@ -145,6 +150,7 @@ class TestThePluginSourceSplit(unittest.TestCase):
         self.assertEqual([n for n in own if n.lstrip("_").startswith("flux")], [])
         self.assertEqual([n for n in own if "vpp" in n.lower() or "axle" in n.lower()], [])
         self.assertEqual([n for n in own if re.search(r"happy_hour|saving_session|free_hour", n)], [])
+        self.assertEqual([n for n in own if re.search(r"storm|power_cut|lockout|backup_(reserve|written|is)", n)], [])
 
     def test_the_events_mixin_holds_the_helpers_only_it_uses(self):
         """The five helpers whose names do not say happy/saving/free-hour live in the events
@@ -155,6 +161,16 @@ class TestThePluginSourceSplit(unittest.TestCase):
                      "_recent_session_history", "_window_of_direction",
                      "_log_saving_session_auto_join_setting", "_happy_hour_window",
                      "_saving_session_window", "_end_happy_hour_import"):
+            self.assertIn(name, held)
+            self.assertNotIn(name, vars(plugin.Plugin))
+
+    def test_the_resilience_helper_lives_in_the_resilience_mixin(self):
+        """Checks WHERE the helpers live, not who calls them: the storm, power-cut,
+        lockout and backup-reserve methods, and the email helper they use, are on
+        ResilienceMixin and are not defined in Plugin's own body."""
+        held = set(_own_functions(plugin.ResilienceMixin))
+        for name in ("_resolve_powercut_email", "_resolve_export_lockout", "_apply_storm_override",
+                     "_apply_storm_result", "_set_backup_reserve"):
             self.assertIn(name, held)
             self.assertNotIn(name, vars(plugin.Plugin))
 
@@ -187,29 +203,54 @@ class TestThePluginSourceSplit(unittest.TestCase):
                          if not callable(getattr(plugin.Plugin, n, None)))
         self.assertEqual(missing, [], "named by Indigo or the dashboard but not callable on Plugin")
 
+    def _scan_global_loads(self, cls):
+        """Every (method name, global name) a mixin class loads, walking each method's code
+        object AND every nested one (lambdas, comprehensions, genexprs, inner defs).
+        The one scan both the globals-exist test and its self-test use."""
+        loads = []
+        for name, attr in _own_functions(cls).items():
+            f = attr.__func__ if isinstance(attr, (staticmethod, classmethod)) else attr
+            for code in self._every_code_object(f.__code__):
+                for ins in dis.get_instructions(code):
+                    if ins.opname in ("LOAD_GLOBAL", "LOAD_NAME"):
+                        loads.append((name, ins.argval))
+        return loads
+
     def test_every_global_a_mixin_method_loads_exists_in_plugin_or_builtins(self):
         """The net that replaces ruff's F821 for the mixin files: names are looked up in
         plugin.py's globals, so each one a method loads must be defined there."""
         known = set(vars(plugin)) | set(vars(builtins))
         for mod, cname in MIXINS:
-            checked = 0
-            for name, attr in _own_functions(getattr(mod, cname)).items():
-                f = attr.__func__ if isinstance(attr, (staticmethod, classmethod)) else attr
-                for code in self._every_code_object(f.__code__):
-                    for ins in dis.get_instructions(code):
-                        if ins.opname in ("LOAD_GLOBAL", "LOAD_NAME"):
-                            checked += 1
-                            self.assertIn(ins.argval, known,
-                                          f"{cname}.{name} loads {ins.argval!r}, which plugin.py does not define")
-            self.assertGreater(checked, 200, f"the scan of {cname} found almost nothing: it is not looking")
+            cls   = getattr(mod, cname)
+            loads = self._scan_global_loads(cls)
+            for name, g in loads:
+                self.assertIn(g, known, f"{cname}.{name} loads {g!r}, which plugin.py does not define")
+            # A per-mixin floor: at least 2 loads per method it is required to hold, so a
+            # scan that stops looking fails whatever the mixin's size.
+            self.assertGreaterEqual(len(loads), 2 * MIN_METHODS[cname],
+                                    f"the scan of {cname} found almost nothing: it is not looking")
 
     def test_the_global_scan_can_fail(self):
-        """Prove the scan above bites: an undefined name inside a lambda is reported."""
+        """Prove the real scan bites, nested code included: the only undefined global in
+        each case sits inside a lambda, a genexpr or an inner def, and is reported
+        against its method. The clean method is not reported."""
         ns = {}
-        exec("def m(self):\n    return [x for x in (lambda: zz_undefined_name)()]\n", ns)
-        names = {i.argval for c in self._every_code_object(ns["m"].__code__)
-                 for i in dis.get_instructions(c) if i.opname in ("LOAD_GLOBAL", "LOAD_NAME")}
-        self.assertIn("zz_undefined_name", names)
+        exec("class Synth:\n"
+             "    def clean(self):\n"
+             "        return len([x for x in range(3)])\n"
+             "    def in_lambda(self):\n"
+             "        return (lambda: zz_in_lambda)()\n"
+             "    def in_genexpr(self):\n"
+             "        return sum(zz_in_genexpr for _ in range(2))\n"
+             "    def in_inner_def(self):\n"
+             "        def inner():\n"
+             "            return [zz_in_inner for _ in (1,)]\n"
+             "        return inner()\n", ns)
+        loads    = self._scan_global_loads(ns["Synth"])
+        undefined = {(m, g) for m, g in loads if g not in set(vars(builtins))}
+        self.assertEqual(undefined, {("in_lambda", "zz_in_lambda"),
+                                     ("in_genexpr", "zz_in_genexpr"),
+                                     ("in_inner_def", "zz_in_inner")})
 
     def test_importing_plugin_twice_does_not_repoint_the_first_modules_methods(self):
         path = os.path.join(_plugin_source.plugin_dir(), "plugin.py")
