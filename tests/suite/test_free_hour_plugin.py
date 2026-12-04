@@ -145,8 +145,8 @@ class TestDailyCheck(unittest.TestCase):
         self.assertEqual(p.store["free_hour_credits"][0]["state"], "awaiting")
 
     def test_the_check_is_on_the_tick(self):
-        src = open(os.path.join(os.path.dirname(plugin.__file__), "plugin.py"),
-                   encoding="utf-8").read()
+        import _plugin_source
+        src = _plugin_source.plugin_source()
         tick = src[src.index("    def _tick(self, now):"):]
         tick = tick[:tick.index("\n    def ", 10)]
         self.assertIn("self._check_free_hour_credits()", tick)

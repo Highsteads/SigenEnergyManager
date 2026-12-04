@@ -282,8 +282,8 @@ class TestThePluginSettings(unittest.TestCase):
     def test_the_planner_and_the_booking_both_receive_the_routine(self):
         """Both HalfHourProfile call sites pass routine=, so the 2am charge and the
         booking plan against the same Sunday."""
-        import inspect
-        src = inspect.getsource(plugin.Plugin)
+        import _plugin_source
+        src = _plugin_source.plugin_class_source()
         self.assertEqual(src.count("routine=self._weekly_routine()"), 2)
         self.assertEqual(src.count("_flux_strategy.HalfHourProfile("), 2)
 

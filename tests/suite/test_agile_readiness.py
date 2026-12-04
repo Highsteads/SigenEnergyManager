@@ -541,7 +541,8 @@ class TestHoldWaitsForTheFirstTariff(unittest.TestCase):
 
     def test_the_alert_and_the_hardware_guard_share_one_clock(self):
         import ast
-        tree = ast.parse(open(plugin.__file__, encoding="utf-8").read())
+        import _plugin_source
+        tree = _plugin_source.plugin_tree()
         fns = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
         for name in ("_evaluate_manager_impl", "_note_import_hold"):
             calls = [n.func.attr for n in ast.walk(fns[name])
@@ -583,7 +584,8 @@ class TestHoldReachesTheExecutor(unittest.TestCase):
 
     def test_the_manager_tick_calls_the_notice_after_logging_the_decision(self):
         import ast
-        tree = ast.parse(open(plugin.__file__, encoding="utf-8").read())
+        import _plugin_source
+        tree = _plugin_source.plugin_tree()
         impl = next(n for n in ast.walk(tree)
                     if isinstance(n, ast.FunctionDef) and n.name == "_evaluate_manager_impl")
         calls = [n.func.attr for n in ast.walk(impl)

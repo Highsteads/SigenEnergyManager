@@ -7,6 +7,10 @@ nav_order: 9
 
 The newest version is at the top. A fuller, technical record of the recent versions is in the [developer changelog](plugin-changelog.md).
 
+## 5.150.5 - 4 December 2026
+
+Nothing changes in what the plugin does. Its largest file has been split so it is easier to read and check: the Flux controller's code now lives in a file of its own, plugin_flux.py, moved over word for word. This is the first of several such moves.
+
 ## 5.150.4 - 4 December 2026
 
 The plugin no longer warns about an energy balance gap during a heavy charge. At 2am the inverter's grid-import counter updates a few minutes behind its battery-charge counter, so the balance check read about half a kilowatt-hour out for the whole charge and the warning came and went about every ten minutes, 130 times in 20 days. The balance check now waits while the battery or the grid is moving more than 2 kW, and carries on as before once power is quiet, so a genuinely wrong midnight figure is still caught. The house check is unchanged.

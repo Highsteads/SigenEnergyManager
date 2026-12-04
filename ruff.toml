@@ -5,3 +5,12 @@ extend-exclude = ["SigenEnergyManager.indigoPlugin/Contents/Packages"]
 
 [lint]
 select = ["F"]
+
+# Each plugin_<name>.py mixin file holds methods cut out of plugin.py unchanged and is
+# listed here by name when it is added (plugin_utils.py is a real module, NOT one of
+# them). They import nothing: plugin.py rebinds their functions to its own module
+# globals at start-up, so every name they use is defined there. Ruff cannot see that, so
+# F821 is off for them and for nothing else; test_plugin_source_split.py checks the same
+# thing at the bytecode level.
+[lint.per-file-ignores]
+"**/plugin_flux.py" = ["F821"]

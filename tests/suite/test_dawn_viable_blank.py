@@ -126,8 +126,8 @@ class TestTheManagerDevice(unittest.TestCase):
 class TestTheStatusApiAndThePage(unittest.TestCase):
 
     def test_the_api_sends_null_and_never_defaults_to_true(self):
-        with open(os.path.join(HERE, "plugin.py"), encoding="utf-8") as f:
-            src = f.read()
+        import _plugin_source
+        src = _plugin_source.plugin_source()
         self.assertTrue('"dawn_viable":   _dawn_viable_or_none(dawn_dec),' in src)
         self.assertFalse("dec.dawn_viable     if dec else True" in src)
 
@@ -154,8 +154,8 @@ class TestTheStatusLogLines(unittest.TestCase):
         self.assertEqual(plugin._dawn_viable_words("?"), '"?"')
 
     def test_both_status_dumps_use_it(self):
-        with open(os.path.join(HERE, "plugin.py"), encoding="utf-8") as f:
-            src = f.read()
+        import _plugin_source
+        src = _plugin_source.plugin_source()
         self.assertFalse("Viable={viable}" in src)
         self.assertFalse("Dawn viability:      {viable}" in src)
         self.assertEqual(src.count("_dawn_viable_words(viable)"), 2)
@@ -212,8 +212,8 @@ class TestAHeldManagerHasNoAnswer(unittest.TestCase):
         self.assertTrue(p.store["dawn_forecast_held"])
 
     def test_the_next_evaluation_lets_go_of_the_hold(self):
-        with open(os.path.join(HERE, "plugin.py"), encoding="utf-8") as f:
-            src = f.read()
+        import _plugin_source
+        src = _plugin_source.plugin_source()
         self.assertIn('self.latest_decision = decision\n'
                       '        self.store["dawn_forecast_held"] = False', src)
 
@@ -224,15 +224,15 @@ class TestAHeldManagerHasNoAnswer(unittest.TestCase):
         self.assertIsNone(plugin._dawn_decision(last, {"dawn_forecast_held": True}))
         self.assertIsNone(plugin._dawn_decision(None, {}))
         self.assertIsNone(plugin._dawn_decision(last, None))
-        with open(os.path.join(HERE, "plugin.py"), encoding="utf-8") as f:
-            src = f.read()
+        import _plugin_source
+        src = _plugin_source.plugin_source()
         self.assertEqual(src.count("dawn_dec = _dawn_decision(dec, store)"), 1)
         self.assertIn('_dawn_viable_or_none(dawn_dec)', src)
         self.assertIn('_finite_or_none(dawn_dec.soc_at_dawn_kwh, 1)', src)
 
     def test_an_absent_state_is_not_shown_as_a_question_mark(self):
-        with open(os.path.join(HERE, "plugin.py"), encoding="utf-8") as f:
-            src = f.read()
+        import _plugin_source
+        src = _plugin_source.plugin_source()
         self.assertNotIn('states.get("dawnViable", "?")', src)
 
 

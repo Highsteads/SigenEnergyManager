@@ -388,7 +388,8 @@ def _mk(tmp):
 
 
 def _source_tree():
-    return ast.parse(open(os.path.join(HERE, "plugin.py"), encoding="utf-8").read())
+    import _plugin_source
+    return _plugin_source.plugin_tree()
 
 
 class TestPluginWiring(unittest.TestCase):

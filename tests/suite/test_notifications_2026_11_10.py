@@ -430,8 +430,8 @@ class TestDawnForecastIsBlankWhenThereIsNone(unittest.TestCase):
         self.assertIsNone(plugin._finite_or_none(float("inf"), 1))
         self.assertEqual(plugin._finite_or_none(29.364, 1), 29.4)
         self.assertEqual(plugin._finite_or_none(0.0, 1), 0.0)
-        import inspect
-        src = inspect.getsource(plugin)
+        import _plugin_source
+        src = _plugin_source.plugin_source()
         self.assertIn('"soc_at_dawn_kwh": (_finite_or_none(dawn_dec.soc_at_dawn_kwh, 1)', src)
 
     def _published(self, decision):

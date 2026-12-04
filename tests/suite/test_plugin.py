@@ -11,7 +11,6 @@
 # Version:     1.0
 
 import ast
-import io
 import os
 import sys
 import threading
@@ -3504,9 +3503,8 @@ class TestPluginClassStructure(unittest.TestCase):
 
     def _plugin_class(self):
         import ast
-        import os
-        path = os.path.join(os.path.dirname(os.path.abspath(plugin.__file__)), "plugin.py")
-        tree = ast.parse(open(path, encoding="utf-8").read())
+        import _plugin_source
+        tree = _plugin_source.plugin_tree()
         return tree, next(n for n in tree.body
                           if isinstance(n, ast.ClassDef) and n.name == "Plugin")
 
@@ -5053,9 +5051,8 @@ class TestBankFirstMetrics(unittest.TestCase):
         Read off the source because building a full snapshot needs the whole plugin.
         """
         import ast
-        import os
-        path = os.path.join(os.path.dirname(os.path.abspath(plugin.__file__)), "plugin.py")
-        tree = ast.parse(open(path, encoding="utf-8").read())
+        import _plugin_source
+        tree = _plugin_source.plugin_tree()
         found = []
         for node in ast.walk(tree):
             if isinstance(node, ast.keyword) and node.arg == "raw_today_kwh":
@@ -6387,8 +6384,8 @@ class TestVppLogRouting(unittest.TestCase):
         line straight back in the event log, and nobody would notice until the
         log filled up again. 93 call sites were routed; none may drift back."""
         import re
-        here = os.path.dirname(os.path.abspath(plugin.__file__))
-        src = io.open(os.path.join(here, "plugin.py"), encoding="utf-8").read()
+        import _plugin_source
+        src = _plugin_source.plugin_source()
         stray = re.findall(r'(?<![\w.])log\(\s*f?"\[VPP\]', src)
         self.assertEqual(stray, [], f"{len(stray)} [VPP] call(s) bypassing vpp_log()")
         # ...and the scan actually found the call sites, rather than passing
@@ -6780,9 +6777,8 @@ class TestNoTrackerGuessBeforeTheFirstRefresh(unittest.TestCase):
         self.assertEqual(battery_manager.TariffData().tariff_key, "unknown")
 
     def test_no_tariff_lookup_in_plugin_defaults_to_tracker(self):
-        src = open(os.path.join(os.path.dirname(os.path.abspath(plugin.__file__)),
-                                "plugin.py"), encoding="utf-8").read()
-        tree = ast.parse(src)
+        import _plugin_source
+        tree = _plugin_source.plugin_tree()
         for node in ast.walk(tree):
             if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                     and node.func.attr == "get" and len(node.args) == 2
@@ -6828,8 +6824,8 @@ class TestRatesFollowActiveTariff(unittest.TestCase):
     def test_build_tariff_data_and_the_log_line_share_one_owner(self):
         # Both must go through _rates_for_tariff or they drift apart again, which
         # is the whole bug. Assert the source calls it exactly twice.
-        src = io.open(os.path.join(os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "SigenEnergyManager.indigoPlugin", "Contents", "Server Plugin")),
-                                   "plugin.py"), encoding="utf-8").read()
+        import _plugin_source
+        src = _plugin_source.plugin_source()
         # FOUR call sites as of v5.109.0: _build_tariff_data, the status log line,
         # _update_tariff_device and get_dashboard_data (which read the Tracker
         # bucket on Flux until the post-deployment fix). Deliberately exact — it
@@ -6889,8 +6885,8 @@ class TestTariffDeviceShowsTheActiveTariff(unittest.TestCase):
 
     def test_the_device_never_writes_the_string_none(self):
         # The shape that produced it: str(d.get(k, "")) where the key holds None.
-        src = io.open(os.path.join(os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "SigenEnergyManager.indigoPlugin", "Contents", "Server Plugin")),
-                                   "plugin.py"), encoding="utf-8").read()
+        import _plugin_source
+        src = _plugin_source.plugin_source()
         start = src.index("def _update_tariff_device")
         body  = src[start:src.index("def _vpp_event_str", start)]
         # Match the BARE str() form only. A naive 'str(tracker.get(' also matches
@@ -7132,8 +7128,8 @@ class TestSavingSessionClaimsTheDriverState(unittest.TestCase):
 
     @staticmethod
     def _saving_session_branch():
-        import ast, inspect
-        tree = ast.parse(inspect.getsource(plugin))
+        import _plugin_source
+        tree = _plugin_source.plugin_tree()
         for node in ast.walk(tree):
             if not isinstance(node, ast.Compare):
                 continue
@@ -7152,8 +7148,8 @@ class TestSavingSessionClaimsTheDriverState(unittest.TestCase):
         import ast
         cmp_node = self._saving_session_branch()
         # The enclosing `elif action == ACTION_SAVING_SESSION:` body.
-        import inspect
-        tree = ast.parse(inspect.getsource(plugin))
+        import _plugin_source
+        tree = _plugin_source.plugin_tree()
         body = None
         for node in ast.walk(tree):
             if isinstance(node, ast.If) and node.test is cmp_node:
@@ -7626,12 +7622,8 @@ class TestAutoJoinOrdering(unittest.TestCase):
     """
 
     def _body(self):
-        src  = io.open(plugin.__file__.replace(".pyc", ".py"), encoding="utf-8").read()
-        tree = ast.parse(src)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.FunctionDef) and node.name == "_check_saving_sessions":
-                return node
-        self.fail("_check_saving_sessions not found")
+        import _plugin_source
+        return _plugin_source.find_method("_check_saving_sessions")   # fails if not found
 
     def _line_of_call(self, fn, attr):
         for sub in ast.walk(fn):
@@ -8716,8 +8708,8 @@ class TestImportsChargePvFirst(unittest.TestCase):
         """No caller may reach modbus.force_charge except _force_charge itself,
         or it would start an import in a mode the verify pass does not expect."""
         import ast
-        src  = open(plugin.__file__, encoding="utf-8").read()
-        tree = ast.parse(src)
+        import _plugin_source
+        tree = _plugin_source.plugin_tree()
         offenders = []
         for fn in ast.walk(tree):
             if not isinstance(fn, ast.FunctionDef) or fn.name == "_force_charge":

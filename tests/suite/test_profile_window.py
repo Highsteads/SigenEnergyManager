@@ -78,8 +78,8 @@ class TestTheStoreKeysExist(unittest.TestCase):
     """
 
     def test_plugin_py_sets_every_key_these_tests_use(self):
-        src = open(os.path.join(os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "SigenEnergyManager.indigoPlugin", "Contents", "Server Plugin")),
-                                "plugin.py"), encoding="utf-8").read()
+        import _plugin_source
+        src = _plugin_source.plugin_source()
         for key in ("home_profile_watts_sum", "home_profile_count",
                     "home_profile_days", "away_profile_watts_sum"):
             self.assertIn(f'self.store["{key}"]', src, f"{key} is not set in plugin.py")

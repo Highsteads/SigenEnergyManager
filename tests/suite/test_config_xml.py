@@ -105,8 +105,8 @@ class TestCurrentModeTokensMatchDevicesXml(unittest.TestCase):
         options = set(re.findall(r'<Option value="([^"]+)"', block.group(0)))
         self.assertTrue(options, "no Options parsed - the regex matched nothing")
 
-        with open(os.path.join(here, "plugin.py"), encoding="utf-8") as fh:
-            plugin_src = fh.read()
+        import _plugin_source
+        plugin_src = _plugin_source.plugin_source()
         table = re.search(r'ACTION_MODE_TOKEN\s*=\s*\{(.*?)\}', plugin_src, re.S)
         self.assertIsNotNone(table, "ACTION_MODE_TOKEN table not found in plugin.py")
         tokens = set(re.findall(r':\s*"([A-Za-z]+)"', table.group(1)))

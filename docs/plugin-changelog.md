@@ -21,6 +21,10 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.150.5 - 4 December 2026
+
+Pure move: the 45 `_flux*` methods of `Plugin` moved verbatim from plugin.py into `plugin_flux.py` as `FluxMixin`. `_bind_to_plugin_globals` (plugin.py, before the class) returns a fresh class whose functions, staticmethods, classmethods and properties are rebuilt with plugin.py's module globals, so module helpers and test patches on `plugin.*` reach the moved code exactly as before; `class Plugin(FluxMixin, indigo.PluginBase)`. ruff ignores F821 for plugin_flux.py only; in its place `tests/suite/test_plugin_source_split.py` checks every global the mixin loads exists in plugin's namespace or builtins. Tests that read source go through `tests/suite/_plugin_source.py` (plugin.py plus every plugin_*.py defining a *Mixin). Audited by Fable 5.2 (verbatim diff, binding, MRO, mutations). Suite 3022.
+
 ## v5.150.4 - 4 December 2026
 
 `_reconcile_daily_energy`: the "balance" check (warn branch and re-arm/all-clear branch, flag untouched) is skipped while `abs(batteryPowerWatts)` or `abs(gridPowerWatts)` in the poll data exceeds the new `ENERGY_BALANCE_QUIET_W` = 2000.0. A missing or non-numeric value is not treated as heavy, so the check runs as before. During the 10 kW Flux charge the grid-import lifetime counter lags the battery-charge counter, leaving the residual at about -0.52 to -0.57 kWh (once -0.72) for the whole charge, which tripped and cleared the warning every ~9.5 minutes: 130 warnings over 20 days, all 02:00-04:00, all negative, all cleared within 25 s (02-12 02:03:56: pv 0.00 + import 0.14 + discharge 1.54 - export 0.00 - charge 0.58 - house 1.62 = -0.52). The house check is unchanged. Tests: `TestBalanceCheckQuietDuringHeavyFlow` in `tests/suite/test_plugin_daily_energy.py`.
