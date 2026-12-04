@@ -3528,7 +3528,7 @@ class TestPluginClassStructure(unittest.TestCase):
         import ast
         _tree, cls = self._plugin_class()
         methods = [n for n in cls.body if isinstance(n, ast.FunctionDef)]
-        self.assertGreater(len(methods), 120,
+        self.assertGreater(len(methods), 70,  # 124 before stage 9 moved 36 to ImportControlMixin; 88 now
                            f"Plugin has only {len(methods)} methods — class body truncated?")
 
     def test_module_helpers_are_not_nested_inside_the_class(self):

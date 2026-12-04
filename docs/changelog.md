@@ -7,6 +7,10 @@ nav_order: 9
 
 The newest version is at the top. A fuller, technical record of the recent versions is in the [developer changelog](plugin-changelog.md).
 
+## 5.150.14 - 4 December 2026
+
+Nothing changes in what the plugin does. The cheap-window charge, cold warm-up, scheduled import and inverter register code moves into a file of its own, plugin_import.py, word for word. This is the ninth of several such moves.
+
 ## 5.150.13 - 4 December 2026
 
 Nothing changes in what the plugin does. The energy accounting, daily history and cost code moves into a file of its own, plugin_accounting.py, word for word. This is the eighth of several such moves.

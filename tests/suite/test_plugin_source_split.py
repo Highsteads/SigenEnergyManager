@@ -9,6 +9,7 @@
 #              stage 6: plugin_menus.py, class MenusActionsMixin;
 #              stage 7: plugin_tariffs.py, class TariffsMixin;
 #              stage 8: plugin_accounting.py, class AccountingMixin;
+#              stage 9: plugin_import.py, class ImportControlMixin;
 #              every plugin_*.py that defines a *Mixin class is covered automatically):
 #              the methods are found by the source helper, bound to plugin.py's globals,
 #              and defined in one place only.
@@ -79,7 +80,8 @@ MIN_METHODS = {"FluxMixin": 45, "VppMixin": 57, "OctopusEventsMixin": 37,
                 "DashboardMixin": 22,
                 "MenusActionsMixin": 23,
                 "TariffsMixin": 33,
-                "AccountingMixin": 40}
+                "AccountingMixin": 40,
+                "ImportControlMixin": 36}
 
 
 # Tariff methods that left Plugin in stage 7 (checked by name so none comes back by accident).
@@ -94,6 +96,14 @@ ACCOUNTING_METHODS_MOVED = {"_save_accumulators", "_save_accumulators_locked", "
                             "_resettle_day_money", "_house_cost_step", "_write_cost_variables",
                             "_log_halfhourly_to_db_impl", "_observe_energy_counters",
                             "_compute_export_sync"}
+
+
+# Import-control methods that left Plugin in stage 9.
+IMPORT_METHODS_MOVED = {"_set_import_cutoff", "_restore_import_cutoff", "_drive_cheap_window_import",
+                        "_cold_warmup_step", "_force_charge", "_verify_ems_registers",
+                        "_check_scheduled_import_impl", "_disengage_to_safe_baseline",
+                        "_write_policy_floors", "_policy_discharge_floor_pct",
+                        "_reassert_raised_floor", "_hand_back_confirmed"}
 
 
 def _own_functions(cls):
@@ -117,7 +127,7 @@ class TestThePluginSourceSplit(unittest.TestCase):
 
     def test_the_helper_finds_a_moved_method_and_a_remaining_one_and_fails_on_a_missing_one(self):
         for name in ("_flux_supervisor_tick", "_vpp_transition", "_poll_axle_account",
-                     "_check_saving_sessions", "_apply_storm_result", "get_dashboard_data", "menuShowStatus", "actionPauseManager", "_build_tariff_data", "_write_daily_history", "_tick"):
+                     "_check_saving_sessions", "_apply_storm_result", "get_dashboard_data", "menuShowStatus", "actionPauseManager", "_build_tariff_data", "_write_daily_history", "_verify_ems_registers", "_tick"):
             self.assertEqual(_plugin_source.find_method(name).name, name)
         self.assertIn("def _flux_supervisor_tick", _plugin_source.method_source("_flux_supervisor_tick"))
         self.assertIn("def _vpp_transition", _plugin_source.method_source("_vpp_transition"))
@@ -135,12 +145,13 @@ class TestThePluginSourceSplit(unittest.TestCase):
         self.assertIn("plugin_menus.py", files)
         self.assertIn("plugin_tariffs.py", files)
         self.assertIn("plugin_accounting.py", files)
+        self.assertIn("plugin_import.py", files)
         src = _plugin_source.plugin_source()
         self.assertGreaterEqual(len(MIXINS), 2)
         for mod, cname in MIXINS:
             self.assertIn(f"class {cname}:", src)
             self.assertIn(getattr(plugin, cname), plugin.Plugin.__mro__)
-        self.assertIn("class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, DashboardMixin, MenusActionsMixin, TariffsMixin, AccountingMixin, indigo.PluginBase)", src)
+        self.assertIn("class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, DashboardMixin, MenusActionsMixin, TariffsMixin, AccountingMixin, ImportControlMixin, indigo.PluginBase)", src)
 
     def test_every_mixin_has_a_size_floor(self):
         self.assertEqual(sorted(MIN_METHODS), sorted(c for _m, c in MIXINS),
@@ -194,6 +205,7 @@ class TestThePluginSourceSplit(unittest.TestCase):
         self.assertEqual([n for n in own if re.match(r"(menu|action)", n) or n == "showPluginInfo"], [])
         self.assertEqual([n for n in own if n in TARIFF_METHODS_MOVED], [])
         self.assertEqual([n for n in own if n in ACCOUNTING_METHODS_MOVED], [])
+        self.assertEqual([n for n in own if n in IMPORT_METHODS_MOVED], [])
 
     def test_the_events_mixin_holds_the_helpers_only_it_uses(self):
         """The five helpers whose names do not say happy/saving/free-hour live in the events
@@ -329,9 +341,12 @@ class TestThePluginSourceSplit(unittest.TestCase):
             self.assertIn(name, vars(plugin.Plugin))
         # Stage 8 moved the accounting ones (_resettle_day_money, _house_cost_prices,
         # _shadow_tariff_baseline) to AccountingMixin; the decision ones stay on Plugin.
-        for name in ("_note_day_rate_import", "_tariff_pending", "_day_rate_import_today"):
+        self.assertNotIn("_tariff_pending", held)
+        self.assertIn("_tariff_pending", vars(plugin.Plugin))
+        # Stage 9 moved the day-rate import records to ImportControlMixin.
+        for name in ("_note_day_rate_import", "_day_rate_import_today"):
             self.assertNotIn(name, held)
-            self.assertIn(name, vars(plugin.Plugin))
+            self.assertNotIn(name, vars(plugin.Plugin))
         for name in ("_resettle_day_money", "_house_cost_prices", "_shadow_tariff_baseline"):
             self.assertNotIn(name, held)
             self.assertNotIn(name, vars(plugin.Plugin))
@@ -351,6 +366,21 @@ class TestThePluginSourceSplit(unittest.TestCase):
         for name in ("_tick", "_poll_modbus", "_apply_modbus_result", "_evaluate_manager_impl",
                      "_act_on_decision", "shutdown", "startup", "_backup_data_dir",
                      "_save_home_profile", "_load_home_profile"):
+            self.assertNotIn(name, held)
+            self.assertIn(name, vars(plugin.Plugin))
+
+    def test_the_import_control_methods_live_in_the_import_mixin(self):
+        """Checks WHERE the methods live, not who calls them: the cutoff, cheap-window,
+        cold warm-up, scheduled-import and register-check methods (and the discharge floor
+        writers) are on ImportControlMixin and not in Plugin's own body, while the decision
+        engine and the stop and sleep paths stay on Plugin."""
+        held = set(_own_functions(plugin.ImportControlMixin))
+        for name in IMPORT_METHODS_MOVED:
+            self.assertIn(name, held)
+            self.assertNotIn(name, vars(plugin.Plugin))
+        for name in ("_act_on_decision", "_evaluate_manager_impl", "_build_manager_snapshot",
+                     "_hand_back_for_stop", "prepare_to_sleep", "shutdown", "_set_flood_prev_target",
+                     "_record_bank_first_metrics"):
             self.assertNotIn(name, held)
             self.assertIn(name, vars(plugin.Plugin))
 
