@@ -113,8 +113,9 @@
 #              Claude Sonnet 5.5 (5.150.3 - clip telemetry ignores a discharging battery; a stop is not a Flux fault)
 #              Claude Sonnet 5.5 (5.150.4 - the balance check waits while power flows hard)
 #              Claude Sonnet 5.5 (5.150.5 - the Flux methods move to plugin_flux.py, unchanged)
+#              Claude Opus 5.5 (5.150.6 - a stopped peak sale restarts only from 1 kWh spare)
 # Date:        04-12-2026 UK
-# Version:     5.150.5
+# Version:     5.150.6
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of
@@ -2268,6 +2269,7 @@ class Plugin(FluxMixin, indigo.PluginBase):
         # ever disagree with it. Everything here is this process's own view.
         self.flux_executor            = None
         self.store["flux_decision"]      = None   # last FluxDecision object
+        self.store["flux_sale_paused_at"] = None  # 5.150.6: peak sale last stopped as too small
         self.store["flux_applied_key"]   = None   # control_key of what is on the inverter
         self.store["flux_last_step"]     = 0.0    # when step() last ran
         self.store["flux_last_result"]   = ""     # applied / released / pending / supervisor

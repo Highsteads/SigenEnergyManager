@@ -3740,3 +3740,42 @@ class TestGridOnlyDayAtItsOwnRate(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestThePausedSaleIsRemembered(_FluxCase):
+    """5.150.6 (04-12-2026): a peak sale stopped for being too small is recorded, and
+    the record is handed back to the planner, so the sale restarts in the same peak
+    only from MIN_RESTART_KWH."""
+
+    def _tail(self):
+        for tenths in range(150, 700):
+            p, when = self._at((18, 4), soc=tenths / 10.0)
+            self._run(p, when)
+            d = p.store["flux_decision"]
+            if getattr(d, "sale_tail", False):
+                return p, when, d
+        self.fail("no SOC gave a too-small peak sale")
+
+    def test_a_stopped_sale_is_stamped(self):
+        p, when, d = self._tail()
+        self.assertEqual(d.mode, plugin._flux_strategy.MODE_SUPPLY_HOUSE)
+        self.assertEqual(p.store["flux_sale_paused_at"], d.decision_at)
+
+    def test_the_stamp_reaches_the_planner(self):
+        p, when, d = self._tail()
+        seen = []
+        real = plugin._flux_strategy.plan
+        def spy(inputs):
+            seen.append(inputs.sale_paused_at)
+            return real(inputs)
+        plugin._flux_strategy.plan = spy
+        try:
+            self._run(p, when, at=when + timedelta(seconds=30))
+        finally:
+            plugin._flux_strategy.plan = real
+        self.assertTrue(seen)
+        self.assertEqual(seen[-1], d.decision_at)
+
+    def test_a_fresh_plugin_has_no_stamp(self):
+        p, _when = self._at((18, 4))
+        self.assertIsNone(p.store.get("flux_sale_paused_at"))

@@ -864,6 +864,9 @@ class FluxMixin:
             day_rate_import_today = self._day_rate_import_today(),
             sale_priority   = self._flux_sale_priority(),
             bands_problem   = bands_why,
+            # 5.150.6: when the peak sale last stopped for being too small. The
+            # planner works out whether it falls in the current peak itself.
+            sale_paused_at  = self.store.get("flux_sale_paused_at"),
         )
 
     def _flux_sale_priority(self):
@@ -1199,6 +1202,10 @@ class FluxMixin:
         inputs   = self._flux_inputs(observed, observed_at)
         decision = _flux_strategy.plan(inputs)
         self.store["flux_decision"] = decision
+        # 5.150.6: remember a sale that stopped for being too small, so it restarts in
+        # the same peak only at MIN_RESTART_KWH (the 04-12-2026 flip-flop).
+        if getattr(decision, "sale_tail", False):
+            self.store["flux_sale_paused_at"] = decision.decision_at
         self.store["flux_status"]   = _flux_strategy.describe(decision)
         self._flux_log_decision(decision)
 

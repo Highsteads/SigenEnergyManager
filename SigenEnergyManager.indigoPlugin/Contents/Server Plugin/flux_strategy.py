@@ -17,7 +17,15 @@
 #              2.17: Claude Opus 5.5, 03-11-2026 (a late charge is not one that will not fit)
 #              2.18: Claude Opus 5.5, 03-11-2026 (the peak sale keeps a margin for the night)
 #              2.20: Claude Opus 5.5, 29-11-2026 (the household's weekly routine)
-# Version:     2.20
+#              2.21: Claude Opus 5.5, 04-12-2026 (a stopped peak sale restarts at 1 kWh)
+# Version:     2.21
+#
+# v2.21 (SigenEnergyManager 5.150.6, CliveS 04-12-2026): "fix the flip-flopping at the
+# 0.5 kWh threshold". The planner kept no record of its last decision, so a sale that
+# had run the spare down under MIN_TRADE_KWH restarted as soon as the house used a
+# little less than forecast. The caller now passes back when the sale stopped
+# (sale_paused_at, from FluxDecision.sale_tail), and inside that same peak the sale
+# restarts only from MIN_RESTART_KWH. The first sale of a peak still starts at 0.5 kWh.
 #
 # v2.20 (SigenEnergyManager 5.150.0, CliveS 29-11-2026): THE HOUSEHOLD'S WEEKLY ROUTINE.
 # "washing and tumble drier is usually done in the morning and the roast dinner between
@@ -263,6 +271,11 @@ MAX_FLOW_AGE_S      = 120            # power flows, for site headroom
 RESALE_PV_OPTIMISM       = 1.35
 RESALE_SPILL_TOLERANCE   = 0.2          # kWh of displaced energy ignored
 MIN_TRADE_KWH            = 0.5
+# v2.21: once the peak sale has stopped for being under MIN_TRADE_KWH, it starts again
+# in the same peak only from this much spare. On 04-12-2026 the spare hovered at 0.5 to
+# 0.8 kWh after 6pm (the house used a little less than forecast) and the sale stopped
+# and started five times in 22 minutes.
+MIN_RESTART_KWH          = 1.0
 # v2.7: the 02:00-05:00 charge plans on this share of the solar forecast (see header).
 CHARGE_PV_FACTOR         = 0.8
 # v2.9: and never leaves the cheap window below this level (see header).
@@ -469,6 +482,9 @@ class FluxInputs:
     # v2.11 (5.133.0): a Met Office or MeteoAlarm warning stands. Inside the cheap
     # window the charge then fills to the ceiling rather than to the planned need.
     storm_fill:       bool = False
+    # v2.21: when the peak sale last stopped for being too small (the caller keeps it
+    # from a decision with sale_tail set). Inside the same peak, MIN_RESTART_KWH applies.
+    sale_paused_at:   Optional[datetime] = None
 
 
 @dataclass(frozen=True)
@@ -492,6 +508,9 @@ class FluxDecision:
     # v2.10: battery-side kWh the 50% minimum still needs that the time left and the
     # charge rate cannot deliver before 05:00. A configured target is not an achieved one.
     minimum_shortfall_kwh: float              = 0.0
+    # v2.21: the peak sale is allowed but what is spare is under the bar to sell, so
+    # the caller records the time and passes it back as FluxInputs.sale_paused_at.
+    sale_tail:             bool               = False
 
     @property
     def deferred(self):
@@ -2153,7 +2172,15 @@ def _plan(inputs):
             sell_now = surplus_kwh - hold_kwh
             # v2.8: "holding" is a window being waited for, whatever is spare now.
             holding = hold_raw >= MIN_TRADE_KWH
-            if (day_rate_bought or (not profitable) or sell_now < MIN_TRADE_KWH
+            # v2.21: a sale already stopped in this peak restarts only at the higher bar.
+            paused = (inputs.sale_paused_at is not None
+                      and in_window(inputs.sale_paused_at, tz, FLUX_PEAK_START,
+                                    FLUX_PEAK_END)
+                      and inputs.sale_paused_at <= inputs.now
+                      and next_local(inputs.sale_paused_at, tz, FLUX_PEAK_END)
+                      == window_end)
+            sell_bar = MIN_RESTART_KWH if paused else MIN_TRADE_KWH
+            if (day_rate_bought or (not profitable) or sell_now < sell_bar
                     or power_w <= 0):
                 # NOT exporting means mode 2 with the charge limit at zero, and
                 # that would throw away any PV the roof is still making. If the
@@ -2174,6 +2201,9 @@ def _plan(inputs):
                        (f"the {hold_kwh:.1f} kWh spare is kept for the Saving Session "
                         f"at {hold_from.astimezone(tz):%H:%M}, so it sells then")
                        if holding and surplus_kwh >= MIN_TRADE_KWH else
+                       (f"the {sell_now:.1f} kWh still spare is under the "
+                        f"{MIN_RESTART_KWH:.1f} kWh it takes to start selling again")
+                       if tail_of_sale and sell_now >= MIN_TRADE_KWH else
                        (f"the {sell_now:.1f} kWh still spare is too little to be worth "
                         f"selling") if tail_of_sale else
                        "there is nothing spare above what the house and its "
@@ -2210,6 +2240,7 @@ def _plan(inputs):
                         inputs, min(window_end, hold_from) if holding else window_end),
                     protect_soc_pct=sell_floor, household_floor_pct=house_floor,
                     margin_p=margin_p, committed_kwh=committed,
+                    sale_tail=tail_of_sale and not holding,
                     reason=f"peak window, but {why}, so the battery runs the house")
             if holding:
                 # Sell only what the session will not want; the floor keeps the rest.

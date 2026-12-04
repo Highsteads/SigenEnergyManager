@@ -21,6 +21,10 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.150.6 - 4 December 2026
+
+flux_strategy 2.21: new `MIN_RESTART_KWH` = 1.0, `FluxInputs.sale_paused_at` and `FluxDecision.sale_tail`. In the peak branch the sale bar is `MIN_RESTART_KWH` when `sale_paused_at` falls inside the current peak window (same `next_local(..., FLUX_PEAK_END)`, not in the future), else `MIN_TRADE_KWH`. The supply-house return sets `sale_tail = tail_of_sale and not holding`; a spare between the two bars logs "under the 1.0 kWh it takes to start selling again". `_flux_supervisor_tick` stores `decision.decision_at` in `store["flux_sale_paused_at"]` when `sale_tail`, and `_flux_inputs` passes it back. The store is in memory, so a restart forgets it (at most one more restart of the sale). Live case 04-12-2026: export/supply-house changes at 18:03, 18:04, 18:08, 18:24, 18:25 with the spare at 0.5-0.8 kWh. Tests: `tests/suite/test_flux_restart_bar.py` (9; the dull-evening replay made 6 mode changes with the bar set back to 0.5, at most 2 now) and `TestThePausedSaleIsRemembered` in `test_flux_supervisor.py` (3; 2 failed without the plugin wiring). Suite 3034.
+
 ## v5.150.5 - 4 December 2026
 
 Pure move: the 45 `_flux*` methods of `Plugin` moved verbatim from plugin.py into `plugin_flux.py` as `FluxMixin`. `_bind_to_plugin_globals` (plugin.py, before the class) returns a fresh class whose functions, staticmethods, classmethods and properties are rebuilt with plugin.py's module globals, so module helpers and test patches on `plugin.*` reach the moved code exactly as before; `class Plugin(FluxMixin, indigo.PluginBase)`. ruff ignores F821 for plugin_flux.py only; in its place `tests/suite/test_plugin_source_split.py` checks every global the mixin loads exists in plugin's namespace or builtins. Tests that read source go through `tests/suite/_plugin_source.py` (plugin.py plus every plugin_*.py defining a *Mixin). Audited by Fable 5.2 (verbatim diff, binding, MRO, mutations). Suite 3022.
