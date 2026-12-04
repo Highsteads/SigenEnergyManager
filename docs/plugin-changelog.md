@@ -21,6 +21,10 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.150.11 - 4 December 2026
+
+Pure move, stage 6: 23 methods (the 10 action* callbacks, 12 menu* callbacks and showPluginInfo) moved verbatim into `plugin_menus.py` as `MenusActionsMixin`, bound like the others; no helper was only theirs. New guard `test_every_self_name_a_method_uses_resolves_on_plugin`: every self.X load in plugin.py and the mixins must be a Plugin attribute, an assigned instance attribute or one of 7 allow-listed PluginBase names; self-tested on a synthetic class. Audited by Fable 5.2. Suite 3042.
+
 ## v5.150.10 - 4 December 2026
 
 Pure move, stage 5: 22 methods (the get_dashboard_* providers except get_dashboard_vpp, the dashboard host/bind/token/url and restart helpers, menuOpenDashboard, menuShowDashboardAccess, and the helpers used only by them: _total_kwp, _calendar_months_summary, _yesterday_economics, _pv_strings_status, _tariff_sides_payload, _compute_daily_economics, _band_tiers) moved verbatim into `plugin_dashboard.py` as `DashboardMixin`, bound like the others. Audited by Fable 5.2 (19 mutations, all caught). Suite 3039.

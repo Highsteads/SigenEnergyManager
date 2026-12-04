@@ -6,6 +6,7 @@
 #              stage 3: plugin_events.py, class OctopusEventsMixin;
 #              stage 4: plugin_resilience.py, class ResilienceMixin;
 #              stage 5: plugin_dashboard.py, class DashboardMixin;
+#              stage 6: plugin_menus.py, class MenusActionsMixin;
 #              every plugin_*.py that defines a *Mixin class is covered automatically):
 #              the methods are found by the source helper, bound to plugin.py's globals,
 #              and defined in one place only.
@@ -72,7 +73,8 @@ MIXINS = _mixins()
 # be extended when one is added (test_every_mixin_has_a_size_floor).
 MIN_METHODS = {"FluxMixin": 45, "VppMixin": 57, "OctopusEventsMixin": 37,
                 "ResilienceMixin": 17,
-                "DashboardMixin": 22}
+                "DashboardMixin": 22,
+                "MenusActionsMixin": 23}
 
 
 def _own_functions(cls):
@@ -84,7 +86,7 @@ class TestThePluginSourceSplit(unittest.TestCase):
 
     def test_the_helper_finds_a_moved_method_and_a_remaining_one_and_fails_on_a_missing_one(self):
         for name in ("_flux_supervisor_tick", "_vpp_transition", "_poll_axle_account",
-                     "_check_saving_sessions", "_apply_storm_result", "get_dashboard_data", "_tick"):
+                     "_check_saving_sessions", "_apply_storm_result", "get_dashboard_data", "menuShowStatus", "actionPauseManager", "_tick"):
             self.assertEqual(_plugin_source.find_method(name).name, name)
         self.assertIn("def _flux_supervisor_tick", _plugin_source.method_source("_flux_supervisor_tick"))
         self.assertIn("def _vpp_transition", _plugin_source.method_source("_vpp_transition"))
@@ -99,12 +101,13 @@ class TestThePluginSourceSplit(unittest.TestCase):
         self.assertIn("plugin_events.py", files)
         self.assertIn("plugin_resilience.py", files)
         self.assertIn("plugin_dashboard.py", files)
+        self.assertIn("plugin_menus.py", files)
         src = _plugin_source.plugin_source()
         self.assertGreaterEqual(len(MIXINS), 2)
         for mod, cname in MIXINS:
             self.assertIn(f"class {cname}:", src)
             self.assertIn(getattr(plugin, cname), plugin.Plugin.__mro__)
-        self.assertIn("class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, DashboardMixin, indigo.PluginBase)", src)
+        self.assertIn("class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, DashboardMixin, MenusActionsMixin, indigo.PluginBase)", src)
 
     def test_every_mixin_has_a_size_floor(self):
         self.assertEqual(sorted(MIN_METHODS), sorted(c for _m, c in MIXINS),
@@ -155,6 +158,7 @@ class TestThePluginSourceSplit(unittest.TestCase):
         self.assertEqual([n for n in own if re.search(r"happy_hour|saving_session|free_hour", n)], [])
         self.assertEqual([n for n in own if re.search(r"storm|power_cut|lockout|backup_(reserve|written|is)", n)], [])
         self.assertEqual([n for n in own if re.search(r"dashboard|status_page", n, re.I)], [])
+        self.assertEqual([n for n in own if re.match(r"(menu|action)", n) or n == "showPluginInfo"], [])
 
     def test_the_events_mixin_holds_the_helpers_only_it_uses(self):
         """The five helpers whose names do not say happy/saving/free-hour live in the events
@@ -189,6 +193,92 @@ class TestThePluginSourceSplit(unittest.TestCase):
             self.assertIn(name, held)
             self.assertNotIn(name, vars(plugin.Plugin))
         self.assertNotIn("get_dashboard_vpp", held)       # stays on VppMixin
+
+    def test_the_menu_and_action_callbacks_live_in_the_menus_mixin(self):
+        """Checks WHERE the callbacks live, not who calls them: the plugin menu items and
+        action callbacks (showPluginInfo included) are on MenusActionsMixin and not
+        defined in Plugin's own body, while the lifecycle and ConfigUi methods stay there."""
+        held = set(_own_functions(plugin.MenusActionsMixin))
+        for name in ("menuShowStatus", "menuSelfTest", "showPluginInfo", "menuToggleTimestamps",
+                     "actionPauseManager", "actionForceExport", "actionReviewDayRateExportBlock"):
+            self.assertIn(name, held)
+            self.assertNotIn(name, vars(plugin.Plugin))
+        for name in ("startup", "shutdown", "runConcurrentThread", "validatePrefsConfigUi",
+                     "closedPrefsConfigUi", "deviceStartComm"):
+            self.assertNotIn(name, held)
+            self.assertIn(name, vars(plugin.Plugin))
+
+    # Names Plugin gets from indigo.PluginBase (or Indigo at run time) that the test stub of
+    # PluginBase does not define, so hasattr(plugin.Plugin, name) cannot see them.
+    PLUGINBASE_NAMES = {
+        "sleep":             "PluginBase.sleep: interruptible sleep, raises StopThread on shutdown",
+        "savePluginPrefs":   "PluginBase.savePluginPrefs: writes pluginPrefs to disk",
+        "pluginPrefs":       "PluginBase: the plugin's saved preferences, set by Indigo",
+        "pluginVersion":     "PluginBase: PluginVersion read from Info.plist by Indigo",
+        "pluginId":          "PluginBase: the bundle id read from Info.plist by Indigo",
+        "pluginDisplayName": "PluginBase: the display name read from Info.plist by Indigo",
+        "logger":            "PluginBase: the standard logging.Logger Indigo attaches",
+    }
+
+    @staticmethod
+    def _unresolved_self_uses(sources, cls, allow):
+        """[(file label, name)] for every self.<name> load, call target included, in the class
+        bodies of `sources` ({label: source text}) that is not a class attribute of cls, not
+        an instance attribute assigned anywhere in `sources` (self.X = / += / annotated /
+        tuple, for and with targets) and not in allow."""
+        def is_self(n):
+            return isinstance(n, ast.Name) and n.id == "self"
+        trees = {label: ast.parse(text) for label, text in sources.items()}
+        inst = set()
+        for tree in trees.values():
+            for n in ast.walk(tree):
+                if (isinstance(n, ast.Attribute) and is_self(n.value)
+                        and isinstance(n.ctx, (ast.Store, ast.Del))):
+                    inst.add(n.attr)
+        bad = []
+        for label, tree in trees.items():
+            for c in tree.body:
+                if not isinstance(c, ast.ClassDef):
+                    continue
+                for n in ast.walk(c):
+                    if (isinstance(n, ast.Attribute) and is_self(n.value)
+                            and isinstance(n.ctx, ast.Load)
+                            and not hasattr(cls, n.attr) and n.attr not in inst
+                            and n.attr not in allow):
+                        bad.append((label, n.attr))
+        return sorted(set(bad))
+
+    def test_every_self_name_a_method_uses_resolves_on_plugin(self):
+        """A method moved to a mixin keeps calling self.<name>(...). Each such name (and any
+        other self.<name> load) must be a method, property or class attribute of
+        plugin.Plugin, an instance attribute assigned somewhere in the plugin files, or in
+        PLUGINBASE_NAMES. A misspelt or dropped method fails here, not in the house."""
+        sources = {}
+        for path in _plugin_source.plugin_source_files():
+            with open(path, encoding="utf-8") as fh:
+                sources[os.path.basename(path)] = fh.read()
+        self.assertGreaterEqual(len(sources), 1 + len(MIXINS))
+        bad = self._unresolved_self_uses(sources, plugin.Plugin, self.PLUGINBASE_NAMES)
+        self.assertEqual(bad, [], "self.<name> used but not defined on Plugin")
+
+    def test_the_self_name_scan_can_fail(self):
+        """Prove the scan above bites: a misspelt method, a misspelt call target passed as a
+        callback and a dropped method are reported; a real method, an instance attribute
+        and an allow-listed name are not."""
+        class Host:
+            def real(self): pass
+        src = ("class M:\n"
+               "    def a(self):\n"
+               "        self.real()\n"
+               "        self.inst = 1\n"
+               "        self.inst += 1\n"
+               "        self.sleep(1)\n"
+               "        self.misspelt_call()\n"
+               "        threading.Thread(target=self._worker_typo)\n"
+               "        return self.inst, self.dropped_method\n")
+        bad = self._unresolved_self_uses({"m.py": src}, Host, {"sleep": "stub lacks it"})
+        self.assertEqual(bad, [("m.py", "_worker_typo"), ("m.py", "dropped_method"),
+                               ("m.py", "misspelt_call")])
 
     def _every_code_object(self, code):
         yield code
