@@ -41,6 +41,7 @@ import os
 import sys
 import types
 import unittest
+import _tmpdirs
 from datetime import datetime
 from unittest.mock import MagicMock
 from zoneinfo import ZoneInfo
@@ -95,8 +96,7 @@ class _EconBase(unittest.TestCase):
 
     def setUp(self):
         import shutil
-        import tempfile
-        self.data_dir = tempfile.mkdtemp()
+        self.data_dir = _tmpdirs.mkdtemp()
         shutil.copy(FIXTURE, os.path.join(self.data_dir, "daily_history.json"))
 
         self._real_now = plugin._london_now

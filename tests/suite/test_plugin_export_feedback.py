@@ -12,7 +12,7 @@ import json
 import os
 import shutil
 import sys
-import tempfile
+import _tmpdirs
 import threading
 import types
 import unittest
@@ -75,7 +75,7 @@ def _mk(tmp):
 
 class _Tmp(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp()
+        self.tmp = _tmpdirs.mkdtemp()
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 

@@ -14,7 +14,7 @@
 import json
 import os
 import sys
-import tempfile
+import _tmpdirs
 import time
 import types
 import unittest
@@ -32,7 +32,7 @@ from battery_manager import (              # noqa: E402
 
 
 def _mk():
-    p = DE._mk(tempfile.mkdtemp())
+    p = DE._mk(_tmpdirs.mkdtemp())
     p.debug = False
     return p
 
@@ -456,7 +456,7 @@ _FAKE_REQUESTS = types.SimpleNamespace(
 class TestCachedForecastIsDatedByItsAge(unittest.TestCase):
 
     def setUp(self):
-        self.tmp = tempfile.mkdtemp()
+        self.tmp = _tmpdirs.mkdtemp()
         self.f = omf.OpenMeteoForecast(data_dir=self.tmp, latitude=51.5, longitude=-0.12,
                                        optimiser_file=os.path.join(self.tmp, "o.json"))
         self.f.logger           = MagicMock()

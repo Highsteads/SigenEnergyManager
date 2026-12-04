@@ -14,6 +14,7 @@ import json
 import os
 import sys
 import tempfile
+import _tmpdirs
 import time
 import unittest
 from datetime import datetime, timedelta
@@ -29,7 +30,7 @@ from flux_execution import FluxExecutor, FluxTarget
 from test_flux_execution import Registers
 
 # Same guard as test_openmeteo_forecast: nothing here may reach the live file.
-omf.OPTIMISER_FORECAST_FILE = os.path.join(tempfile.mkdtemp(prefix="omf_review_"),
+omf.OPTIMISER_FORECAST_FILE = os.path.join(_tmpdirs.mkdtemp(prefix="omf_review_"),
                                            "openmeteo_forecast.json")
 
 LONDON = ZoneInfo("Europe/London")
@@ -188,7 +189,7 @@ class _ForecastCase(unittest.TestCase):
     NOW = datetime(2026, 10, 5, 1, 30, tzinfo=LONDON)
 
     def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix="omf_review_case_")
+        self.tmp = _tmpdirs.mkdtemp(prefix="omf_review_case_")
         self.clock = {"now": self.NOW}
         for patcher in (mock.patch.object(omf, "london_now", lambda: self.clock["now"]),
                         mock.patch.object(omf, "REQUESTS_AVAILABLE", True)):

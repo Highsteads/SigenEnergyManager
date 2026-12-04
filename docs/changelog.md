@@ -7,6 +7,10 @@ nav_order: 9
 
 The newest version is at the top. A fuller, technical record of the recent versions is in the [developer changelog](plugin-changelog.md).
 
+## 5.150.16 - 4 December 2026
+
+Nothing changes in what the plugin does. The code that updates the plugin's Indigo devices and variables moves into a file of its own, plugin_devices.py, word for word. This is the eleventh of several such moves.
+
 ## 5.150.15 - 4 December 2026
 
 Nothing changes in what the plugin does. The home consumption profile, away detection and solar tracking code moves into a file of its own, plugin_profile.py, word for word. This is the tenth of several such moves.

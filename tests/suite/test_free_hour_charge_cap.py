@@ -12,7 +12,7 @@
 
 import os
 import sys
-import tempfile
+import _tmpdirs
 import threading
 import types
 import unittest
@@ -226,7 +226,7 @@ class TestTheFreeHourCountsWhatTheBatteryStored(unittest.TestCase):
                   happy_hour_import_active=True, happy_hour_anchor_kwh=28.82,
                   happy_hour_battery_anchor_kwh=30.39, import_target_soc=100.0)
         p._save_home_profile = MagicMock()
-        d = tempfile.mkdtemp()
+        d = _tmpdirs.mkdtemp()
         p._save_accumulators_locked(os.path.join(d, "accumulators.json"))
         q = _bare()
         q._get_data_dir = lambda: d

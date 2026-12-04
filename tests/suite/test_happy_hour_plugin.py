@@ -12,7 +12,7 @@
 import json
 import os
 import sys
-import tempfile
+import _tmpdirs
 import threading
 import types
 import unittest
@@ -331,7 +331,7 @@ class TestItSurvivesARestart(unittest.TestCase):
         }
         p._state_lock = threading.RLock()
         p._save_home_profile = MagicMock()
-        d = tempfile.mkdtemp()
+        d = _tmpdirs.mkdtemp()
         path = os.path.join(d, "accumulators.json")
         p._save_accumulators_locked(path)
         with open(path, encoding="utf-8") as fh:
@@ -504,7 +504,7 @@ class TestTheFluxJournalLineIsOnlyAWarningWhenItShouldBe(unittest.TestCase):
     warning now. What the plugin DOES at startup is unchanged."""
 
     def _p(self, content):
-        d = tempfile.mkdtemp()
+        d = _tmpdirs.mkdtemp()
         p = plugin.Plugin.__new__(plugin.Plugin)
         p.data_dir = d
         if content is not None:

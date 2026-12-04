@@ -11,7 +11,7 @@
 import json
 import os
 import sys
-import tempfile
+import _tmpdirs
 import unittest
 from datetime import datetime, timedelta
 
@@ -180,7 +180,7 @@ class _Requests:
 class _Base(unittest.TestCase):
 
     def setUp(self):
-        self.dir      = tempfile.mkdtemp()
+        self.dir      = _tmpdirs.mkdtemp()
         self.stub     = _Requests({"raw": 200.0, UK: 200.0, IFS: 300.0, AIFS: 400.0})
         self._saved   = (omf.requests, omf.REQUESTS_AVAILABLE, omf.PERFORMANCE_RATIO)
         omf.requests, omf.REQUESTS_AVAILABLE, omf.PERFORMANCE_RATIO = self.stub, True, 1.0

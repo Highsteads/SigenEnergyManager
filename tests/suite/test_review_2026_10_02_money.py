@@ -13,7 +13,7 @@
 import json
 import os
 import sys
-import tempfile
+import _tmpdirs
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
@@ -175,7 +175,7 @@ class _FakeOcto:
 class TestSettleNeedsTheWholeLocalDay(unittest.TestCase):
 
     def _settle(self, day, slots, now):
-        d = tempfile.mkdtemp()
+        d = _tmpdirs.mkdtemp()
         path = os.path.join(d, "daily_history.json")
         with open(path, "w", encoding="utf-8") as f:
             json.dump([{"date": day, "grid_import_kwh": 25.0, "grid_export_kwh": 3.0,

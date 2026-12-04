@@ -10,6 +10,7 @@
 import pathlib
 import sys
 import tempfile
+import _tmpdirs
 import threading
 import time
 import types
@@ -203,7 +204,7 @@ from datetime import datetime, timezone    # noqa: E402
 
 
 def _mk():
-    return DE._mk(tempfile.mkdtemp())
+    return DE._mk(_tmpdirs.mkdtemp())
 
 
 class TestAFailedAxlePollIsNotACancellation(unittest.TestCase):
@@ -331,7 +332,7 @@ class TestAConfigureSaveKeepsTheBiasCorrection(unittest.TestCase):
         import json
         import os
         import openmeteo_forecast as om
-        d = tempfile.mkdtemp()
+        d = _tmpdirs.mkdtemp()
         recs = [{"date": f"2026-09-{i:02d}", "month": "2026-09", "forecast_kwh": 30.0,
                  "actual_kwh": 24.0, "factor": 0.8} for i in range(1, 21)]
         with open(os.path.join(d, "openmeteo_accuracy_records.json"), "w",

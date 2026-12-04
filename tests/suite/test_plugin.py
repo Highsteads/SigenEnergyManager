@@ -17,6 +17,7 @@ import threading
 import time
 import sqlite3
 import tempfile
+import _tmpdirs
 import logging
 import types
 import unittest
@@ -539,14 +540,13 @@ class TestVppExportModePersistence(unittest.TestCase):
 
     def _saved_payload(self, store):
         import json as _json
-        import tempfile
         p = plugin.Plugin.__new__(plugin.Plugin)
         p.logger      = MagicMock()
         p.pluginPrefs = {}
         p.store       = store
         p._state_lock = threading.RLock()
         p._save_home_profile = MagicMock()
-        path = os.path.join(tempfile.mkdtemp(), "accumulators.json")
+        path = os.path.join(_tmpdirs.mkdtemp(), "accumulators.json")
         p._save_accumulators_locked(path)
         with open(path, encoding="utf-8") as fh:
             return _json.load(fh)
@@ -574,8 +574,7 @@ class TestVppExportModePersistence(unittest.TestCase):
 
     def test_export_mode_is_restored(self):
         import json as _json
-        import tempfile
-        tmp = tempfile.mkdtemp()
+        tmp = _tmpdirs.mkdtemp()
         start = datetime(2026, 8, 5, 11, 0, tzinfo=timezone.utc)
         data = {
             "vpp_state": plugin.VPP_ACTIVE,
@@ -597,8 +596,7 @@ class TestVppExportModePersistence(unittest.TestCase):
     def test_pre_557_file_leaves_the_default(self):
         """An accumulators file from before the key existed must not plant 0."""
         import json as _json
-        import tempfile
-        tmp = tempfile.mkdtemp()
+        tmp = _tmpdirs.mkdtemp()
         start = datetime(2026, 8, 5, 11, 0, tzinfo=timezone.utc)
         data = {
             "vpp_state": plugin.VPP_ACTIVE,
@@ -831,8 +829,8 @@ class TestSettleWholeHouseCosts(unittest.TestCase):
     """_settle_whole_house_costs — the money-bearing settle (plugin.py)."""
 
     def _run(self, rows, octo=None):
-        import json, tempfile, shutil, os as _os
-        tmp = tempfile.mkdtemp()
+        import json, shutil, os as _os
+        tmp = _tmpdirs.mkdtemp()
         try:
             with open(_os.path.join(tmp, "daily_history.json"), "w", encoding="utf-8") as f:
                 json.dump(rows, f)
@@ -936,8 +934,8 @@ class TestWholeHouseSummary(unittest.TestCase):
     """_whole_house_summary — the /api/status block."""
 
     def _summary(self, rows, store=None):
-        import json, tempfile, shutil, os as _os
-        tmp = tempfile.mkdtemp()
+        import json, shutil, os as _os
+        tmp = _tmpdirs.mkdtemp()
         try:
             with open(_os.path.join(tmp, "daily_history.json"), "w", encoding="utf-8") as f:
                 json.dump(rows, f)
@@ -1016,8 +1014,8 @@ class TestWholeHouseEdges(unittest.TestCase):
     """covered== boundary and _wh_card_from_row partial-row coalescing."""
 
     def _settle(self, rows, octo):
-        import json, tempfile, shutil, os as _os
-        tmp = tempfile.mkdtemp()
+        import json, shutil, os as _os
+        tmp = _tmpdirs.mkdtemp()
         try:
             with open(_os.path.join(tmp, "daily_history.json"), "w", encoding="utf-8") as f:
                 json.dump(rows, f)
@@ -1592,8 +1590,8 @@ class TestWriteCostVariables(unittest.TestCase):
     variables from the Kraken ledger + the live economics (single source)."""
 
     def _run(self, fin="default", econ=None):
-        import tempfile, shutil, types as _types
-        tmp = tempfile.mkdtemp()
+        import shutil, types as _types
+        tmp = _tmpdirs.mkdtemp()
         try:
             p = _mk_plugin(tmp, _FakeOcto(fin=fin))
             p._ensure_var = lambda name, fid: name          # use the var NAME as its id
@@ -1672,8 +1670,8 @@ class TestWriteEnergySummaryVariables(unittest.TestCase):
     _write_cost_variables callee was covered."""
 
     def _run(self, store):
-        import tempfile, shutil, types as _types
-        tmp = tempfile.mkdtemp()
+        import shutil, types as _types
+        tmp = _tmpdirs.mkdtemp()
         try:
             p = _mk_plugin(tmp, None, store=store)
             p._ensure_var           = lambda name, fid: name
@@ -1721,8 +1719,8 @@ class TestWriteEnergySummaryVariables(unittest.TestCase):
             self.assertIsInstance(value, str, name)
 
     def test_one_failing_write_does_not_abort_the_rest(self):
-        import tempfile, shutil, types as _types
-        tmp = tempfile.mkdtemp()
+        import shutil, types as _types
+        tmp = _tmpdirs.mkdtemp()
         try:
             p = _mk_plugin(tmp, None, store={"home_daily_kwh": 3.0})
             p._ensure_var           = lambda name, fid: name
@@ -1898,8 +1896,8 @@ class TestPeriodTotalsIdentity(unittest.TestCase):
     RATE_P, STAND_P, EXPORT_P = 20.0, 61.5, 12.0
 
     def _periods(self, rows):
-        import json, tempfile, shutil, os as _os
-        tmp = tempfile.mkdtemp()
+        import json, shutil, os as _os
+        tmp = _tmpdirs.mkdtemp()
         try:
             with open(_os.path.join(tmp, "daily_history.json"), "w", encoding="utf-8") as f:
                 json.dump(rows, f)
@@ -1958,8 +1956,8 @@ class TestPeriodTotalsIdentity(unittest.TestCase):
         self.assertAlmostEqual(w["benefit_total_gbp"], 4.20, delta=0.01)
 
     def test_calendar_months_report_the_elec_bill_too(self):
-        import json, tempfile, shutil, os as _os
-        tmp = tempfile.mkdtemp()
+        import json, shutil, os as _os
+        tmp = _tmpdirs.mkdtemp()
         try:
             with open(_os.path.join(tmp, "daily_history.json"), "w", encoding="utf-8") as f:
                 json.dump([self._row(1, False)], f)
@@ -3529,7 +3527,7 @@ class TestPluginClassStructure(unittest.TestCase):
         _tree, cls = self._plugin_class()
         methods = [n for n in cls.body if isinstance(n, ast.FunctionDef)]
         # Exact floor: each split stage lowers it to the new exact count of methods left in Plugin.
-        self.assertGreaterEqual(len(methods), 69,
+        self.assertGreaterEqual(len(methods), 59,
                            f"Plugin has only {len(methods)} methods — class body truncated?")
 
     def test_module_helpers_are_not_nested_inside_the_class(self):
@@ -4362,7 +4360,7 @@ class TestDashboardAccessControl(unittest.TestCase):
     def _plugin(self, prefs=None, data_dir=None):
         p = object.__new__(plugin.Plugin)
         p.pluginPrefs = prefs if prefs is not None else {}
-        p.data_dir = data_dir or tempfile.mkdtemp()
+        p.data_dir = data_dir or _tmpdirs.mkdtemp()
         p.logger = MagicMock()
         return p
 
@@ -4394,7 +4392,7 @@ class TestDashboardAccessControl(unittest.TestCase):
             self.assertEqual(p._resolve_dashboard_token(), "from-secrets")
 
     def test_token_is_generated_and_persisted_when_absent(self):
-        data_dir = tempfile.mkdtemp()
+        data_dir = _tmpdirs.mkdtemp()
         p = self._plugin(data_dir=data_dir)
         token = p._resolve_dashboard_token()
         self.assertTrue(len(token) >= 20, "generated token is too short")
@@ -4404,7 +4402,7 @@ class TestDashboardAccessControl(unittest.TestCase):
             self.assertEqual(handle.read().strip(), token)
 
     def test_generated_token_file_is_owner_only(self):
-        data_dir = tempfile.mkdtemp()
+        data_dir = _tmpdirs.mkdtemp()
         p = self._plugin(data_dir=data_dir)
         p._resolve_dashboard_token()
         mode = os.stat(os.path.join(data_dir, "dashboard_token.txt")).st_mode
@@ -4412,14 +4410,14 @@ class TestDashboardAccessControl(unittest.TestCase):
 
     def test_generated_token_is_stable_across_calls(self):
         """A token that changes each call would lock the user out on restart."""
-        data_dir = tempfile.mkdtemp()
+        data_dir = _tmpdirs.mkdtemp()
         first = self._plugin(data_dir=data_dir)._resolve_dashboard_token()
         second = self._plugin(data_dir=data_dir)._resolve_dashboard_token()
         self.assertEqual(first, second)
 
     def test_blank_token_file_is_replaced_not_returned(self):
         """An empty file must not read as a configured empty token."""
-        data_dir = tempfile.mkdtemp()
+        data_dir = _tmpdirs.mkdtemp()
         with open(os.path.join(data_dir, "dashboard_token.txt"), "w") as handle:
             handle.write("   \n")
         token = self._plugin(data_dir=data_dir)._resolve_dashboard_token()
@@ -4594,7 +4592,7 @@ class TestBankFirstMetrics(unittest.TestCase):
     # ── the day's first verdict must survive a restart (v5.110.2) ──────────
     def _roundtrip_store(self, store):
         """Save `store` through _save_accumulators_locked and read it back."""
-        import json as _j, os as _os, tempfile as _tf, threading as _th
+        import json as _j, os as _os, threading as _th
         p = plugin.Plugin.__new__(plugin.Plugin)
         p.logger      = MagicMock()
         p.pluginPrefs = {}
@@ -4611,7 +4609,7 @@ class TestBankFirstMetrics(unittest.TestCase):
         p.store       = base
         p._state_lock = _th.RLock()
         p._save_home_profile = MagicMock()
-        path = _os.path.join(_tf.mkdtemp(), "accumulators.json")
+        path = _os.path.join(_tmpdirs.mkdtemp(), "accumulators.json")
         p._save_accumulators_locked(path)
         with open(path, encoding="utf-8") as fh:
             return _j.load(fh)
@@ -8878,8 +8876,7 @@ class TestHappyHourSurvivesARestart(unittest.TestCase):
 
     def _load(self, data):
         import json as _json
-        import tempfile
-        tmp = tempfile.mkdtemp()
+        tmp = _tmpdirs.mkdtemp()
         with open(os.path.join(tmp, "accumulators.json"), "w", encoding="utf-8") as fh:
             _json.dump(data, fh)
         p = plugin.Plugin.__new__(plugin.Plugin)

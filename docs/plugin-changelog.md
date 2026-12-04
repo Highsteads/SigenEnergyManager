@@ -21,6 +21,10 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.150.16 - 4 December 2026
+
+Pure move, stage 11: 10 methods (_set_device_initial_state, the inverter/manager/forecast device updates, _ensure_var, _ensure_pause_variable, _sigenergy_folder_id, _find_device, _trigger_event) moved verbatim into `plugin_devices.py` as `DevicesMixin`. New tests: Plugin built through its real __init__ restores the home profile; _refresh_consumption_profile runs its impl inside _state_lock. Every mkdtemp in tests/suite goes through tests/suite/_tmpdirs.py and is removed at exit (a run left 1238 empty folders before, 0 now). Plugin method floor exact at 59. Audited by Fable 5.2. Suite 3052.
+
 ## v5.150.15 - 4 December 2026
 
 Pure move, stage 10: 19 methods (away detection, the home profile accumulate/prune/rebuild/day shapes, weekly routine, day profiles, measured uplifts, home today kWh, the profile save and load, PV tracking, _forecast_kwh_between, _refresh_forecast) moved verbatim into `plugin_profile.py` as `ProfileMixin`. New tests: StopThread leaves _cold_warmup_tick with its lock released, and _check_scheduled_import runs inside _state_lock; the Plugin method floor is exact (69). Audited by Fable 5.2 (all 30 stage mutations and all 8 lock mutations caught). Suite 3049.

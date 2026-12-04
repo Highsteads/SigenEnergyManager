@@ -225,6 +225,22 @@ class TestPersistence(unittest.TestCase):
             self.assertAlmostEqual(q.store["away_profile_watts_sum"][10], 5070.0)
             self.assertEqual(q.store["home_profile_count"][3], 4)
 
+    def test_the_real_init_restores_the_profile_from_disk(self):
+        """Builds Plugin through its real __init__ (stub PluginBase, data folder patched to a
+        temp folder, a seeded home_load_profile.json) and checks the store was restored, so
+        __init__ must still call _load_home_profile (now on ProfileMixin)."""
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "home_load_profile.json"), "w", encoding="utf-8") as f:
+                json.dump({"watts_sum": [1.0] * 48, "count": [7] * 48}, f)
+            with patch.object(plugin.Plugin, "_get_data_dir", return_value=td), \
+                    patch.object(plugin, "install_timestamp_filter", None), \
+                    patch.object(plugin.Plugin, "logger", MagicMock(), create=True):
+                p = plugin.Plugin("com.example.test", "Test", "0.0", {})
+            self.assertEqual(p.data_dir, td)
+            self.assertEqual(p.store["home_profile_count"][0], 7)
+            self.assertEqual(p.store["home_profile_count"][47], 7)
+
     def test_pre_5_78_file_without_away_keys_loads_clean(self):
         with tempfile.TemporaryDirectory() as td:
             with open(os.path.join(td, "home_load_profile.json"), "w",

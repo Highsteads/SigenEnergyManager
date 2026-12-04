@@ -13,7 +13,7 @@
 import json
 import os
 import sys
-import tempfile
+import _tmpdirs
 import threading
 import types
 import unittest
@@ -149,7 +149,7 @@ class TestEveryDayTypeIsCovered(unittest.TestCase):
 class TestRollingWindow(unittest.TestCase):
 
     def setUp(self):
-        self.tmp = tempfile.mkdtemp()
+        self.tmp = _tmpdirs.mkdtemp()
 
     def _feed(self, p, when, watts, slot_hour=12):
         """One reading at a given moment."""
@@ -262,7 +262,7 @@ class TestRollingWindow(unittest.TestCase):
 class TestWindowPersistence(unittest.TestCase):
 
     def setUp(self):
-        self.tmp = tempfile.mkdtemp()
+        self.tmp = _tmpdirs.mkdtemp()
 
     def test_the_window_survives_a_restart(self):
         p = _mk(self.tmp)

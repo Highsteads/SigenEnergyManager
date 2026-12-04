@@ -11,7 +11,7 @@
 
 import os
 import sys
-import tempfile
+import _tmpdirs
 import time
 import types
 import unittest
@@ -33,7 +33,7 @@ from battery_manager import ACTION_START_EXPORT, Decision  # noqa: E402
 
 
 def _mk():
-    p = DE._mk(tempfile.mkdtemp())
+    p = DE._mk(_tmpdirs.mkdtemp())
     p.debug = False
     return p
 
@@ -527,7 +527,7 @@ class TestDayRateImportSeenInEitherChargeMode(unittest.TestCase):
 class TestNullIrradianceIsUnknown(unittest.TestCase):
 
     def test_an_hour_one_array_left_out_is_dropped_everywhere(self):
-        tmp = tempfile.mkdtemp()
+        tmp = _tmpdirs.mkdtemp()
         f = omf.OpenMeteoForecast(data_dir=tmp, latitude=51.5, longitude=-0.12,
                                   optimiser_file=os.path.join(tmp, "o.json"))
         f.logger = MagicMock()
@@ -573,7 +573,7 @@ class TestMetOfficeOverNewYear(unittest.TestCase):
 class TestLedgerKeepsLastNewRow(unittest.TestCase):
 
     def test_round_trip(self):
-        path = os.path.join(tempfile.mkdtemp(), "ledger.json")
+        path = os.path.join(_tmpdirs.mkdtemp(), "ledger.json")
         led = vpp_ledger.empty_ledger()
         led["axle"]["last_new_row_at"] = "2026-10-27T19:05:00+00:00"
         vpp_ledger.save_ledger(path, led)

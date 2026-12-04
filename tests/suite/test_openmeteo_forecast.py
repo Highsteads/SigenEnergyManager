@@ -17,7 +17,7 @@ import json
 import os
 import sys
 import openmeteo_forecast
-import tempfile
+import _tmpdirs
 import time
 import unittest
 from datetime import datetime, timedelta
@@ -37,13 +37,13 @@ from openmeteo_forecast import (
 # test module so no construction, present or future, can write the production file.
 # (05-09-2026: the suite had been clobbering it with zero slots on every run.)
 import openmeteo_forecast as _omf_module
-_omf_module.OPTIMISER_FORECAST_FILE = os.path.join(tempfile.mkdtemp(prefix="omf_live_"),
+_omf_module.OPTIMISER_FORECAST_FILE = os.path.join(_tmpdirs.mkdtemp(prefix="omf_live_"),
                                                    "openmeteo_forecast.json")
 
 
 def _isolated_forecast(latitude=51.5, longitude=-0.12):
     """A forecast object whose every file, the optimiser one included, is in a temp dir."""
-    d = tempfile.mkdtemp()
+    d = _tmpdirs.mkdtemp()
     return OpenMeteoForecast(d, latitude=latitude, longitude=longitude,
                              optimiser_file=os.path.join(d, "openmeteo_forecast.json"))
 
@@ -108,7 +108,7 @@ class TestComputeCorrectionFactor(unittest.TestCase):
 
     def setUp(self):
         # Need a writable data_dir for the class but we don't trigger any disk I/O.
-        self._tmp = tempfile.mkdtemp(prefix="openmeteo_test_")
+        self._tmp = _tmpdirs.mkdtemp(prefix="openmeteo_test_")
         self.f = OpenMeteoForecast(data_dir=self._tmp, latitude=51.5007, longitude=-0.1246,
                                  optimiser_file=os.path.join(self._tmp, "openmeteo_forecast.json"))
 
@@ -194,7 +194,7 @@ class TestComputeCorrectionBands(unittest.TestCase):
     """
 
     def setUp(self):
-        self._tmp = tempfile.mkdtemp(prefix="openmeteo_test_")
+        self._tmp = _tmpdirs.mkdtemp(prefix="openmeteo_test_")
         self.f = OpenMeteoForecast(data_dir=self._tmp, latitude=51.5007, longitude=-0.1246,
                                  optimiser_file=os.path.join(self._tmp, "openmeteo_forecast.json"))
 
@@ -262,7 +262,7 @@ class TestApplyBandCorrection(unittest.TestCase):
     """v1.3: linear interpolation of the band factor for any raw kWh value."""
 
     def setUp(self):
-        self._tmp = tempfile.mkdtemp(prefix="openmeteo_test_")
+        self._tmp = _tmpdirs.mkdtemp(prefix="openmeteo_test_")
         self.f = OpenMeteoForecast(data_dir=self._tmp, latitude=51.5007, longitude=-0.1246,
                                  optimiser_file=os.path.join(self._tmp, "openmeteo_forecast.json"))
         # Hand-crafted bands so interpolation behaviour is unambiguous
@@ -306,7 +306,7 @@ class TestBiasFactorApplied(unittest.TestCase):
     """
 
     def setUp(self):
-        self._tmp = tempfile.mkdtemp(prefix="openmeteo_test_")
+        self._tmp = _tmpdirs.mkdtemp(prefix="openmeteo_test_")
         self.f = OpenMeteoForecast(data_dir=self._tmp, latitude=51.5007, longitude=-0.1246,
                                  optimiser_file=os.path.join(self._tmp, "openmeteo_forecast.json"))
 
@@ -360,7 +360,7 @@ class TestRemainingToday(unittest.TestCase):
               for h in range(24)}
 
     def setUp(self):
-        self._tmp = tempfile.mkdtemp(prefix="openmeteo_test_")
+        self._tmp = _tmpdirs.mkdtemp(prefix="openmeteo_test_")
         self.f = OpenMeteoForecast(data_dir=self._tmp, latitude=51.5007, longitude=-0.1246,
                                  optimiser_file=os.path.join(self._tmp, "openmeteo_forecast.json"))
 
@@ -467,7 +467,7 @@ class TestPartialFetch(unittest.TestCase):
         self._omf      = omf
         self._prev_req = omf.REQUESTS_AVAILABLE
         omf.REQUESTS_AVAILABLE = True   # _fetch_array is mocked, so no real HTTP
-        self._tmp = tempfile.mkdtemp()
+        self._tmp = _tmpdirs.mkdtemp()
         self.f = OpenMeteoForecast(data_dir=self._tmp, latitude=51.5007, longitude=-0.1246,
                                  optimiser_file=os.path.join(self._tmp, "openmeteo_forecast.json"))
 
@@ -642,7 +642,7 @@ class TestOptimiserFileIsolation(unittest.TestCase):
     overwrites it. Before this the suite wrote the LIVE file with zero slots."""
 
     def setUp(self):
-        self._tmp = tempfile.mkdtemp()
+        self._tmp = _tmpdirs.mkdtemp()
         self.path = os.path.join(self._tmp, "openmeteo_forecast.json")
         self.f = OpenMeteoForecast(data_dir=self._tmp, latitude=51.5007, longitude=-0.1246,
                                    optimiser_file=self.path)
@@ -692,7 +692,7 @@ class TestRepairZeroActuals(unittest.TestCase):
     """
 
     def setUp(self):
-        self._tmp = tempfile.mkdtemp(prefix="openmeteo_repair_")
+        self._tmp = _tmpdirs.mkdtemp(prefix="openmeteo_repair_")
         self.f = OpenMeteoForecast(data_dir=self._tmp, latitude=51.5007, longitude=-0.1246,
                                    optimiser_file=os.path.join(self._tmp, "openmeteo_forecast.json"))
 

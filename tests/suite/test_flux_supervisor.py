@@ -16,6 +16,7 @@ import os
 import sqlite3
 import sys
 import tempfile
+import _tmpdirs
 import textwrap
 import threading
 import time
@@ -273,7 +274,7 @@ def _mk_plugin(prefs=None, soc=50.0, executor=None, data_dir=None):
     p.logger      = MagicMock()
     p.debug       = False
     p.pluginPrefs = prefs if prefs is not None else _flux_prefs()
-    p.data_dir    = data_dir or tempfile.mkdtemp()
+    p.data_dir    = data_dir or _tmpdirs.mkdtemp()
     p.modbus      = _FakeModbus(soc)
     p.octopus     = None
     p.forecast    = None
@@ -2344,7 +2345,7 @@ class TestDisabledAndRestartRecovery(unittest.TestCase):
 
     def test_a_restart_with_a_journal_while_disabled_reconciles_without_trading(self):
         """The claim is durable; the process is not."""
-        tmp = tempfile.mkdtemp()
+        tmp = _tmpdirs.mkdtemp()
         with open(os.path.join(tmp, "flux_claim.json"), "w") as fh:
             fh.write('{"version": 1, "owns": true, "pending": true}')
         p = _mk_plugin(_flux_prefs(fluxEnabled=False), data_dir=tmp)
@@ -2367,7 +2368,7 @@ class TestDisabledAndRestartRecovery(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(tmp, "flux_claim.json")))
 
     def test_no_journal_and_disabled_builds_nothing_at_all(self):
-        tmp = tempfile.mkdtemp()
+        tmp = _tmpdirs.mkdtemp()
         p = _mk_plugin(_flux_prefs(fluxEnabled=False), data_dir=tmp)
         built = []
         real = plugin._FluxExecutor
@@ -2423,6 +2424,17 @@ class TestImportControlLocking(unittest.TestCase):
         p._cold_warmup_tick()
         self.assertEqual(events, ["acquire", "release"])
         p.logger.exception.assert_called_once()
+
+    def test_the_consumption_refresh_runs_the_impl_inside_the_lock_and_the_shapes_outside(self):
+        p = _mk_plugin()
+        events = []
+        p._state_lock = _RecordingLock(events)
+        p._refresh_day_shapes = MagicMock(side_effect=lambda: events.append("shapes"))
+        p._refresh_consumption_profile_impl = MagicMock(
+            side_effect=lambda force=False: events.append("impl") or "done")
+        self.assertEqual(p._refresh_consumption_profile(force=True), "done")
+        self.assertEqual(events, ["shapes", "acquire", "impl", "release"])
+        p._refresh_consumption_profile_impl.assert_called_once_with(force=True)
 
     def test_check_scheduled_import_runs_its_impl_under_the_state_lock(self):
         p = _mk_plugin()

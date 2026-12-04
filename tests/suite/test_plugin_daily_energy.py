@@ -13,7 +13,7 @@ import os
 import shutil
 import sqlite3
 import sys
-import tempfile
+import _tmpdirs
 import threading
 import types
 import unittest
@@ -113,7 +113,7 @@ def _data(pv=7600.0, home=4000.0, imp=57.0, exp=3590.0, chg=2470.0, dis=2390.0,
 
 class _Tmp(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp()
+        self.tmp = _tmpdirs.mkdtemp()
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 

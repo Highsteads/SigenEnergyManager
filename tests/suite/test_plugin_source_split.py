@@ -11,6 +11,7 @@
 #              stage 8: plugin_accounting.py, class AccountingMixin;
 #              stage 9: plugin_import.py, class ImportControlMixin;
 #              stage 10: plugin_profile.py, class ProfileMixin;
+#              stage 11: plugin_devices.py, class DevicesMixin;
 #              every plugin_*.py that defines a *Mixin class is covered automatically):
 #              the methods are found by the source helper, bound to plugin.py's globals,
 #              and defined in one place only.
@@ -83,7 +84,8 @@ MIN_METHODS = {"FluxMixin": 45, "VppMixin": 57, "OctopusEventsMixin": 37,
                 "TariffsMixin": 33,
                 "AccountingMixin": 40,
                 "ImportControlMixin": 36,
-                "ProfileMixin": 19}
+                "ProfileMixin": 19,
+                "DevicesMixin": 10}
 
 
 # Tariff methods that left Plugin in stage 7 (checked by name so none comes back by accident).
@@ -116,6 +118,13 @@ PROFILE_METHODS_MOVED = {"_is_away", "_refresh_away_state", "_accumulate_home_pr
                          "_forecast_kwh_between", "_refresh_forecast"}
 
 
+# Device, variable, folder and trigger methods that left Plugin in stage 11.
+DEVICES_METHODS_MOVED = {"_ensure_pause_variable", "_set_device_initial_state", "_trigger_event",
+                         "_update_inverter_device", "_update_inverter_device_offline",
+                         "_update_manager_device", "_update_forecast_device",
+                         "_sigenergy_folder_id", "_ensure_var", "_find_device"}
+
+
 def _own_functions(cls):
     """Every function-like member the class defines itself: plain functions, staticmethods,
     classmethods and properties (a property is a method too, e.g. AccountingMixin._econ)."""
@@ -137,7 +146,7 @@ class TestThePluginSourceSplit(unittest.TestCase):
 
     def test_the_helper_finds_a_moved_method_and_a_remaining_one_and_fails_on_a_missing_one(self):
         for name in ("_flux_supervisor_tick", "_vpp_transition", "_poll_axle_account",
-                     "_check_saving_sessions", "_apply_storm_result", "get_dashboard_data", "menuShowStatus", "actionPauseManager", "_build_tariff_data", "_write_daily_history", "_verify_ems_registers", "_load_home_profile", "_tick"):
+                     "_check_saving_sessions", "_apply_storm_result", "get_dashboard_data", "menuShowStatus", "actionPauseManager", "_build_tariff_data", "_write_daily_history", "_verify_ems_registers", "_load_home_profile", "_update_inverter_device", "_tick"):
             self.assertEqual(_plugin_source.find_method(name).name, name)
         self.assertIn("def _flux_supervisor_tick", _plugin_source.method_source("_flux_supervisor_tick"))
         self.assertIn("def _vpp_transition", _plugin_source.method_source("_vpp_transition"))
@@ -157,12 +166,13 @@ class TestThePluginSourceSplit(unittest.TestCase):
         self.assertIn("plugin_accounting.py", files)
         self.assertIn("plugin_import.py", files)
         self.assertIn("plugin_profile.py", files)
+        self.assertIn("plugin_devices.py", files)
         src = _plugin_source.plugin_source()
         self.assertGreaterEqual(len(MIXINS), 2)
         for mod, cname in MIXINS:
             self.assertIn(f"class {cname}:", src)
             self.assertIn(getattr(plugin, cname), plugin.Plugin.__mro__)
-        self.assertIn("class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, DashboardMixin, MenusActionsMixin, TariffsMixin, AccountingMixin, ImportControlMixin, ProfileMixin, indigo.PluginBase)", src)
+        self.assertIn("class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, DashboardMixin, MenusActionsMixin, TariffsMixin, AccountingMixin, ImportControlMixin, ProfileMixin, DevicesMixin, indigo.PluginBase)", src)
 
     def test_every_mixin_has_a_size_floor(self):
         self.assertEqual(sorted(MIN_METHODS), sorted(c for _m, c in MIXINS),
@@ -218,6 +228,7 @@ class TestThePluginSourceSplit(unittest.TestCase):
         self.assertEqual([n for n in own if n in ACCOUNTING_METHODS_MOVED], [])
         self.assertEqual([n for n in own if n in IMPORT_METHODS_MOVED], [])
         self.assertEqual([n for n in own if n in PROFILE_METHODS_MOVED], [])
+        self.assertEqual([n for n in own if n in DEVICES_METHODS_MOVED], [])
 
     def test_the_events_mixin_holds_the_helpers_only_it_uses(self):
         """The five helpers whose names do not say happy/saving/free-hour live in the events
@@ -402,18 +413,34 @@ class TestThePluginSourceSplit(unittest.TestCase):
     def test_the_profile_methods_live_in_the_profile_mixin(self):
         """Checks WHERE the methods live, not who calls them: the consumption profile, away
         detection, PV tracking and forecast refresh methods are on ProfileMixin and not in
-        Plugin's own body, while the decision engine's dawn and seasonal-floor code, the
-        forecast device update and the power-cut outlook stay on Plugin. __init__ reaches
+        Plugin's own body, while the decision engine's dawn and seasonal-floor code and the
+        power-cut outlook stay on Plugin. __init__ reaches
         _load_home_profile through self, so it resolves through the mixin."""
         held = set(_own_functions(plugin.ProfileMixin))
         for name in PROFILE_METHODS_MOVED:
             self.assertIn(name, held)
             self.assertNotIn(name, vars(plugin.Plugin))
         for name in ("_hold_dawn_forecast", "_apply_seasonal_override", "_dawn_target_pct",
-                     "_solar_refill_outlook", "_update_forecast_device", "__init__"):
+                     "_solar_refill_outlook", "__init__"):
             self.assertNotIn(name, held)
             self.assertIn(name, vars(plugin.Plugin))
         self.assertIs(plugin.Plugin._load_home_profile, plugin.ProfileMixin._load_home_profile)
+
+    def test_the_device_and_variable_methods_live_in_the_devices_mixin(self):
+        """Checks WHERE the methods live, not who calls them: the device state writers, the
+        variable and folder helpers and the plugin-event firer are on DevicesMixin and not in
+        Plugin's own body, while the names Indigo calls (deviceStartComm, deviceStopComm,
+        didDeviceCommPropertyChange, triggerStartProcessing, triggerStopProcessing), the
+        pause control, the site config writer and the pack count stay on Plugin."""
+        held = set(_own_functions(plugin.DevicesMixin))
+        for name in DEVICES_METHODS_MOVED:
+            self.assertIn(name, held)
+            self.assertNotIn(name, vars(plugin.Plugin))
+        for name in ("deviceStartComm", "deviceStopComm", "didDeviceCommPropertyChange",
+                     "triggerStartProcessing", "triggerStopProcessing", "_set_manager_paused",
+                     "_write_site_config", "_pack_count", "_hold_dawn_forecast"):
+            self.assertNotIn(name, held)
+            self.assertIn(name, vars(plugin.Plugin))
 
     def _every_code_object(self, code):
         yield code
