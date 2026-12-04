@@ -8,6 +8,7 @@
 #              stage 5: plugin_dashboard.py, class DashboardMixin;
 #              stage 6: plugin_menus.py, class MenusActionsMixin;
 #              stage 7: plugin_tariffs.py, class TariffsMixin;
+#              stage 8: plugin_accounting.py, class AccountingMixin;
 #              every plugin_*.py that defines a *Mixin class is covered automatically):
 #              the methods are found by the source helper, bound to plugin.py's globals,
 #              and defined in one place only.
@@ -19,6 +20,7 @@ import ast
 import builtins
 import dis
 import importlib.util
+import inspect
 import os
 import re
 import sys
@@ -76,7 +78,8 @@ MIN_METHODS = {"FluxMixin": 45, "VppMixin": 57, "OctopusEventsMixin": 37,
                 "ResilienceMixin": 17,
                 "DashboardMixin": 22,
                 "MenusActionsMixin": 23,
-                "TariffsMixin": 33}
+                "TariffsMixin": 33,
+                "AccountingMixin": 40}
 
 
 # Tariff methods that left Plugin in stage 7 (checked by name so none comes back by accident).
@@ -85,16 +88,36 @@ TARIFF_METHODS_MOVED = {"_build_tariff_data", "_rates_for_tariff", "_rate_str", 
                         "_spans_from_slots", "_update_tariff_device", "_log_tariff_override_setting"}
 
 
+# Accounting methods that left Plugin in stage 8.
+ACCOUNTING_METHODS_MOVED = {"_save_accumulators", "_save_accumulators_locked", "_load_accumulators",
+                            "_check_midnight", "_check_midnight_impl", "_write_daily_history",
+                            "_resettle_day_money", "_house_cost_step", "_write_cost_variables",
+                            "_log_halfhourly_to_db_impl", "_observe_energy_counters",
+                            "_compute_export_sync"}
+
+
 def _own_functions(cls):
+    """Every function-like member the class defines itself: plain functions, staticmethods,
+    classmethods and properties (a property is a method too, e.g. AccountingMixin._econ)."""
     return {n: a for n, a in vars(cls).items()
-            if isinstance(a, (types.FunctionType, staticmethod, classmethod))}
+            if isinstance(a, (types.FunctionType, staticmethod, classmethod, property))}
+
+
+def _underlying_functions(attr):
+    """The function(s) behind a member: the function itself, a static or class method's
+    __func__, or a property's fget, fset and fdel (those that exist)."""
+    if isinstance(attr, property):
+        return [f for f in (attr.fget, attr.fset, attr.fdel) if f is not None]
+    if isinstance(attr, (staticmethod, classmethod)):
+        return [attr.__func__]
+    return [attr]
 
 
 class TestThePluginSourceSplit(unittest.TestCase):
 
     def test_the_helper_finds_a_moved_method_and_a_remaining_one_and_fails_on_a_missing_one(self):
         for name in ("_flux_supervisor_tick", "_vpp_transition", "_poll_axle_account",
-                     "_check_saving_sessions", "_apply_storm_result", "get_dashboard_data", "menuShowStatus", "actionPauseManager", "_build_tariff_data", "_tick"):
+                     "_check_saving_sessions", "_apply_storm_result", "get_dashboard_data", "menuShowStatus", "actionPauseManager", "_build_tariff_data", "_write_daily_history", "_tick"):
             self.assertEqual(_plugin_source.find_method(name).name, name)
         self.assertIn("def _flux_supervisor_tick", _plugin_source.method_source("_flux_supervisor_tick"))
         self.assertIn("def _vpp_transition", _plugin_source.method_source("_vpp_transition"))
@@ -111,12 +134,13 @@ class TestThePluginSourceSplit(unittest.TestCase):
         self.assertIn("plugin_dashboard.py", files)
         self.assertIn("plugin_menus.py", files)
         self.assertIn("plugin_tariffs.py", files)
+        self.assertIn("plugin_accounting.py", files)
         src = _plugin_source.plugin_source()
         self.assertGreaterEqual(len(MIXINS), 2)
         for mod, cname in MIXINS:
             self.assertIn(f"class {cname}:", src)
             self.assertIn(getattr(plugin, cname), plugin.Plugin.__mro__)
-        self.assertIn("class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, DashboardMixin, MenusActionsMixin, TariffsMixin, indigo.PluginBase)", src)
+        self.assertIn("class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, DashboardMixin, MenusActionsMixin, TariffsMixin, AccountingMixin, indigo.PluginBase)", src)
 
     def test_every_mixin_has_a_size_floor(self):
         self.assertEqual(sorted(MIN_METHODS), sorted(c for _m, c in MIXINS),
@@ -127,9 +151,9 @@ class TestThePluginSourceSplit(unittest.TestCase):
             funcs = _own_functions(getattr(plugin, cname))
             self.assertGreaterEqual(len(funcs), MIN_METHODS[cname], f"{cname} has lost methods")
             for name, attr in funcs.items():
-                f = attr.__func__ if isinstance(attr, (staticmethod, classmethod)) else attr
-                self.assertIs(f.__globals__, vars(plugin), f"{cname}.{name}")
-                self.assertEqual(f.__module__, "plugin", f"{cname}.{name}")
+                for f in _underlying_functions(attr):
+                    self.assertIs(f.__globals__, vars(plugin), f"{cname}.{name}")
+                    self.assertEqual(f.__module__, "plugin", f"{cname}.{name}")
 
     def test_a_patched_plugin_global_is_seen_by_a_moved_method(self):
         marker = object()
@@ -169,6 +193,7 @@ class TestThePluginSourceSplit(unittest.TestCase):
         self.assertEqual([n for n in own if re.search(r"dashboard|status_page", n, re.I)], [])
         self.assertEqual([n for n in own if re.match(r"(menu|action)", n) or n == "showPluginInfo"], [])
         self.assertEqual([n for n in own if n in TARIFF_METHODS_MOVED], [])
+        self.assertEqual([n for n in own if n in ACCOUNTING_METHODS_MOVED], [])
 
     def test_the_events_mixin_holds_the_helpers_only_it_uses(self):
         """The five helpers whose names do not say happy/saving/free-hour live in the events
@@ -302,8 +327,30 @@ class TestThePluginSourceSplit(unittest.TestCase):
         for name in ("_BAND_SIDES", "_BAND_AGREEMENT", "_RATE_FIELDS", "_FLUX_SIDE_NAMES",
                      "_TIER_LABELS", "GRID_ONLY_BACKFILL_FETCHES"):
             self.assertIn(name, vars(plugin.Plugin))
-        for name in ("_resettle_day_money", "_house_cost_prices", "_note_day_rate_import",
-                     "_tariff_pending", "_shadow_tariff_baseline"):
+        # Stage 8 moved the accounting ones (_resettle_day_money, _house_cost_prices,
+        # _shadow_tariff_baseline) to AccountingMixin; the decision ones stay on Plugin.
+        for name in ("_note_day_rate_import", "_tariff_pending", "_day_rate_import_today"):
+            self.assertNotIn(name, held)
+            self.assertIn(name, vars(plugin.Plugin))
+        for name in ("_resettle_day_money", "_house_cost_prices", "_shadow_tariff_baseline"):
+            self.assertNotIn(name, held)
+            self.assertNotIn(name, vars(plugin.Plugin))
+
+    def test_the_accounting_methods_live_in_the_accounting_mixin(self):
+        """Checks WHERE the methods live, not who calls them: the saved totals, the midnight
+        roll-over, the daily history, the house cost ledger and the time-series writer are on
+        AccountingMixin and not in Plugin's own body, while the lifecycle, the tick, the
+        Modbus poll, the decision engine and the home-profile load and save stay on Plugin."""
+        held = set(_own_functions(plugin.AccountingMixin))
+        self.assertIsInstance(vars(plugin.AccountingMixin)["_econ"], property)
+        self.assertIn("_econ", held)
+        self.assertNotIn("_econ", vars(plugin.Plugin))
+        for name in ACCOUNTING_METHODS_MOVED:
+            self.assertIn(name, held)
+            self.assertNotIn(name, vars(plugin.Plugin))
+        for name in ("_tick", "_poll_modbus", "_apply_modbus_result", "_evaluate_manager_impl",
+                     "_act_on_decision", "shutdown", "startup", "_backup_data_dir",
+                     "_save_home_profile", "_load_home_profile"):
             self.assertNotIn(name, held)
             self.assertIn(name, vars(plugin.Plugin))
 
@@ -342,11 +389,11 @@ class TestThePluginSourceSplit(unittest.TestCase):
         The one scan both the globals-exist test and its self-test use."""
         loads = []
         for name, attr in _own_functions(cls).items():
-            f = attr.__func__ if isinstance(attr, (staticmethod, classmethod)) else attr
-            for code in self._every_code_object(f.__code__):
-                for ins in dis.get_instructions(code):
-                    if ins.opname in ("LOAD_GLOBAL", "LOAD_NAME"):
-                        loads.append((name, ins.argval))
+            for f in _underlying_functions(attr):
+                for code in self._every_code_object(f.__code__):
+                    for ins in dis.get_instructions(code):
+                        if ins.opname in ("LOAD_GLOBAL", "LOAD_NAME"):
+                            loads.append((name, ins.argval))
         return loads
 
     def test_every_global_a_mixin_method_loads_exists_in_plugin_or_builtins(self):
@@ -400,14 +447,13 @@ class TestThePluginSourceSplit(unittest.TestCase):
         for mod in (plugin, two):
             for _m, cname in MIXINS:
                 for name in _own_functions(getattr(mod, cname)):
-                    f = getattr(mod.Plugin, name)
-                    f = getattr(f, "__func__", f)
-                    self.assertIs(f.__globals__, vars(mod), f"{mod.__name__}.{cname}.{name}")
+                    for f in _underlying_functions(inspect.getattr_static(mod.Plugin, name)):
+                        self.assertIs(f.__globals__, vars(mod), f"{mod.__name__}.{cname}.{name}")
         # and the shared source mixins were never touched
         for src_mod, cname in MIXINS:
             for name, attr in _own_functions(getattr(src_mod, cname)).items():
-                f = attr.__func__ if isinstance(attr, (staticmethod, classmethod)) else attr
-                self.assertIsNot(f.__globals__, vars(plugin), f"{cname}.{name}")
+                for f in _underlying_functions(attr):
+                    self.assertIsNot(f.__globals__, vars(plugin), f"{cname}.{name}")
 
 
 class TestBindToPluginGlobals(unittest.TestCase):

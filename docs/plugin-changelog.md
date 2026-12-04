@@ -21,6 +21,10 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.150.13 - 4 December 2026
+
+Pure move, stage 8: 40 members (the whole-house economics wrappers and the _econ property, export sync, the energy counter block, _resettle_day_money, the midnight roll-over and daily history, the time-series DB, house energy cost, the cost and energy variables, the accumulator save and load, and _record_battery_soh_snapshot) moved verbatim into `plugin_accounting.py` as `AccountingMixin`. _backup_data_dir and the home-profile save and load stay on Plugin. The split tests now count and scan properties (getter, setter, deleter). Audited by Fable 5.2. Suite 3044.
+
 ## v5.150.12 - 4 December 2026
 
 Pure move, stage 7: 33 tariff, price-band and Octopus refresh methods moved verbatim into `plugin_tariffs.py` as `TariffsMixin`; the class tables (_TIER_LABELS, _BAND_SIDES, _BAND_AGREEMENT, GRID_ONLY_BACKFILL_FETCHES, _RATE_FIELDS, _FLUX_SIDE_NAMES) stay on Plugin, as do _resettle_day_money, _house_cost_prices, _shadow_tariff_baseline, the standing-charge delegates, _note_day_rate_import, _day_rate_import_today and _tariff_pending. Two import lines split so each noqa F401 sits on its own name. Audited by Fable 5.2 (21 of 22 mutations caught; the miss is a dead duplicate table). Suite 3043.
