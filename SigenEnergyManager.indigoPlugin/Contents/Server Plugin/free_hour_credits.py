@@ -545,9 +545,19 @@ def _hours_words(claim):
 
 
 def notifications(ledger, now):
-    """[(title, body)] still to send, marking each as sent. Deduped on the claim's
-    date and the kind of news — never on the wording, which carries figures."""
+    """The notes still to send, marking each as sent. Deduped on the claim's
+    date and the kind of news, never on the wording, which carries figures.
+
+    Each is a dict: "day" (the claim's date, YYYY-MM-DD), "kind" ("paid",
+    "short" or "late"), "title" and "body". The day and the kind are what a
+    sender keys on when it has to keep a note for later (audit of batch D,
+    06-12-2026): the titles repeat from one claim to the next.
+    """
     out = []
+
+    def note(day, kind, title, body):
+        out.append({"day": day, "kind": kind, "title": title, "body": body})
+
     for day in sorted(ledger.get("claims", {})):
         claim = ledger["claims"][day]
         st = status(claim, now)
@@ -556,27 +566,27 @@ def notifications(ledger, now):
         hrs  = _hours_words(claim)
         if st["state"] == STATE_PAID and not sent.get("paid"):
             sent["paid"] = True
-            out.append((
-                f"Octopus has paid for the {hrs}",
-                f"Octopus has credited {money(st['paid_p'])} to the account for the free "
-                f"electricity on {when}. The {hrs} used {kwh_words(st['kwh'])} at "
-                f"{_rate_words(claim)}, so that is the amount we expected."))
+            note(day, "paid",
+                 f"Octopus has paid for the {hrs}",
+                 f"Octopus has credited {money(st['paid_p'])} to the account for the free "
+                 f"electricity on {when}. The {hrs} used {kwh_words(st['kwh'])} at "
+                 f"{_rate_words(claim)}, so that is the amount we expected.")
         elif st["state"] == STATE_SHORT and sent.get("short_p") != st["paid_p"]:
             sent["short_p"] = st["paid_p"]
-            out.append((
-                f"Octopus paid {money(st['owed_p'])} short for the {hrs}",
-                f"Octopus has credited {money(st['paid_p'])} for the free electricity on "
-                f"{when}, but the {hrs} used {kwh_words(st['kwh'])} at "
-                f"{_rate_words(claim)}, which comes to {money(st['expected_p'])}. That leaves "
-                f"{money(st['owed_p'])} unpaid, and the Energy page will keep showing it "
-                f"until the rest arrives."))
+            note(day, "short",
+                 f"Octopus paid {money(st['owed_p'])} short for the {hrs}",
+                 f"Octopus has credited {money(st['paid_p'])} for the free electricity on "
+                 f"{when}, but the {hrs} used {kwh_words(st['kwh'])} at "
+                 f"{_rate_words(claim)}, which comes to {money(st['expected_p'])}. That leaves "
+                 f"{money(st['owed_p'])} unpaid, and the Energy page will keep showing it "
+                 f"until the rest arrives.")
         elif st["state"] == STATE_LATE and not sent.get("late"):
             sent["late"] = True
-            out.append((
-                "Still waiting for the free-hour credit",
-                f"It is {st['days_waiting']} days since the {hrs} on {when} and Octopus "
-                f"has not credited the {money(st['expected_p'])} it owes for "
-                f"{kwh_words(st['kwh'])} of electricity. It may be worth asking them."))
+            note(day, "late",
+                 "Still waiting for the free-hour credit",
+                 f"It is {st['days_waiting']} days since the {hrs} on {when} and Octopus "
+                 f"has not credited the {money(st['expected_p'])} it owes for "
+                 f"{kwh_words(st['kwh'])} of electricity. It may be worth asking them.")
     return out
 
 

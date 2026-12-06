@@ -808,7 +808,7 @@ class SigenergyModbus:
                 if self._read_uint16(PLANT_EMS_WORK_MODE) is None:
                     self.logger.warning(
                         f"TCP connected to {self.ip}:{self.port} but probe read "
-                        f"failed — Modbus layer not ready (retry in "
+                        f"failed - Modbus layer not ready (retry in "
                         f"{self._next_reconnect_delay()}s)"
                     )
                     self._connected = False
@@ -1568,7 +1568,7 @@ class SigenergyModbus:
         missing_critical = [k for k in CRITICAL_KEYS if k not in data]
         if missing_critical:
             self.logger.warning(
-                f"Partial Modbus read — critical register(s) missing "
+                f"Partial Modbus read - critical register(s) missing "
                 f"{missing_critical} ({total_errors}/{attempted} errors); keeping "
                 f"last-known-good snapshot this cycle (not acting on partial data)."
             )
@@ -1665,7 +1665,7 @@ class SigenergyModbus:
                 # made safety-critical rejections invisible (v5.43 change).
                 self.logger.warning(
                     f"Write-back mismatch: reg {register} wrote {value}, reads {readback} "
-                    f"— inverter rejected or clamped the value"
+                    f"- inverter rejected or clamped the value"
                 )
                 return False
         return True
@@ -1732,7 +1732,7 @@ class SigenergyModbus:
                 # so callers know the safety write did not take (v5.43 change).
                 self.logger.warning(
                     f"Write-back mismatch: regs {register}-{register+1} wrote {value}, "
-                    f"reads {readback} — inverter rejected or clamped the value"
+                    f"reads {readback} - inverter rejected or clamped the value"
                 )
                 return False
         return True
@@ -1791,7 +1791,7 @@ class SigenergyModbus:
             return False
         if watts > MAX_POWER_LIMIT_W:
             self.logger.warning(f"Charge limit {watts}W exceeds sanity ceiling "
-                                f"{MAX_POWER_LIMIT_W}W — clamping")
+                                f"{MAX_POWER_LIMIT_W}W - clamping")
             watts = MAX_POWER_LIMIT_W
         if not quiet:
             self.logger.info(f"Setting ESS max charge limit: {watts}W")
@@ -1809,7 +1809,7 @@ class SigenergyModbus:
             return False
         if watts > MAX_POWER_LIMIT_W:
             self.logger.warning(f"Discharge limit {watts}W exceeds sanity ceiling "
-                                f"{MAX_POWER_LIMIT_W}W — clamping")
+                                f"{MAX_POWER_LIMIT_W}W - clamping")
             watts = MAX_POWER_LIMIT_W
         if watts == self._last_discharge_limit_w:
             self.logger.debug(f"Setting ESS max discharge limit: {watts}W (unchanged)")
@@ -1890,7 +1890,7 @@ class SigenergyModbus:
         if cutoff_soc is not None:
             if not self.set_charge_cutoff(min(max(float(cutoff_soc), 0.0), 100.0)):
                 self.logger.warning(
-                    "Charge-cutoff backstop write failed — import runs without a "
+                    "Charge-cutoff backstop write failed - import runs without a "
                     "hardware SOC ceiling (software stop at target still active)"
                 )
         self.logger.info(f"Force charge active: {power_watts}W from {source}")
@@ -2020,7 +2020,7 @@ class SigenergyModbus:
             self.logger.error(
                 f"Self Consumption set but limit reset failed "
                 f"(discharge={'OK' if ok_discharge else 'FAILED'}, "
-                f"charge={'OK' if ok_charge else 'FAILED'}) — verify pass will retry"
+                f"charge={'OK' if ok_charge else 'FAILED'}) - verify pass will retry"
             )
             return False
         self.logger.info("Remote EMS: Max Self Consumption active (charge/discharge limits cleared)")

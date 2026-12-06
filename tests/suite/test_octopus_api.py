@@ -415,7 +415,8 @@ class TestAgileSlotWiring(unittest.TestCase):
         self.api = _make_api()
         self.api._get_tracker_rates = lambda force=False: {"today_p": 21.84}
         self.api._get_tou_rates     = lambda key, force=False: {}
-        self.today = octopus_api.datetime.now().date()
+        # London's date: Agile days are London days (review 06-12-2026).
+        self.today = octopus_api.london_now().date()
         self.tomorrow = self.today + octopus_api.timedelta(days=1)
 
         def _slots(target_date=None, force=False):

@@ -71,7 +71,7 @@ TICK_ORDER = (
     "_vpp_watch_carried_window", "_stop_overnight_charge_at_cutoff", "_evaluate_manager",
     "_start_octopus_refresh", "_refresh_consumption_profile", "_settle_whole_house_costs",
     "_poll_vpp", "_save_accumulators", "_publish_house_cost", "_save_house_cost",
-    "_check_midnight", "_check_scheduled_import", "_check_storm_watch",
+    "_check_midnight", "_check_scheduled_import", "_start_storm_watch",
     "_check_saving_sessions", "_check_free_hour_credits", "_log_halfhourly_to_db",
     "_write_energy_summary_variables", "_retry_vpp_handback", "_scan_axle_mail",
     "_poll_axle_account", "_check_ledger_freshness", "_check_happy_hour_overrun")
@@ -324,10 +324,11 @@ class TestStartupStepsAreIndependent(_RealPlugin):
         self.assertIn("'plugin log file'", _errors(p.logger, "[Startup]")[0])
 
     def test_one_bad_device_does_not_stop_the_others(self):
+        # Batch F (findings 18 and 23): startup() no longer seeds the devices at
+        # all; Indigo's deviceStartComm call for each device does, and each call
+        # has its own guard. So a device that cannot be seeded is still held to
+        # itself, one call further out than when this test was written.
         p = self.p
-        for name in STARTUP_STEPS:
-            setattr(p, name, MagicMock(name=name))
-        p.forecast, p.pluginVersion, p.pluginPrefs = None, "0.0", {}
         seen = []
 
         def initial(dev):
@@ -336,10 +337,11 @@ class TestStartupStepsAreIndependent(_RealPlugin):
                 raise RuntimeError("bad device")
         p._set_device_initial_state = initial
         devs = DL._Devices({1: DL._dev("battery", 1), 2: DL._dev("inverter", 2)})
-        with patch.object(plugin, "WebDashboard", MagicMock()), \
-                DL._indigo_with(devices=devs, variables=DL._Vars()):
-            p.startup()
+        with DL._indigo_with(devices=devs, variables=DL._Vars()):
+            for dev in devs.values():
+                p.deviceStartComm(dev)
         self.assertEqual(seen, [1, 2])
+        self.assertEqual(len(_errors(p.logger, "deviceStartComm")), 1)
 
     def test_a_clean_start_logs_no_error(self):
         p = self._start()
@@ -1154,7 +1156,10 @@ HH_SNAP1 = dict(HH_SNAP0, home=20.9)             # 0.9 kWh used since the anchor
 
 
 def _ago(**delta):
-    return (datetime.now() - timedelta(**delta)).strftime("%Y-%m-%dT%H:%M:%S")
+    # The recorder labels its rows by the London clock (review 06-12-2026), so
+    # the anchors are written the same way: the host's own clock made these
+    # tests fail on a machine set to any other zone.
+    return (plugin._london_wall_clock() - timedelta(**delta)).strftime("%Y-%m-%dT%H:%M:%S")
 
 
 def _hh_plugin(folder, anchor_at, soc=50.0, table=True):
@@ -1269,7 +1274,7 @@ class TestALongGapIsNotShownAsOneHalfHour(_HH):
         p._log_halfhourly_to_db_impl()
         self.assertEqual(_hh_rows(self.tmp), [])
         self.assertEqual(p.store["hh_anchor_lifetime"], HH_SNAP1)
-        gap = datetime.now() - datetime.fromisoformat(p.store["hh_anchor_at"])
+        gap = plugin._london_wall_clock() - datetime.fromisoformat(p.store["hh_anchor_at"])
         self.assertLess(gap, timedelta(seconds=5))
 
     def test_one_warning_names_the_gap_and_the_energy_left_out(self):
@@ -1920,6 +1925,153 @@ class TestTheDuplicateDayWarningIsSaidOnce(unittest.TestCase):
             self.assertEqual(len(self._warned(logged, "2026-12-05")), 1)
         self.assertEqual([r["date"] for r in _read_history(p.data_dir)],
                          ["2026-12-04", "2026-12-05"])
+
+
+# ================================================================
+# Audit of batch D, point 1 - the supervisor and its tick stage keep separate counts
+# ================================================================
+
+class TestTheSupervisorAndItsStageCountApart(_TickBase):
+    """The supervisor counted its own faults under the name of the tick stage
+    that wraps it. It catches them, so the stage saw a clean exit with failures
+    not yet reported, and said "working again" on every tick while it still
+    failed: about 8,640 false lines a day, each one resetting the count."""
+
+    def setUp(self):
+        super().setUp()
+        p = self.p
+        del p._flux_supervisor_tick                       # the real one, inside the real tick
+        p._flux_enabled         = MagicMock(return_value=True)
+        p._flux_supervisor_step = MagicMock(side_effect=RuntimeError("boom"))
+        p._flux_release         = MagicMock()
+
+    def _tick_at(self, second):
+        with patch.object(plugin, "log"), \
+                patch.object(plugin.time, "time", return_value=NOW + second):
+            self.p._tick(NOW + second)
+
+    def test_a_supervisor_that_keeps_failing_is_never_said_to_be_working(self):
+        p = self.p
+        for second in (0, 10, 20, 30):
+            self._tick_at(second)
+        self.assertEqual(p._flux_supervisor_step.call_count, 4)
+        self.assertEqual(_said(p.logger, "working again"), [])
+        self.assertEqual(p.logger.exception.call_count, 1)        # one traceback
+        self.assertEqual(_errors(p.logger, "Flux supervisor"), [])
+        # The count is not thrown away: the next report, ten minutes on, carries it.
+        self._tick_at(600)
+        self.assertEqual(p.logger.exception.call_count, 2)
+        self.assertIn("3 more times", p.logger.exception.call_args.args[0])
+        self.assertEqual(_said(p.logger, "working again"), [])
+
+    def test_when_it_mends_it_says_so_once(self):
+        p = self.p
+        for second in (0, 10, 20):
+            self._tick_at(second)
+        p._flux_supervisor_step = MagicMock()
+        for second in (30, 40, 50):
+            self._tick_at(second)
+        lines = _said(p.logger, "working again")
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("[Flux] The supervisor is working again."))
+        self.assertIn("2 more times", lines[0])
+        _plain_sentence(self, lines[0])
+
+    def test_a_raise_that_escapes_the_supervisor_is_still_the_stages_to_report(self):
+        p = self.p
+        p._flux_enabled = MagicMock(side_effect=RuntimeError("no prefs"))
+        self._tick_at(0)
+        self.assertEqual(len(_errors(p.logger, "Flux supervisor")), 1)
+        p._evaluate_manager.assert_called_once()                  # the next stages still ran
+
+
+# ================================================================
+# Audit of batch D, lesser points - a fault's short wait does not give the
+# cheap window away
+# ================================================================
+
+class TestAFaultDoesNotHandTheCheapWindowToTheFallback(FS._FluxCase):
+    """The manager leaves the 2am charge to Flux while Flux "owns control or may
+    claim". The one-minute wait after a fault of the supervisor's own made "may
+    claim" False, so one fault between 2am and 4:58am started the manager's own
+    import, which then stood as another owner and kept Flux out."""
+
+    _call_at = FS.TestDayRateImportStopsThePeakExport._call_at
+
+    def _charging(self, **store):
+        p, when = self._at((2, 30), soc=25.0, **store)
+        p.store["flux_decision"] = FS.fs.FluxDecision(
+            mode=FS.fs.MODE_CHARGE, owns=True, reason="t")
+        return p, when
+
+    def _owns(self, p, when):
+        return self._call_at(p, when, p._flux_owns_cheap_window)
+
+    def test_one_fault_leaves_the_window_with_flux_while_the_claim_waits(self):
+        p, when = self._charging()
+        self.assertTrue(self._owns(p, when))
+        p._flux_supervisor_step = MagicMock(side_effect=RuntimeError("boom"))
+        with patch.object(plugin, "log"):
+            self._call_at(p, when, p._flux_supervisor_tick)
+        self.assertFalse(self._call_at(p, when, p._flux_may_claim))    # the wait stands
+        self.assertTrue(self._owns(p, when))                           # the window is kept
+        later = when + timedelta(seconds=plugin.FLUX_FAULT_BACKOFF_S - 1)
+        self.assertTrue(self._owns(p, later))
+        after = when + timedelta(seconds=plugin.FLUX_FAULT_BACKOFF_S)
+        self.assertTrue(self._call_at(p, after, p._flux_may_claim))
+        self.assertTrue(self._owns(p, after))
+
+    def test_a_supervisor_that_keeps_failing_gives_the_window_to_the_fallback(self):
+        """Not for ever: a window nobody is buying is the worse failure."""
+        p, when = self._charging()
+        p._flux_supervisor_step = MagicMock(side_effect=RuntimeError("boom"))
+        owned = []
+        with patch.object(plugin, "log"):
+            for second in range(0, int(plugin.FLUX_FAULT_GIVE_UP_S) + 30, 10):
+                at = when + timedelta(seconds=second)
+                self._call_at(p, at, p._flux_supervisor_tick)
+                owned.append((second, self._owns(p, at)))
+        self.assertTrue(all(o for s, o in owned if s < plugin.FLUX_FAULT_GIVE_UP_S), owned)
+        self.assertFalse(any(o for s, o in owned if s >= plugin.FLUX_FAULT_GIVE_UP_S), owned)
+        self.assertGreaterEqual(plugin.FLUX_FAULT_GIVE_UP_S, 2 * plugin.FLUX_FAULT_BACKOFF_S)
+
+    def test_a_run_of_faults_that_ends_starts_a_new_count_next_time(self):
+        p, when = self._charging()
+        p._flux_supervisor_step = MagicMock(side_effect=RuntimeError("boom"))
+        with patch.object(plugin, "log"):
+            self._call_at(p, when, p._flux_supervisor_tick)
+            p._flux_supervisor_step = MagicMock()                       # it mends
+            for second in range(10, int(plugin.FLUX_FAULT_BACKOFF_S) + 20, 10):
+                self._call_at(p, when + timedelta(seconds=second), p._flux_supervisor_tick)
+            # Twenty minutes on, one more fault: judged on its own, not on the first.
+            again = when + timedelta(minutes=20)
+            p._flux_supervisor_step = MagicMock(side_effect=RuntimeError("boom"))
+            self._call_at(p, again, p._flux_supervisor_tick)
+        self.assertFalse(self._call_at(p, again, p._flux_may_claim))
+        self.assertTrue(self._owns(p, again))
+
+    def test_a_stand_down_after_a_pre_emption_still_hands_the_window_back(self):
+        """Only the fault's own wait is looked past. Somebody else having taken
+        the inverter is still a reason for the manager's hold to stay."""
+        p, when = self._charging()
+        p.store["flux_fault_at"]     = when.timestamp() - 5
+        p.store["flux_fault_since"]  = when.timestamp() - 5
+        p.store["flux_preempted_at"] = when.timestamp() - 10
+        self.assertFalse(self._owns(p, when))
+        p.store["flux_preempted_at"] = 0.0
+        p.store["flux_clear_ticks"]  = plugin.FLUX_RECLAIM_TICKS - 1
+        self.assertFalse(self._owns(p, when))
+        p.store["flux_clear_ticks"]  = plugin.FLUX_RECLAIM_TICKS
+        self.assertTrue(self._owns(p, when))
+
+    def test_a_damaged_or_future_stamp_never_keeps_the_window(self):
+        p, when = self._charging()
+        p.store["flux_preempted_at"] = when.timestamp() - 10          # may not claim
+        for since in ("not a time", None, 0.0, -5.0, when.timestamp() + 3600):
+            with self.subTest(since=since):
+                p.store["flux_fault_at"]    = when.timestamp() - 5
+                p.store["flux_fault_since"] = since
+                self.assertFalse(self._owns(p, when))
 
 
 if __name__ == "__main__":

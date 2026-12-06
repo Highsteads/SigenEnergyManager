@@ -428,7 +428,7 @@ class TestPluginWiring(unittest.TestCase):
         con.close()
 
     def _recent(self, weekday, n):
-        today = plugin.datetime.now().date()
+        today = plugin._london_wall_clock().date()      # as _refresh_day_shapes reads it
         back  = (today.weekday() - weekday) % 7 or 7
         last  = today - timedelta(days=back)
         return [last - timedelta(days=7 * k) for k in range(n)]
@@ -701,7 +701,9 @@ class TestRecorderIsHonestAtMidnight(unittest.TestCase):
 
     def test_a_row_starts_where_its_energy_started(self):
         with tempfile.TemporaryDirectory() as tmp:
-            anchor = (datetime.now() - timedelta(minutes=55)).strftime("%Y-%m-%dT%H:%M:%S")
+            # The London clock, as the recorder labels its rows (06-12-2026).
+            anchor = (plugin._london_wall_clock()
+                      - timedelta(minutes=55)).strftime("%Y-%m-%dT%H:%M:%S")
             p = self._plugin_with_anchor(tmp, anchor)
             p._log_halfhourly_to_db_impl()
             start, end, home = self._row(tmp)
@@ -723,7 +725,8 @@ class TestRecorderIsHonestAtMidnight(unittest.TestCase):
         # record starts again from now (the full pins are in
         # test_review_2026_12_06_tick.TestALongGapIsNotShownAsOneHalfHour).
         with tempfile.TemporaryDirectory() as tmp:
-            anchor = (datetime.now() - timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M:%S")
+            anchor = (plugin._london_wall_clock()
+                      - timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M:%S")
             p = self._plugin_with_anchor(tmp, anchor)
             with unittest.mock.patch.object(plugin, "log"):
                 p._log_halfhourly_to_db_impl()

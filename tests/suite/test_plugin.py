@@ -3026,7 +3026,9 @@ class TestVppEventStr(unittest.TestCase):
     def test_todays_window_is_short(self):
         # 18:00Z = 19:00 BST — and the local conversion is the point: printing
         # the stored UTC raw would read an hour early all summer.
-        today = datetime.now().date()
+        # London's date, as _vpp_event_str reads it: the host's own date is
+        # another day for part of every day on a machine set to another zone.
+        today = plugin._london_now().date()
         ev = {"start_time": datetime(today.year, today.month, today.day, 18, 0, tzinfo=timezone.utc),
               "end_time":   datetime(today.year, today.month, today.day, 19, 0, tzinfo=timezone.utc)}
         s = self._p(ev)._vpp_event_str()
@@ -3734,14 +3736,15 @@ class TestNoTestsStrandedBelowMain(unittest.TestCase):
     tests reachable, so it has to be a test rather than a comment.
     """
 
-    def test_no_class_defined_after_the_main_block(self):
+    @staticmethod
+    def _stranded(paths):
+        """Every "file:line Class" defined below a file's __main__ block."""
         import ast
-        import glob
         import os
-        here = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "SigenEnergyManager.indigoPlugin", "Contents", "Server Plugin"))
         offenders = []
-        for path in sorted(glob.glob(os.path.join(here, "test_*.py"))):
-            tree = ast.parse(open(path, encoding="utf-8").read())
+        for path in paths:
+            with open(path, encoding="utf-8") as handle:
+                tree = ast.parse(handle.read())
             main_line = None
             for node in tree.body:
                 if (isinstance(node, ast.If)
@@ -3755,11 +3758,42 @@ class TestNoTestsStrandedBelowMain(unittest.TestCase):
                 if isinstance(node, ast.ClassDef) and node.lineno > main_line:
                     offenders.append(
                         f"{os.path.basename(path)}:{node.lineno} {node.name}")
+        return offenders
+
+    def test_no_class_defined_after_the_main_block(self):
+        # The tests live HERE, in tests/suite, since 30-11-2026. Until the
+        # 06-12-2026 review this looked in the plugin bundle, where there are
+        # none, so it scanned nothing and passed whatever this folder held.
+        import glob
+        import os
+        here = os.path.dirname(os.path.abspath(__file__))
+        paths = sorted(glob.glob(os.path.join(here, "test_*.py")))
+        self.assertGreater(len(paths), 50, "the scan found too few test files "
+                           "to be looking in the right folder")
+        self.assertIn(os.path.abspath(__file__), [os.path.abspath(p) for p in paths])
+        offenders = self._stranded(paths)
         self.assertEqual(
             offenders, [],
             "test class(es) defined below the __main__ block are unreachable on "
             "a direct run — move the __main__ block to the end of the file: "
             + ", ".join(offenders))
+
+    def test_the_scan_can_find_a_stranded_class(self):
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            bad = os.path.join(folder, "test_bad.py")
+            with open(bad, "w", encoding="utf-8") as handle:
+                handle.write("import unittest\n\n\nclass Above(unittest.TestCase):\n"
+                             "    pass\n\n\nif __name__ == '__main__':\n"
+                             "    unittest.main()\n\n\nclass Below(unittest.TestCase):\n"
+                             "    pass\n")
+            good = os.path.join(folder, "test_good.py")
+            with open(good, "w", encoding="utf-8") as handle:
+                handle.write("import unittest\n\n\nclass Above(unittest.TestCase):\n"
+                             "    pass\n\n\nif __name__ == '__main__':\n"
+                             "    unittest.main()\n")
+            self.assertEqual(self._stranded([bad, good]), ["test_bad.py:12 Below"])
 
 
 class TestScheduledImportRetraction(unittest.TestCase):

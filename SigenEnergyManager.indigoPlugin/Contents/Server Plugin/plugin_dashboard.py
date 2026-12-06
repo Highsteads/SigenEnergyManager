@@ -31,7 +31,16 @@ class DashboardMixin:
     # ------------------------------------------------------------------ #
 
     def get_dashboard_data(self):
-        """Return a dict of live system data for the web dashboard /api/status."""
+        """Return a dict of live system data for the web dashboard /api/status.
+
+        Built on the web server's thread, so nothing here may wait on Octopus:
+        the account ledger is read from what is already held (the plugin's own
+        thread refreshes it). A fault is raised to the caller, which is the web
+        server, and that answers HTTP 500. Until the 06-12-2026 review it came back as a
+        good answer holding only an error, which the Dashboards plugin's proxy
+        kept and served as if it were data.
+        """
+        _was = _octopus_memory_only(True)
         try:
             # v5.45.0: millisecond snapshot under the lock, then the whole
             # payload builds lock-free from consistent local copies — handler
@@ -454,8 +463,8 @@ class DashboardMixin:
                 },
                 "hourly_forecast": hourly,
             }
-        except Exception as exc:
-            return {"error": str(exc), "timestamp": datetime.now().strftime("%H:%M:%S")}
+        finally:
+            _octopus_memory_only(_was)
 
     @staticmethod
     def _compute_daily_economics(home_kwh, import_kwh, export_kwh,
@@ -495,7 +504,7 @@ class DashboardMixin:
         try:
             yi = int(year)
         except (TypeError, ValueError):
-            yi = datetime.now().year
+            yi = _london_wall_clock().year
         # Resolve export rate same as in get_dashboard_data
         export_rate_p = self._export_rate_live_p()
         # Best-effort current import rate for fallback
@@ -515,11 +524,15 @@ class DashboardMixin:
                         fallback_rate = r
             except (TypeError, ValueError, KeyError):
                 pass
-        return self._calendar_months_summary(
-            export_rate_p          = export_rate_p,
-            fallback_import_rate_p = fallback_rate,
-            year                   = yi,
-        )
+        _was = _octopus_memory_only(True)      # a web request: never wait on Octopus
+        try:
+            return self._calendar_months_summary(
+                export_rate_p          = export_rate_p,
+                fallback_import_rate_p = fallback_rate,
+                year                   = yi,
+            )
+        finally:
+            _octopus_memory_only(_was)
 
     def get_dashboard_years(self):
         """Return the sorted list of years that have at least one daily record."""
@@ -547,7 +560,10 @@ class DashboardMixin:
         db_path = os.path.join(self.data_dir, "energy_timeseries.db")
         if not os.path.exists(db_path):
             return {"hours": hours, "slots": []}
-        cutoff = (datetime.now() - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%S")
+        # The half-hourly rows are labelled by the London clock, so the cut-off
+        # is taken from it too (06-12-2026).
+        cutoff = (_london_wall_clock()
+                  - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%S")
         con = None
         slots = []
         try:
@@ -611,7 +627,8 @@ class DashboardMixin:
         free_hour_credits: [{"date", "pence", "reason"}] from the credit keys the
         free-hour ledger has matched to an hour, so a credit counts once."""
         db_path = os.path.join(self.data_dir, "energy_timeseries.db")
-        cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S")
+        cutoff = (_london_wall_clock()
+                  - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S")
         rows = []
         if os.path.exists(db_path):
             con = None
@@ -680,8 +697,9 @@ class DashboardMixin:
 
         Order of precedence: DASHBOARD_HOST in IndigoSecrets.py, then dashboardHost
         in PluginConfig, then auto-detect via socket.  Auto-detect is the silent
-        default — no warning needed, since the dashboard binds to all interfaces
-        regardless and the URL is purely a convenience log line.
+        default and needs no warning: the host is only used to write the address
+        shown for a dashboard set to "Whole network". It has no say in where the
+        server listens; that is _resolve_dashboard_bind, loopback unless widened.
         """
         host = DASHBOARD_HOST or self.pluginPrefs.get("dashboardHost", "")
         if host:
@@ -735,17 +753,24 @@ class DashboardMixin:
         except OSError:
             pass
 
+        # One already minted in this run that could not be saved: the same one
+        # again. A fresh token at every call gave the menu a link the running
+        # server refused, and restarted the server at every settings save.
+        token = getattr(self, "_minted_dashboard_token", "")
+        if token:
+            return token
+
         # No token anywhere — mint one. Done even for a loopback bind so that
         # widening the bind later is a one-field change rather than a puzzle.
         import secrets
         token = secrets.token_urlsafe(24)
+        self._minted_dashboard_token = token
         try:
-            with open(path, "w", encoding="utf-8") as handle:
-                handle.write(token)
-            os.chmod(path, 0o600)
+            _write_private_text(path, token)
         except OSError as exc:
-            log(f"[Web] Could not save the dashboard token to {path}: {exc}",
-                level="WARNING")
+            log(f"[Web] Could not save the dashboard token in {self.data_dir}, so "
+                f"it lasts only until the plugin next restarts and a new one is "
+                f"made then. The fault was {exc!r}.", level="WARNING")
         return token
 
     def _dashboard_url(self, with_token=True):
@@ -759,8 +784,8 @@ class DashboardMixin:
             return f"http://127.0.0.1:{WEB_DASHBOARD_PORT}/"
         host = self._resolve_dashboard_host()
         if not with_token:
-            return (f"http://{host}:{WEB_DASHBOARD_PORT}/ (token needed: Plugins → "
-                    f"Sigenergy Manager → Show Web Dashboard Access)")
+            return (f"http://{host}:{WEB_DASHBOARD_PORT}/ (token needed: Plugins > "
+                    f"Sigenergy Manager > Show Web Dashboard Access)")
         return (f"http://{host}:{WEB_DASHBOARD_PORT}/"
                 f"?token={self._resolve_dashboard_token()}")
 
@@ -781,7 +806,7 @@ class DashboardMixin:
             self.web_dashboard = WebDashboard(self, port=WEB_DASHBOARD_PORT,
                                               bind_host=bind, auth_token=token)
             self.web_dashboard.start()
-            log(f"[Web] Dashboard settings changed — restarted at "
+            log(f"[Web] Dashboard settings changed - restarted at "
                 f"{self._dashboard_url(with_token=False)}")
         except Exception as exc:
             log(f"[Web] Dashboard restart after a settings change failed: {exc}",
@@ -950,22 +975,25 @@ class DashboardMixin:
     def menuOpenDashboard(self):
         """Menu: Open the unified Dashboards hub in the default browser.
 
-        Routes to the Dashboards plugin's index.html via IWS rather than the
-        legacy internal mini-dashboard on WEB_DASHBOARD_PORT. The internal
-        dashboard server still runs (Sigen-only Sankey/charts) but the menu
-        now lands on the unified hub, which links to Sigen / Heating / etc.
-        Falls back to the legacy URL if INDIGO_URL is not configured.
+        Routes to the Dashboards plugin's hub rather than the internal outage
+        page on WEB_DASHBOARD_PORT, which still runs. Falls back to that page
+        if INDIGO_URL is not configured.
+
+        The hub is opened where the Dashboards plugin publishes it, under
+        /public/dashboards, with no key in the address: the page gets its own
+        key from the Dashboards plugin on first load, as it does when that
+        plugin's own menu opens it. Until the 06-12-2026 review this opened the
+        copy under /static with a full-control API key in the address, which
+        stayed in the server browser's history.
 
         Note: this opens the browser on the Indigo SERVER. If the Indigo
         client is running on a different Mac, the dashboard will appear on
-        the server's screen, not the client's. The URL (without api-key) is
-        also logged so it can be clicked from the event log on any client.
+        the server's screen, not the client's. The address is also logged so
+        it can be clicked from the event log on any client.
         """
         if INDIGO_URL:
             base = INDIGO_URL.rstrip("/")
-            url_log = f"{base}/com.clives.indigoplugin.dashboards/static/pages/index.html"
-            api_key = INDIGO_API_KEY or CLAUDEBRIDGE_BEARER_TOKEN
-            url_open = f"{url_log}?api-key={api_key}" if api_key else url_log
+            url_open = url_log = f"{base}/public/dashboards/index.html"
         else:
             # The internal dashboard binds to loopback unless widened, so ask
             # for the URL that actually works rather than assembling one that
@@ -977,10 +1005,10 @@ class DashboardMixin:
             import webbrowser
             opened = webbrowser.open(url_open, new=2)
             if not opened:
-                log("[Menu] Could not auto-open browser — open the URL above manually",
+                log("[Menu] Could not auto-open browser - open the URL above manually",
                     level="WARNING")
         except Exception as exc:
-            log(f"[Menu] Browser launch failed ({exc}) — open the URL above manually",
+            log(f"[Menu] Browser launch failed ({exc}) - open the URL above manually",
                 level="WARNING")
         return True
 
@@ -994,7 +1022,7 @@ class DashboardMixin:
         bind = self._resolve_dashboard_bind()
         if bind == DASHBOARD_BIND_LOOPBACK:
             log(f"[Web] Dashboard is listening on 127.0.0.1:{WEB_DASHBOARD_PORT} "
-                f"— this machine only.")
+                f"- this machine only.")
             log(f"[Web] Open it here: http://127.0.0.1:{WEB_DASHBOARD_PORT}/")
             log("[Web] The Dashboards plugin's energy and cost pages reach it "
                 "through a server-side proxy, so they work either way.")

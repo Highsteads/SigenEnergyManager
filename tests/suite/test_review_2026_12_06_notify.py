@@ -34,11 +34,16 @@ import test_device_lifecycle as DL         # noqa: E402  (its indigo stand-ins)
 import test_flux_supervisor as FS          # noqa: E402  (its supervisor harness)
 import test_plugin as tp                   # noqa: E402  (the stubs the older tests use)
 import test_free_hour_plugin as FH         # noqa: E402  (the free-hour ledger harness)
+import test_happy_hour_plugin as HH        # noqa: E402  (the Happy Hour booking harness)
 import test_met_office_second_source as MO  # noqa: E402  (a feed shaped like the live one)
+import test_cheap_window_minimum as CW     # noqa: E402  (the cheap-window charge harness)
+import test_review_2026_11_01 as R11       # noqa: E402  (a plugin with a data folder)
 import test_review_2026_12_06_tick as TK   # noqa: E402  (the real-plugin and tick harnesses)
 import plugin                              # noqa: E402
 import storm_watch                         # noqa: E402
 import unsent_pushes                       # noqa: E402
+import flux_strategy as fs                 # noqa: E402
+import free_hour_credits                   # noqa: E402
 
 UTC    = timezone.utc
 LONDON = ZoneInfo("Europe/London")
@@ -833,6 +838,21 @@ def _entry(key="k", title="Free hour booked", body="I booked your free hour for 
     return {"key": key, "title": title, "body": body, "priority": priority, "at": at}
 
 
+# Midday in London on Sunday 6 December 2026: far from midnight, so a retry half
+# an hour later is on the same day whenever the suite happens to run.
+MIDDAY = datetime(2026, 12, 6, 12, 0, tzinfo=LONDON).timestamp()
+
+
+def _clock_at(when):
+    """time.time() pinned to `when` for the plugin (and everything else)."""
+    return patch.object(plugin.time, "time", return_value=float(when))
+
+
+def _a_user_key(key="u-test"):
+    """A Pushover user key, whatever IndigoSecrets.py this machine has."""
+    return patch.object(plugin, "PUSHOVER_USER_TOKEN", key)
+
+
 class TestTheUnsentList(unittest.TestCase):
 
     def test_adding_and_replacing_by_key(self):
@@ -951,10 +971,10 @@ class TestTheRetry(unittest.TestCase):
         self.assertEqual(owner.saved, 1)
 
     def test_one_that_still_does_not_go_stays_for_next_time(self):
-        owner = _Owner(answers=[False, True],
+        owner = _Owner(answers=[True, False],
                        queue=[_entry("a", "First", "One."), _entry("b", "Second", "Two.")])
         self._retry(owner)
-        self.assertEqual([i["key"] for i in owner.store["unsent_pushes"]], ["a"])
+        self.assertEqual([i["key"] for i in owner.store["unsent_pushes"]], ["b"])
         self.assertEqual(owner.saved, 1)
         owner.answers = [False]
         self._retry(owner)
@@ -1009,7 +1029,7 @@ class TestTheOnceOnlyMessagesAreKept(unittest.TestCase):
 
     def test_a_happy_hour_note_that_does_not_go_is_kept_and_sent_later(self):
         p = self._happy([False, True])
-        with patch.object(plugin, "log"):
+        with patch.object(plugin, "log"), _a_user_key(), _clock_at(MIDDAY):
             p._send_happy_hour_note("sunday-1pm", "Free hour booked",
                                     f"Worth about {POUND}2.88.")
             # The note is marked as written, so it is never written a second time...
@@ -1022,7 +1042,7 @@ class TestTheOnceOnlyMessagesAreKept(unittest.TestCase):
             self.assertEqual([(i["key"], i["title"], i["body"]) for i in kept],
                              [("happyhour:sunday-1pm", "Free hour booked",
                                f"Worth about {POUND}2.88.")])
-            p._retry_unsent_pushes(time.time() + 1800)
+            p._retry_unsent_pushes(MIDDAY + 1800)
         self.assertEqual(p._send_pushover.call_count, 2)
         self.assertEqual(p._send_pushover.call_args.args[:2],
                          ("Free hour booked", f"Worth about {POUND}2.88."))
@@ -1040,7 +1060,7 @@ class TestTheOnceOnlyMessagesAreKept(unittest.TestCase):
             "id": "c1", "posted": today, "amount_p": 779, "title": "Free Electricity Reward",
             "reason": "FREE_ELECTRICITY_REWARD", "reversed": False}])
         p._send_pushover = MagicMock(return_value=False)        # Pushover is switched off
-        with patch.object(plugin, "log"):
+        with patch.object(plugin, "log"), _a_user_key(), _clock_at(MIDDAY):
             p._check_free_hour_credits()
             p._check_free_hour_credits()                        # the ledger says it was told
             self.assertEqual(p._send_pushover.call_count, 1)
@@ -1048,7 +1068,7 @@ class TestTheOnceOnlyMessagesAreKept(unittest.TestCase):
             self.assertEqual([i["title"] for i in kept], ["Octopus has paid for the free hours"])
             first_words = p._send_pushover.call_args.args[:2]
             p._send_pushover = MagicMock(return_value=True)
-            p._retry_unsent_pushes(time.time() + 1800)
+            p._retry_unsent_pushes(MIDDAY + 1800)
         p._send_pushover.assert_called_once()
         self.assertEqual(p._send_pushover.call_args.args[:2], first_words)
         self.assertEqual(p.store["unsent_pushes"], [])
@@ -1480,6 +1500,775 @@ class TestTheDayRateMarkIsWrittenStraightAway(unittest.TestCase):
             self.assertTrue(case._call_at(p, when, p._day_rate_import_today))
         self.assertEqual(p.pluginPrefs["dayRateImportDate"], "2026-09-16")
         self.assertEqual(len(_lines(logged, "could not be written", level="WARNING")), 1)
+
+
+# ================================================================
+# Audit of batch D, point 2 - a kept message must be true when it is read
+# ================================================================
+
+def _epoch(year, month, day, hour, minute=0):
+    return datetime(year, month, day, hour, minute, tzinfo=LONDON).timestamp()
+
+
+class TestWhatAKeptEntryMayCarry(unittest.TestCase):
+
+    def test_an_entry_with_nothing_extra_is_what_it_always_was(self):
+        q = unsent_pushes.add([], "a", "Title", "Body.", "0", NOW)
+        self.assertEqual(q, [_entry("a", "Title", "Body.")])
+        q = unsent_pushes.add([], "a", "Title", "Body.", "0", NOW,
+                              kind="", day="", until=None, late_title="", late_body="")
+        self.assertEqual(q, [_entry("a", "Title", "Body.")])
+
+    def test_the_kind_the_day_the_limit_and_the_late_words_are_kept(self):
+        q = unsent_pushes.add([], "a", "Title", "Body.", "0", NOW, kind="booked",
+                              day="2026-12-06", until=NOW + 60.0,
+                              late_title="Late title", late_body="Late body.")
+        entry = dict(_entry("a", "Title", "Body."), kind="booked", day="2026-12-06",
+                     until=NOW + 60.0, late_title="Late title", late_body="Late body.")
+        self.assertEqual(q, [entry])
+        self.assertEqual(unsent_pushes.clean(json.loads(json.dumps(q))), [entry])
+
+    def test_a_malformed_extra_is_left_out_and_the_message_is_kept(self):
+        raw = dict(_entry(), kind=5, day=None, until="soon", late_title=["x"],
+                   late_body=3, written=float("nan"))
+        self.assertEqual(unsent_pushes.clean([raw]), [_entry()])
+        raw = dict(_entry(), until=True)
+        self.assertEqual(unsent_pushes.clean([raw]), [_entry()])
+
+    def test_newer_words_under_the_same_key_say_when_they_were_written(self):
+        q = unsent_pushes.add([], "a", "Title", "Old.", "0", NOW)
+        self.assertEqual(unsent_pushes.written_at(q[0]), NOW)
+        q = unsent_pushes.add(q, "a", "Title", "New.", "0", NOW + 7200.0)
+        self.assertEqual(q[0]["at"], NOW)                 # it has waited since the first
+        self.assertEqual(unsent_pushes.written_at(q[0]), NOW + 7200.0)
+
+    def test_a_message_past_its_limit_is_stale_and_one_with_no_limit_never_is(self):
+        self.assertFalse(unsent_pushes.stale(_entry(), NOW + 10 ** 9))
+        limited = dict(_entry(), until=NOW + 60.0)
+        self.assertFalse(unsent_pushes.stale(limited, NOW + 59.0))
+        self.assertTrue(unsent_pushes.stale(limited, NOW + 60.0))
+
+    def test_taking_entries_out(self):
+        q = [_entry("a"), dict(_entry("b"), kind="hold"), _entry("c")]
+        kept, removed = unsent_pushes.without(q, lambda item: item.get("kind") == "hold")
+        self.assertEqual([i["key"] for i in kept], ["a", "c"])
+        self.assertEqual([i["key"] for i in removed], ["b"])
+
+
+class TestTheWordsALateMessageGoesWith(unittest.TestCase):
+
+    def _words(self, item, now):
+        title, body = unsent_pushes.words_for(item, now, LONDON, plugin._clock_words)
+        _is_plain(self, title, sentence=False)
+        _is_plain(self, body)
+        return title, body
+
+    def test_on_the_day_it_was_written_it_goes_as_written(self):
+        item = dict(_entry("a", "Booked for tomorrow", "It is tomorrow.",
+                           at=_epoch(2026, 12, 5, 9, 0)),
+                    late_title="Booked for Sunday", late_body="It is on Sunday 6 December.")
+        self.assertEqual(self._words(item, _epoch(2026, 12, 5, 23, 59)),
+                         ("Booked for tomorrow", "It is tomorrow."))
+
+    def test_on_a_later_day_it_goes_in_its_late_words_and_says_when_it_was_written(self):
+        item = dict(_entry("a", "Booked for tomorrow", "It is tomorrow.",
+                           at=_epoch(2026, 12, 5, 23, 30)),
+                    late_title="Booked for Sunday", late_body="It is on Sunday 6 December.")
+        self.assertEqual(self._words(item, _epoch(2026, 12, 6, 7, 0)),
+                         ("Booked for Sunday",
+                          "Written at 11:30pm on Saturday. It is on Sunday 6 December."))
+
+    def test_a_message_with_no_late_words_still_says_when_it_was_written(self):
+        item = _entry("a", "Octopus has paid", "Octopus has credited the account.",
+                      at=_epoch(2026, 12, 5, 12, 0))
+        self.assertEqual(self._words(item, _epoch(2026, 12, 6, 8, 0)),
+                         ("Octopus has paid",
+                          "Written at midday on Saturday. Octopus has credited the account."))
+
+    def test_the_day_is_the_london_day_in_summer_too(self):
+        # 11:30pm BST on Saturday 4 July is 22:30 UTC; half past midnight BST on
+        # Sunday is 23:30 UTC, still Saturday by the UTC calendar.
+        item = _entry("a", "Title", "Body.", at=_epoch(2026, 7, 4, 23, 30))
+        self.assertEqual(self._words(item, _epoch(2026, 7, 4, 23, 45))[1], "Body.")
+        self.assertEqual(self._words(item, _epoch(2026, 7, 5, 0, 30))[1],
+                         "Written at 11:30pm on Saturday. Body.")
+
+    def test_newer_words_are_dated_from_when_they_were_written(self):
+        q = unsent_pushes.add([], "a", "Title", "Old.", "0", _epoch(2026, 12, 4, 20, 0))
+        q = unsent_pushes.add(q, "a", "Title", "New.", "0", _epoch(2026, 12, 5, 10, 0))
+        self.assertEqual(self._words(q[0], _epoch(2026, 12, 5, 11, 0))[1], "New.")
+
+    def test_with_no_time_zone_it_goes_as_written(self):
+        item = _entry("a", "Title", "Body.", at=_epoch(2026, 12, 5, 23, 30))
+        self.assertEqual(unsent_pushes.words_for(item, _epoch(2026, 12, 6, 7, 0), None,
+                                                 plugin._clock_words), ("Title", "Body."))
+
+
+SATURDAY_NIGHT = fs.local_wall(LONDON, HH.SUNDAY - timedelta(days=1), fs.time(23, 30))
+SUNDAY_7AM     = fs.local_wall(LONDON, HH.SUNDAY, fs.time(7, 0))
+
+
+def _kept(p):
+    return unsent_pushes.clean(p.store.get("unsent_pushes"))
+
+
+class _HappyHourKept(unittest.TestCase):
+    """The Happy Hour harness with a Pushover that does not go until told to."""
+
+    def setUp(self):
+        for cm in (_a_user_key(),):
+            cm.start()
+            self.addCleanup(cm.stop)
+
+    def _plugin(self, pv_kwh=8.0):
+        p = HH._mk(pv_kwh=pv_kwh)
+        p._send_pushover = MagicMock(return_value=False)
+        return p
+
+    def _retry(self, p, when, sends=True):
+        """One retry pass at `when` (a datetime). Returns (the log, what was sent)."""
+        p._send_pushover = MagicMock(return_value=sends)
+        with patch.object(plugin, "log") as logged, _clock_at(when.timestamp()):
+            p._retry_unsent_pushes(when.timestamp())
+        return logged, [c.args[:2] for c in p._send_pushover.call_args_list]
+
+
+class TestABookingNoteThatGoesLate(_HappyHourKept):
+
+    def _booked_on_saturday_night(self):
+        p = self._plugin()
+        data = {"token_balance": 7, "events": HH._slot_events()}
+        with patch.object(plugin, "log"), _clock_at(SATURDAY_NIGHT.timestamp()):
+            p._auto_book_happy_hours(data, SATURDAY_NIGHT)
+        self.assertEqual(p._send_pushover.call_args.args[0],
+                         "Free electricity booked for tomorrow")
+        return p
+
+    def test_what_is_kept_says_what_it_is_and_which_day_it_is_about(self):
+        p = self._booked_on_saturday_night()
+        (item,) = _kept(p)
+        self.assertEqual(item["key"], f"happyhour:booked:{HH.SUNDAY}:EVENT_13,EVENT_14")
+        self.assertEqual((item["kind"], item["day"]), ("booked", str(HH.SUNDAY)))
+        self.assertEqual(item["at"], SATURDAY_NIGHT.timestamp())
+        self.assertEqual(item["until"],
+                         fs.local_wall(LONDON, HH.SUNDAY, fs.time(15, 0)).timestamp())
+
+    def test_sent_the_same_night_it_still_says_tomorrow(self):
+        p = self._booked_on_saturday_night()
+        _logged, sent = self._retry(p, SATURDAY_NIGHT + timedelta(minutes=20))
+        self.assertEqual(sent[0][0], "Free electricity booked for tomorrow")
+        self.assertIn("booked for tomorrow, from 1pm to 3pm.", sent[0][1])
+        self.assertNotIn("Written at", sent[0][1])
+        self.assertEqual(_kept(p), [])
+
+    def test_sent_on_the_day_itself_it_names_the_day_and_says_when_it_was_written(self):
+        p = self._booked_on_saturday_night()
+        _logged, sent = self._retry(p, SUNDAY_7AM)
+        ((title, body),) = sent
+        self.assertEqual(title, "Free electricity booked for Sunday")
+        self.assertTrue(body.startswith(
+            "Written at 11:30pm on Saturday. Two free hours are booked for Sunday 27 "
+            "September, from 1pm to 3pm."), body)
+        self.assertNotIn("tomorrow", title + body)
+        self.assertNotIn("today", title + body)
+        _is_plain(self, title, sentence=False)
+        _is_plain(self, body)
+        self.assertEqual(_kept(p), [])
+
+    def test_once_the_free_hours_are_over_it_is_dropped_with_one_line_and_not_sent(self):
+        p = self._booked_on_saturday_night()
+        after = fs.local_wall(LONDON, HH.SUNDAY, fs.time(15, 0))
+        logged, sent = self._retry(p, after)
+        self.assertEqual(sent, [])
+        self.assertEqual(_kept(p), [])
+        said = _lines(logged, "is not sent late")
+        self.assertEqual(len(said), 1)
+        self.assertIn("the free hours it is about are over", said[0])
+        self.assertEqual(logged.call_args_list[0].kwargs.get("level"), None)   # INFO
+        _is_plain(self, said[0])
+        p._save_accumulators.assert_called()
+
+
+class TestAHoldNoteThatGoesLate(_HappyHourKept):
+
+    def _held(self, when=SATURDAY_NIGHT):
+        p = self._plugin(pv_kwh=40.0)
+        data = {"token_balance": 7, "events": HH._slot_events()}
+        with patch.object(plugin, "log"), _clock_at(when.timestamp()):
+            p._auto_book_happy_hours(data, when)
+        return p, data
+
+    def test_it_is_kept_as_a_hold_note_for_its_day(self):
+        p, _data = self._held()
+        (item,) = _kept(p)
+        self.assertEqual((item["kind"], item["day"]), ("hold", str(HH.SUNDAY)))
+        self.assertEqual(item["until"],
+                         fs.local_wall(LONDON, HH.SUNDAY, fs.time(0, 0)).timestamp())
+        self.assertEqual(item["title"], "Keeping your free hours for a duller day than tomorrow")
+        self.assertEqual(item["late_title"],
+                         "Keeping your free hours for a duller day than Sunday")
+        self.assertIn("opened bookings for Sunday 27 September.", item["late_body"])
+
+    def test_it_is_dropped_once_the_day_it_is_about_has_begun(self):
+        p, _data = self._held()
+        logged, sent = self._retry(p, fs.local_wall(LONDON, HH.SUNDAY, fs.time(0, 30)))
+        self.assertEqual(sent, [])
+        self.assertEqual(_kept(p), [])
+        said = _lines(logged, "is not sent late")
+        self.assertEqual(len(said), 1)
+        self.assertIn("the day it is about has begun", said[0])
+        _is_plain(self, said[0])
+
+    def test_written_two_days_ahead_and_sent_the_day_before_it_names_the_day(self):
+        friday = fs.local_wall(LONDON, HH.SUNDAY - timedelta(days=2), fs.time(23, 30))
+        p, _data = self._held(friday)
+        self.assertIn("Sunday", _kept(p)[0]["title"])
+        _logged, sent = self._retry(p, friday + timedelta(hours=9))
+        ((title, body),) = sent
+        self.assertEqual(title, "Keeping your free hours for a duller day than Sunday")
+        self.assertTrue(body.startswith("Written at 11:30pm on Friday. Octopus have "
+                                        "opened bookings for Sunday 27 September."), body)
+
+    def test_a_booking_for_that_day_takes_the_kept_hold_note_away(self):
+        p, data = self._held()
+        p.latest_forecast_data["_hourly_p50_ahead"] = HH._buckets(HH.SUNDAY, 8.0)
+        later = SATURDAY_NIGHT + timedelta(minutes=20)
+        with patch.object(plugin, "log") as logged, _clock_at(later.timestamp()):
+            p._auto_book_happy_hours(data, later)
+        self.assertEqual([i["kind"] for i in _kept(p)], ["booked"])
+        said = _lines(logged, "is not sent late")
+        self.assertEqual(len(said), 1)
+        self.assertIn("the plan for that day has changed", said[0])
+        _is_plain(self, said[0])
+
+
+class TestAReminderAndAResultThatGoLate(_HappyHourKept):
+
+    def _reminded(self):
+        p = self._plugin()
+        data = {"events": HH._slot_events(joined=(13, 14))}
+        eight = fs.local_wall(LONDON, HH.SUNDAY, fs.time(8, 30))
+        with patch.object(plugin, "log"), _clock_at(eight.timestamp()):
+            p._happy_hour_morning_note(data, eight)
+        return p
+
+    def test_a_reminder_sent_later_the_same_morning_goes_as_written(self):
+        p = self._reminded()
+        (item,) = _kept(p)
+        self.assertEqual((item["kind"], item["day"]), ("reminder", str(HH.SUNDAY)))
+        _logged, sent = self._retry(p, fs.local_wall(LONDON, HH.SUNDAY, fs.time(11, 0)))
+        self.assertEqual(sent[0][0], "Free electricity from 1pm to 3pm today")
+        self.assertNotIn("Written at", sent[0][1])
+
+    def test_a_reminder_is_dropped_once_the_hours_are_over(self):
+        p = self._reminded()
+        logged, sent = self._retry(p, fs.local_wall(LONDON, HH.SUNDAY, fs.time(15, 0)))
+        self.assertEqual(sent, [])
+        self.assertEqual(_kept(p), [])
+        self.assertEqual(len(_lines(logged, "the free hours it is about are over")), 1)
+
+    def test_a_result_note_sent_the_next_day_says_when_it_was_written(self):
+        p = self._plugin()
+        one = fs.local_wall(LONDON, HH.SUNDAY, fs.time(13, 0))
+        after = one + timedelta(hours=1, minutes=5)
+        with patch.object(plugin, "log"), _clock_at(after.timestamp()):
+            p._note_happy_hour_span({"start": one.isoformat(),
+                                     "end": (one + timedelta(hours=1)).isoformat()})
+            p._happy_hour_result_note(9.5, now_utc=after)
+        (item,) = _kept(p)
+        self.assertEqual((item["kind"], item["day"]), ("result", str(HH.SUNDAY)))
+        self.assertNotIn("until", item)
+        _logged, sent = self._retry(p, after + timedelta(hours=18))
+        ((title, body),) = sent
+        self.assertEqual(title, item["title"])
+        self.assertTrue(body.startswith("Written at 2:05pm on Sunday. The free electricity "
+                                        "from 1pm to 2pm is over."), body)
+
+
+# ================================================================
+# Audit of batch D, point 3 - a kept credit note is keyed on its day and its kind
+# ================================================================
+
+def _two_claims(credits):
+    """Two Sundays of free hours, both measured, and the account's credits."""
+    p = FH._plugin()
+    this_week = FH._events(ended_hours_ago=30)
+    last_week = [dict(e, id=str(int(e["id"]) + 100),
+                      start_at=e["start_at"] - timedelta(days=7),
+                      end_at=e["end_at"] - timedelta(days=7)) for e in this_week]
+    p._record_free_hour_claims(last_week + this_week)
+    p.octopus = MagicMock()
+    p.octopus.get_import_kwh_between.return_value = 16.0
+    p.octopus.get_account_credits.return_value = credits
+    return p
+
+
+def _credit(cid, amount_p=779):
+    return {"id": cid, "posted": datetime.now(UTC).strftime("%Y-%m-%d"), "amount_p": amount_p,
+            "title": "Free Electricity Reward", "reason": "FREE_ELECTRICITY_REWARD",
+            "reversed": False}
+
+
+class TestKeptCreditNotesDoNotReplaceEachOther(unittest.TestCase):
+
+    def test_the_notes_carry_their_day_and_their_kind(self):
+        p = _two_claims([_credit("c1"), _credit("c2")])
+        with p._free_hour_lock:
+            ledger = p._load_free_hour_ledger()
+        for hours in ledger["claims"].values():
+            for hid in hours["hours"]:
+                free_hour_credits.set_meter_kwh(ledger, hid, 16.0)
+        free_hour_credits.assign_credits(ledger, [_credit("c1"), _credit("c2")],
+                                         now=datetime.now(UTC))
+        notes = free_hour_credits.notifications(ledger, datetime.now(UTC))
+        self.assertEqual(sorted(n["day"] for n in notes), sorted(ledger["claims"]))
+        self.assertEqual({n["kind"] for n in notes}, {"paid"})
+        self.assertEqual(len({n["title"] for n in notes}), 1)     # the titles repeat
+
+    def test_two_credits_for_different_days_in_one_check_keep_two_entries(self):
+        p = _two_claims([_credit("c1"), _credit("c2")])
+        p._send_pushover = MagicMock(return_value=False)          # Pushover is off
+        with patch.object(plugin, "log"), _a_user_key(), _clock_at(MIDDAY):
+            p._check_free_hour_credits()
+        self.assertEqual(p._send_pushover.call_count, 2)
+        kept = _kept(p)
+        self.assertEqual(len(kept), 2)
+        days = sorted(FH._ledger(p)["claims"])
+        self.assertEqual(sorted(i["key"] for i in kept),
+                         [f"freehour:{day}:paid" for day in days])
+        self.assertEqual(sorted(i["day"] for i in kept), days)
+        self.assertEqual({i["kind"] for i in kept}, {"credit_paid"})
+        self.assertNotEqual(kept[0]["body"], kept[1]["body"])
+        # Both go later, each once.
+        p._send_pushover = MagicMock(return_value=True)
+        with patch.object(plugin, "log"), _a_user_key(), _clock_at(MIDDAY + 1800):
+            p._retry_unsent_pushes(MIDDAY + 1800)
+        self.assertEqual(p._send_pushover.call_count, 2)
+        self.assertEqual(_kept(p), [])
+
+    def test_newer_news_about_a_days_credit_takes_the_older_kept_note_away(self):
+        """Kept: "paid short". Then the rest arrives. The short note is no longer
+        true and must not go after, or instead of, the news that it was paid."""
+        p = FH.TestDailyCheck._ready(None, [_credit("c1", 500)])
+        p._send_pushover = MagicMock(return_value=False)
+        with patch.object(plugin, "log"), _a_user_key(), _clock_at(MIDDAY):
+            p._check_free_hour_credits()
+        (short,) = _kept(p)
+        self.assertTrue(short["key"].endswith(":short"), short["key"])
+        p.octopus.get_account_credits.return_value = [_credit("c1", 500), _credit("c2", 280)]
+        with patch.object(plugin, "log") as logged, _a_user_key(), _clock_at(MIDDAY + 60):
+            p._check_free_hour_credits()
+        kept = _kept(p)
+        self.assertEqual([i["key"].rsplit(":", 1)[1] for i in kept], ["paid"])
+        said = _lines(logged, "is not sent late")
+        self.assertEqual(len(said), 1)
+        self.assertIn("newer news about that day's credit", said[0])
+        _is_plain(self, said[0])
+
+
+# ================================================================
+# Audit of batch D, lesser points - the retry pass and a missing user key
+# ================================================================
+
+class TestTheRetryStopsAtTheFirstFailure(unittest.TestCase):
+
+    def test_a_pushover_that_is_off_is_asked_once_a_pass_not_once_a_message(self):
+        queue = [_entry(f"k{n}", f"Title {n}", "Body.") for n in range(6)]
+        owner = _Owner(answers=[False], queue=queue)
+        with patch.object(plugin, "log") as logged:
+            owner._retry_unsent_pushes(NOW + 1800)
+        self.assertEqual(len(owner.sent), 1)                     # one attempt, not six
+        self.assertEqual(owner.store["unsent_pushes"], queue)    # nothing lost, same order
+        said = _lines(logged, "still cannot be sent")
+        self.assertEqual(len(said), 1)
+        self.assertIn("six messages wait", said[0])
+        _is_plain(self, said[0])
+        self.assertEqual(owner.saved, 0)                         # nothing changed
+
+    def test_the_ones_sent_before_the_failure_are_let_go(self):
+        queue = [_entry(f"k{n}", f"Title {n}", "Body.") for n in range(4)]
+        owner = _Owner(answers=[True, True, False], queue=queue)
+        with patch.object(plugin, "log") as logged:
+            owner._retry_unsent_pushes(NOW + 1800)
+        self.assertEqual(len(owner.sent), 3)
+        self.assertEqual([i["key"] for i in owner.store["unsent_pushes"]], ["k2", "k3"])
+        self.assertIn("two messages wait", _lines(logged, "still cannot be sent")[0])
+
+    def test_one_left_is_said_in_the_singular(self):
+        owner = _Owner(answers=[False], queue=[_entry("a")])
+        with patch.object(plugin, "log") as logged:
+            owner._retry_unsent_pushes(NOW + 1800)
+        self.assertIn("so one message waits for the next try", _lines(logged, "still")[0])
+
+    def test_quiet_hours_are_not_a_failure_and_do_not_stop_the_pass(self):
+        owner = _Owner(quiet=True, queue=[_entry("a", "Ordinary", "One."),
+                                          _entry("b", "Urgent", "Two.", "1"),
+                                          _entry("c", "Also urgent", "Three.", "2")])
+        with patch.object(plugin, "log") as logged:
+            owner._retry_unsent_pushes(NOW + 1800)
+        self.assertEqual([t for t, _b, _p in owner.sent], ["Urgent", "Also urgent"])
+        self.assertEqual(logged.call_count, 0)
+
+
+class _OwnerWithPrefs(_Owner):
+    """An owner whose preferences can be read, so a missing key is known."""
+
+    def __init__(self, user="", **kw):
+        super().__init__(**kw)
+        self.pluginPrefs = {"pushoverUserToken": user}
+
+
+class TestNoUserKeyMeansNothingIsKept(unittest.TestCase):
+
+    def test_a_once_only_note_is_not_kept_and_one_line_says_so(self):
+        owner = _OwnerWithPrefs(answers=[False, False])
+        with patch.object(plugin, "log") as logged, _a_user_key(""):
+            self.assertIs(plugin._push_or_keep(owner, "a", "First", "One."), False)
+            self.assertIs(plugin._push_or_keep(owner, "b", "Second", "Two."), False)
+        self.assertEqual(owner.store["unsent_pushes"], [])
+        self.assertEqual(owner.saved, 0)
+        self.assertEqual(_lines(logged, "did not go"), [])
+        said = _lines(logged, "No Pushover user key is set")
+        self.assertEqual(len(said), 1)                           # once, not per message
+        self.assertEqual(logged.call_args_list[0].kwargs.get("level"), None)
+        _is_plain(self, said[0])
+
+    def test_a_key_in_the_settings_or_in_the_secrets_file_keeps_it(self):
+        for user, secret in (("u-prefs", ""), ("", "u-secret")):
+            with self.subTest(user=user, secret=secret):
+                owner = _OwnerWithPrefs(user=user, answers=[False])
+                with patch.object(plugin, "log"), _a_user_key(secret):
+                    plugin._push_or_keep(owner, "a", "First", "One.")
+                self.assertEqual(len(owner.store["unsent_pushes"]), 1)
+
+    def test_an_owner_whose_settings_cannot_be_read_is_not_taken_to_have_no_key(self):
+        owner = _Owner(answers=[False])
+        with patch.object(plugin, "log"), _a_user_key(""):
+            plugin._push_or_keep(owner, "a", "First", "One.")
+        self.assertEqual(len(owner.store["unsent_pushes"]), 1)
+
+    def test_a_list_kept_before_the_key_was_removed_is_let_go_with_no_warning(self):
+        old = _entry("a", at=NOW - unsent_pushes.KEEP_FOR_S)      # a day old as well
+        owner = _OwnerWithPrefs(queue=[old, _entry("b")])
+        with patch.object(plugin, "log") as logged, _a_user_key(""):
+            owner._retry_unsent_pushes(NOW + 1800)
+            owner._retry_unsent_pushes(NOW + 3600)
+        self.assertEqual(owner.sent, [])
+        self.assertEqual(owner.store["unsent_pushes"], [])
+        self.assertEqual(owner.saved, 1)
+        self.assertEqual(_lines(logged, "", level="WARNING"), [])
+        said = _lines(logged, "No Pushover user key is set")
+        self.assertEqual(len(said), 1)
+        self.assertIn("two kept messages cannot be sent and have been let go", said[0])
+        _is_plain(self, said[0])
+
+
+# ================================================================
+# Audit of batch D, lesser points - the storm "feed lost" message, and hazard words
+# ================================================================
+
+FEED_LOST = "Storm feed lost: the battery reserve is released"
+
+
+class TestAFeedLostMessageThatDidNotGoIsTriedAgain(unittest.TestCase):
+
+    def _apply(self, stub, level, reason="feed unreachable"):
+        with patch.object(plugin, "log") as logged:
+            plugin.Plugin._apply_storm_result(stub, level, reason)
+        return logged
+
+    def _lost(self, answers):
+        return _StormStub({"storm_level": "amber", "storm_alerted_level": "amber",
+                           "storm_poll_failures": plugin.STORM_POLL_FAIL_LIMIT - 1},
+                          answers=answers)
+
+    def test_it_is_tried_again_at_each_poll_until_it_goes(self):
+        stub = self._lost([False, False, True])
+        self._apply(stub, None)
+        self.assertEqual(stub.store["storm_level"], "none")       # released anyway
+        self.assertEqual(stub.store["storm_alerted_level"], "amber")
+        self._apply(stub, None)
+        self._apply(stub, None)
+        self.assertEqual([t for t, _b, _p in stub.sent], [FEED_LOST] * 3)
+        self.assertEqual(stub.store["storm_alerted_level"], "none")
+        self.assertEqual(stub.saved, 2)          # once when it was owed, once when it went
+        self._apply(stub, None)                                   # told: no fourth
+        self.assertEqual(len(stub.sent), 3)
+        for _title, body, _priority in stub.sent:
+            self.assertIn("kept for the amber warning has been released", body)
+            _is_plain(self, body)
+
+    def test_one_that_went_first_time_is_not_sent_again(self):
+        stub = self._lost([True])
+        for _ in range(4):
+            self._apply(stub, None)
+        self.assertEqual(len(stub.sent), 1)
+
+    def test_when_the_feed_comes_back_first_the_all_clear_goes_and_no_feed_lost_after(self):
+        stub = self._lost([False, True])
+        self._apply(stub, None)
+        self._apply(stub, "none", "no warnings")
+        self.assertIn("cleared", stub.sent[-1][0])
+        self.assertEqual(stub.store["storm_alerted_level"], "none")
+        for _ in range(plugin.STORM_POLL_FAIL_LIMIT + 2):         # the feed goes again
+            self._apply(stub, None)
+        self.assertEqual(len(stub.sent), 2)
+
+    def test_an_all_clear_that_is_owed_is_not_turned_into_a_feed_lost_message(self):
+        """The warning ended and its all-clear did not go; then the feed went
+        quiet. No reserve was released for a lost feed, so nothing says one was."""
+        stub = _StormStub({"storm_level": "none", "storm_alerted_level": "amber"})
+        for _ in range(plugin.STORM_POLL_FAIL_LIMIT + 2):
+            self._apply(stub, None)
+        self.assertEqual(stub.sent, [])
+
+    def test_what_is_owed_is_saved_and_read_back(self):
+        """A restart between two polls must not lose the message."""
+        import tempfile
+        import threading
+        stub = self._lost([False])
+        self._apply(stub, None)
+        p = plugin.Plugin.__new__(plugin.Plugin)
+        p.logger, p.pluginPrefs = MagicMock(), {}
+        p.store = {"pv_daily_kwh": 1.0, "grid_import_daily_kwh": 0.0,
+                   "grid_export_daily_kwh": 2.0, "home_daily_kwh": 3.0,
+                   "peak_soc": 90.0, "min_soc": 40.0, "today_date": "2026-12-06",
+                   "pv_lifetime_start_kwh": 100.0, "import_lifetime_start_kwh": 10.0,
+                   "export_lifetime_start_kwh": 20.0}
+        p.store.update(stub.store)
+        p._state_lock = threading.RLock()
+        p._save_home_profile = MagicMock()
+        with tempfile.TemporaryDirectory() as d:
+            p._save_accumulators_locked(os.path.join(d, "accumulators.json"))
+            q = plugin.Plugin.__new__(plugin.Plugin)
+            q.logger, q.pluginPrefs = MagicMock(), {"siteLocationName": "York"}
+            q.store = {}
+            q._get_data_dir = lambda: d
+            with patch.object(plugin, "log"):
+                q._load_accumulators()
+        self.assertEqual(q.store.get("storm_alerted_level"), "amber")
+        # The restarted plugin sends it at its next failed poll, the first of a new count.
+        q._send_pushover = MagicMock(return_value=True)
+        q._save_accumulators = MagicMock()
+        self._apply(q, None)
+        q._send_pushover.assert_called_once()
+        self.assertEqual(q._send_pushover.call_args.args[0], FEED_LOST)
+        self.assertIn("kept for the amber warning", q._send_pushover.call_args.args[1])
+        self.assertEqual(q.store["storm_alerted_level"], "none")
+
+
+class TestHazardWordsAreSaidOnce(unittest.TestCase):
+
+    def test_a_plural_and_its_singular_are_one_hazard(self):
+        words = storm_watch._hazard_words("wind winds gales gale thunderstorms storm storms")
+        self.assertEqual(words, ["wind", "gale", "thunderstorm", "storm"])
+        self.assertEqual(storm_watch._hazard_words("flood flooding rain"), ["flooding", "rain"])
+
+    def test_two_feeds_that_word_it_differently_make_one_hazard_in_the_message(self):
+        reason = _reason(_warning(hazards=("wind",), source="MeteoAlarm"),
+                         _warning(hazards=("winds", "rain"), source="Met Office"))
+        title, body = plugin._storm_alert_text("yellow", reason, "York", WINTER_NOON, 50)
+        self.assertIn("a yellow warning for wind and rain in York", body)
+        self.assertNotIn("winds", title + body)
+        self.assertEqual(title, "Yellow wind and rain warning: battery kept at 50% or more")
+
+
+class TestDurationWords(unittest.TestCase):
+
+    def test_a_length_just_under_two_minutes_is_two_minutes(self):
+        self.assertEqual(plugin._duration_words(119.6), "2 minutes")
+        self.assertEqual(plugin._duration_words(120), "2 minutes")
+        self.assertEqual(plugin._duration_words(119.4), "119 seconds")
+        self.assertEqual(plugin._duration_words(1), "1 second")
+        self.assertEqual(plugin._duration_words(300), "5 minutes")
+
+
+# ================================================================
+# Audit of batch D, lesser points - exportStarted from the two force actions,
+# and the two exportStopped call sites that had no test
+# ================================================================
+
+EXPORT_ACTIONS = (("actionForceExport", {"powerKw": "5"}),
+                  ("actionForceDaytimeExport", {}))
+
+
+class TestAForcedExportFiresExportStarted(unittest.TestCase):
+
+    def test_the_helper_fires_only_for_an_export_that_was_not_already_running(self):
+        owner = MagicMock()
+        plugin._note_export_started(owner, True)
+        owner._trigger_event.assert_not_called()
+        plugin._note_export_started(owner, False)
+        owner._trigger_event.assert_called_once_with("exportStarted")
+        plugin._note_export_started(object(), False)        # no trigger store: no raise
+
+    def test_a_forced_export_that_takes_fires_it_once(self):
+        for name, props in EXPORT_ACTIONS:
+            with self.subTest(action=name):
+                p = _action_plugin(FS._FakeModbus())
+                with patch.object(plugin, "log"):
+                    getattr(p, name)(_action(**props))
+                self.assertTrue(p.store["export_active"])
+                self.assertEqual(len(_fired(p, "exportStarted")), 1)
+                self.assertEqual(_fired(p, "exportStopped"), [])
+
+    def test_forcing_an_export_while_one_runs_fires_nothing_more(self):
+        for name, props in EXPORT_ACTIONS:
+            with self.subTest(action=name):
+                p = _action_plugin(FS._FakeModbus(), export_active=True)
+                with patch.object(plugin, "log"):
+                    getattr(p, name)(_action(**props))
+                self.assertTrue(p.store["export_active"])
+                self.assertEqual(_fired(p, "exportStarted"), [])
+
+    def test_a_forced_export_that_fails_fires_nothing(self):
+        for name, props in EXPORT_ACTIONS:
+            with self.subTest(action=name):
+                p = _action_plugin(_RefusingModbus())
+                with patch.object(plugin, "log"):
+                    getattr(p, name)(_action(**props))
+                self.assertFalse(p.store["export_active"])
+                self.assertEqual(_fired(p, "exportStarted"), [])
+
+    def test_a_started_export_has_a_stop_to_pair_with(self):
+        """Started by a force action, ended by Set Self-Consumption: one of each."""
+        p = _action_plugin(FS._FakeModbus())
+        with patch.object(plugin, "log"):
+            p.actionForceExport(_action(powerKw="5"))
+            p.actionSetSelfConsumption(_action())
+        self.assertEqual(len(_fired(p, "exportStarted")), 1)
+        self.assertEqual(len(_fired(p, "exportStopped")), 1)
+
+
+class TestTheOtherTwoPlacesAnExportIsStopped(unittest.TestCase):
+
+    def _cheap_window_start(self, exporting, takes=True):
+        p = CW._mk(soc=40.8)
+        p.modbus.force_charge.return_value = takes
+        p.store["export_active"] = exporting
+        with patch.object(plugin, "log"), \
+                patch.object(p, "_in_flux_cheap_window", return_value=True):
+            p._act_on_decision(CW._decision(50.0))
+        return p
+
+    def test_a_cheap_window_charge_that_takes_over_from_an_export(self):
+        for exporting in (True, False):
+            with self.subTest(exporting=exporting):
+                p = self._cheap_window_start(exporting)
+                self.assertTrue(p.store["cheap_window_import_active"])
+                self.assertFalse(p.store["export_active"])
+                self.assertEqual(len(_fired(p, "exportStopped")), 1 if exporting else 0)
+
+    def test_a_cheap_window_charge_that_does_not_start_stops_nothing(self):
+        p = self._cheap_window_start(True, takes=False)
+        self.assertFalse(p.store["cheap_window_import_active"])
+        self.assertTrue(p.store["export_active"])
+        self.assertEqual(_fired(p, "exportStopped"), [])
+
+    def test_holding_a_cheap_window_charge_fires_nothing_more(self):
+        p = self._cheap_window_start(True)
+        with patch.object(plugin, "log"), \
+                patch.object(p, "_in_flux_cheap_window", return_value=True):
+            p._act_on_decision(CW._decision(50.0))
+        self.assertEqual(len(_fired(p, "exportStopped")), 1)
+
+    def _restart_after_a_window(self, exporting):
+        p = R11._mk()
+        p.modbus = R11._modbus()
+        p._trigger_event = MagicMock()
+        ended = datetime.now(UTC) - timedelta(minutes=30)
+        p.store.update({"vpp_state": plugin.VPP_ACTIVE, "vpp_active": True,
+                        "export_active": exporting, "vpp_cutoff_raised": True,
+                        "vpp_event": {"start_time": ended - timedelta(hours=1),
+                                      "end_time": ended, "duration_hrs": 1.0}})
+        with patch.object(plugin, "log"), patch.object(plugin, "vpp_log"):
+            p._rehydrate_vpp_state()
+        return p
+
+    def test_a_restart_after_an_axle_window_ended_stops_its_export(self):
+        for exporting in (True, False):
+            with self.subTest(exporting=exporting):
+                p = self._restart_after_a_window(exporting)
+                self.assertEqual(p.store["vpp_state"], plugin.VPP_IDLE)
+                self.assertFalse(p.store["export_active"])
+                p.modbus.set_self_consumption.assert_called_once()
+                self.assertEqual(len(_fired(p, "exportStopped")), 1 if exporting else 0)
+
+
+# ================================================================
+# Audit of batch D, lesser points - a force action that fails part way
+# ================================================================
+
+class _HalfRefusingModbus(_RefusingModbus):
+    """Refuses the three force commands and takes Self Consumption."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.self_consumption_asked = 0
+
+    def set_self_consumption(self):
+        self.self_consumption_asked += 1
+        return True
+
+
+class TestAForceActionThatFailsPartWay(unittest.TestCase):
+    """night_export, daytime_export and force_charge are each several writes. A
+    False from one of them does not say which write failed: Remote EMS may be on,
+    a mode may be set, a limit may be pinned. "Nothing was changed" was a guess."""
+
+    def _run(self, name, props, modbus, **store):
+        p = _action_plugin(modbus, **store)
+        p.store.setdefault("vpp_state", plugin.VPP_IDLE)
+        with patch.object(plugin, "log") as logged:
+            getattr(p, name)(_action(**props))
+        (line,) = _lines(logged, "did not take effect", level="WARNING")
+        _is_plain(self, line)
+        return p, line
+
+    def test_it_does_not_claim_that_nothing_was_changed(self):
+        for name, _said, props in FORCE_ACTIONS:
+            with self.subTest(action=name):
+                _p, line = self._run(name, props, _HalfRefusingModbus())
+                self.assertNotIn("Nothing was changed", line)
+                self.assertIn("some of them may have reached the inverter", line)
+
+    def test_with_nothing_else_running_self_consumption_is_written_and_confirmed(self):
+        for name, _said, props in FORCE_ACTIONS:
+            with self.subTest(action=name):
+                modbus = _HalfRefusingModbus()
+                p, line = self._run(name, props, modbus)
+                self.assertEqual(modbus.self_consumption_asked, 1)
+                self.assertFalse(p.store.get("vpp_handback_pending"))
+                self.assertIn("Self Consumption was written again and the inverter "
+                              "confirmed it", line)
+
+    def test_a_hand_back_that_is_not_confirmed_is_asked_again_every_tick(self):
+        for name, _said, props in FORCE_ACTIONS:
+            with self.subTest(action=name):
+                p, line = self._run(name, props, _RefusingModbus())
+                self.assertTrue(p.store["vpp_handback_pending"])
+                self.assertIn("did not confirm that either", line)
+                self.assertIn("asked again on every tick", line)
+
+    def test_what_was_already_running_is_left_to_its_own_checks(self):
+        """A failed Force Daytime Export while a night export runs: the export is
+        still the plugin's, and writing Self Consumption would stop it."""
+        for flag in ("export_active", "import_active"):
+            with self.subTest(running=flag):
+                modbus = _HalfRefusingModbus()
+                p, line = self._run("actionForceDaytimeExport", {}, modbus, **{flag: True})
+                self.assertEqual(modbus.self_consumption_asked, 0)
+                self.assertTrue(p.store[flag])
+                self.assertFalse(p.store.get("vpp_handback_pending"))
+                self.assertIn("What was running before is still the plugin's to drive", line)
+
+    def test_with_no_connection_it_says_nothing_was_sent(self):
+        for name, _said, props in FORCE_ACTIONS:
+            with self.subTest(action=name):
+                p, line = self._run(name, props, None)
+                self.assertIn("no connection to the inverter", line)
+                self.assertIn("Nothing was sent", line)
+                self.assertFalse(p.store.get("vpp_handback_pending"))
 
 
 if __name__ == "__main__":

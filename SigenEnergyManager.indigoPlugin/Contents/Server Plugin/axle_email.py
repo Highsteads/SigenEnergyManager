@@ -77,7 +77,7 @@ _RE_KWH = re.compile(r"exported[\s*]*(-?[0-9]+(?:\.[0-9]+)?)[\s*]*kWh", re.I)
 # the headline "£3.87" because it carries the rate too, which is what lets us
 # cross-check the two figures against each other.
 _RE_RATE_LINE = re.compile(
-    r"([0-9]+(?:\.[0-9]+)?)\s*kWh\s*@\s*(?:GBP|£)\s*([0-9]+(?:\.[0-9]+)?)\s*/\s*kWh", re.I)
+    r"([0-9]+(?:\.[0-9]+)?)\s*kWh\s*@\s*(?:GBP|\u00a3)\s*([0-9]+(?:\.[0-9]+)?)\s*/\s*kWh", re.I)
 
 # THERE IS DELIBERATELY NO LOOSE "find a pound sign" FALLBACK, and there must
 # never be one. Axle's low-export template ("This is less than we hoped") states
@@ -90,7 +90,7 @@ _RE_RATE_LINE = re.compile(
 # The one permitted fallback is anchored to the phrase "You earned", which
 # appears solely in the success template and solely about this event, so it
 # cannot reach the monthly-guarantee boilerplate.
-_RE_EARNED = re.compile(r"you\s+earned\s*(?:GBP|£)\s*([0-9]+(?:\.[0-9]+)?)", re.I)
+_RE_EARNED = re.compile(r"you\s+earned\s*(?:GBP|\u00a3)\s*([0-9]+(?:\.[0-9]+)?)", re.I)
 
 # "on Sun 16th August" - note there is NO YEAR in the body, which is why the
 # year has to come from the message's own timestamp.
@@ -102,7 +102,7 @@ _RE_DATE = re.compile(
 
 _RE_TAG      = re.compile(r"<[^>]+>")
 _RE_WS       = re.compile(r"\s+")
-_ENTITIES    = {"&pound;": "£", "&#163;": "£", "&#xa3;": "£",
+_ENTITIES    = {"&pound;": "\u00a3", "&#163;": "\u00a3", "&#xa3;": "\u00a3",
                 "&nbsp;": " ", "&#160;": " ", "&amp;": "&", "&#38;": "&",
                 "&rarr;": "->", "&#8594;": "->", "&mdash;": "-", "&ndash;": "-"}
 

@@ -97,8 +97,7 @@ class FluxMixin:
         Household demand is never in this floor: the house must be able to eat
         its own evening (flux_strategy.household_floor_pct).
         """
-        reserve = _as_float(self.pluginPrefs.get("fluxReservePct"),
-                            _flux_strategy.DEFAULT_RESERVE_PCT)
+        reserve = _flux_reserve_pct(self)
         capacity = _as_float(self.pluginPrefs.get("batteryCapacityKwh"), 35.04)
         eff      = max(0.01, _as_float(self.pluginPrefs.get("batteryEfficiency"), 94.0) / 100.0)
         try:
@@ -256,7 +255,7 @@ class FluxMixin:
                 "has been re-bound to the new one and still needs reconciling.")
         except Exception as exc:                       # noqa: BLE001
             log(f"[Flux] Could not re-bind the claim to the new inverter "
-                f"connection ({exc!r}) — dropping the executor so the next tick "
+                f"connection ({exc!r}) - dropping the executor so the next tick "
                 f"rebuilds it from the journal.", level="WARNING")
             self.flux_executor = None
 
@@ -337,7 +336,7 @@ class FluxMixin:
         grid_w = (self.latest_inverter_data or {}).get("gridPowerWatts")
         if grid_w is None:
             return False
-        limit_w = _as_float(self.pluginPrefs.get("maxExportKw"), 4.0) * 1000.0
+        limit_w = _max_export_kw(self) * 1000.0
         return -float(grid_w) >= limit_w * VPP_CARRY_MIN_EXPORT_FRACTION
 
     def _flux_sale_can_carry(self, event):
@@ -467,7 +466,7 @@ class FluxMixin:
             return ()
         out = []
         now = datetime.now(timezone.utc)
-        export_kw = _as_float(self.pluginPrefs.get("maxExportKw"), 4.0)
+        export_kw = _max_export_kw(self)
 
         vpp_state = self.store.get("vpp_state", VPP_IDLE)
         event     = self.store.get("vpp_event") or {}
@@ -791,7 +790,11 @@ class FluxMixin:
             return False
         # 5.130.0: a plan Flux is not yet allowed to apply (the stand-down after an
         # import) does not run the window, so the manager's hold stays until it can.
-        if not (self._flux_owns_control() or self._flux_may_claim()):
+        # The short wait after a fault of the supervisor's own is looked past
+        # (audit of batch D): Flux claims again within the minute, and the
+        # manager's import started in that minute would then keep Flux out.
+        if not (self._flux_owns_control() or self._flux_may_claim()
+                or self._flux_claim_waits_only_on_a_fault()):
             return False
         if self.store.get("flux_refused"):
             return False                  # the executor would not run Flux's plan
@@ -810,15 +813,16 @@ class FluxMixin:
             capacity_kwh          = _as_float(prefs.get("batteryCapacityKwh"), 35.04),
             charge_power_w        = inv_max_w,
             discharge_power_w     = inv_max_w,
-            export_limit_w        = int(_as_float(prefs.get("maxExportKw"), 4.0) * 1000),
+            export_limit_w        = int(_max_export_kw(self) * 1000),
             import_limit_w        = import_limit_w,
             import_limit_verified = _as_bool(prefs.get("fluxSiteImportVerified", False)),
             efficiency            = _as_float(prefs.get("batteryEfficiency"), 94.0) / 100.0,
             wear_p_per_kwh        = self._wear_p_per_kwh(),
-            reserve_pct           = _as_float(prefs.get("fluxReservePct"),
-                                              _flux_strategy.DEFAULT_RESERVE_PCT),
+            reserve_pct           = _flux_reserve_pct(self),
             policy_floor_pct      = self._flux_planner_floor_pct(),
-            max_charge_soc_pct    = _as_float(prefs.get("fluxMaxChargeSocPct"), 100.0),
+            # max_charge_soc_pct is left at FluxSite's own 100. It used to be
+            # read from a "fluxMaxChargeSocPct" setting that no dialog field
+            # ever wrote, so only a hand-edited settings file could move it.
         )
 
     def _flux_inputs(self, observed, observed_at):
@@ -955,7 +959,7 @@ class FluxMixin:
                 discharge_cutoff_pct = round(float(decision.discharge_cutoff_pct), 1),
             )
         except (TypeError, ValueError) as exc:
-            log(f"[Flux] Could not build a target from the decision ({exc}) — "
+            log(f"[Flux] Could not build a target from the decision ({exc}) - "
                 f"standing down this cycle", level="WARNING")
             return None
 
@@ -984,7 +988,7 @@ class FluxMixin:
                     # `quiet` covers only the confirmed hand-back at start-up;
                     # an unconfirmed one always warns, below.
                     if not quiet:
-                        log(f"[Flux] Control handed back — {reason}. The inverter is on the "
+                        log(f"[Flux] Control handed back - {reason}. The inverter is on the "
                             f"baseline the manager expects, with the discharge floor at "
                             f"{self._policy_discharge_floor_pct():.0f}%.")
                 elif preempted:
@@ -993,18 +997,18 @@ class FluxMixin:
                                       communications_ok=bool(self.modbus and self.modbus.connected))
                     log(f"[Flux] Hand-back to the baseline was not confirmed "
                         f"({result}; {ex.last_error or 'no detail'}), so the claim has "
-                        f"been given up outright — {reason} owns the inverter now and "
+                        f"been given up outright - {reason} owns the inverter now and "
                         f"the manager's verify pass will settle the limits.",
                         level="WARNING")
                     result = yielded
                 else:
                     log(f"[Flux] Hand-back is not yet confirmed ({result}; "
-                        f"{ex.last_error or 'no detail'}) — the supervisor keeps the "
+                        f"{ex.last_error or 'no detail'}) - the supervisor keeps the "
                         f"claim and retries.", level="WARNING")
         except self.StopThread:
             raise    # plugin shutdown (self.sleep in a Modbus read): not a fault
         except Exception as exc:                        # noqa: BLE001
-            log(f"[Flux] Hand-back raised {exc!r} — keeping the claim and retrying",
+            log(f"[Flux] Hand-back raised {exc!r} - keeping the claim and retrying",
                 level="ERROR")
             result = "pending"
         self.store["flux_applied_key"] = None
@@ -1038,7 +1042,7 @@ class FluxMixin:
         self._flux_release(f"pre-empted by {reason}", preempted=True)
         if self._flux_owns_control():
             log(f"[Flux] {reason} is taking the inverter, but the Flux claim could "
-                f"not be relinquished ({ex.last_error or 'no detail'}). Proceeding — "
+                f"not be relinquished ({ex.last_error or 'no detail'}). Proceeding - "
                 f"the new owner's own writes stand.", level="WARNING")
             return False
         return True
@@ -1078,15 +1082,40 @@ class FluxMixin:
             return 0.0
         return FLUX_FAULT_BACKOFF_S - since
 
-    def _flux_may_claim(self):
+    def _flux_stand_down_over(self):
         """True when the stand-down has expired and the coast has been clear for
         several consecutive ticks. One clear reading is not evidence."""
-        if self._flux_fault_backoff_left() > 0.0:
-            return False
         since = time.time() - float(self.store.get("flux_preempted_at") or 0.0)
         if since < FLUX_PREEMPT_COOLDOWN_S:
             return False
         return int(self.store.get("flux_clear_ticks") or 0) >= FLUX_RECLAIM_TICKS
+
+    def _flux_may_claim(self):
+        """True when nothing holds Flux back from claiming: no wait after a fault
+        of its own, the stand-down over and the coast clear."""
+        if self._flux_fault_backoff_left() > 0.0:
+            return False
+        return self._flux_stand_down_over()
+
+    def _flux_claim_waits_only_on_a_fault(self):
+        """True while the wait after a fault is the only thing between Flux and its claim.
+
+        Read by _flux_owns_cheap_window alone. Bounded by FLUX_FAULT_GIVE_UP_S,
+        counted from the first fault of a run (flux_fault_since, cleared by a
+        clean step once a whole wait has passed with no new fault), so a
+        supervisor that keeps failing does not keep the window from the
+        manager's fallback. A damaged stamp, or one from the future, keeps
+        nothing.
+        """
+        if self._flux_fault_backoff_left() <= 0.0 or not self._flux_stand_down_over():
+            return False
+        try:
+            since = float(self.store.get("flux_fault_since") or 0.0)
+        except (TypeError, ValueError):
+            return False
+        if since <= 0.0:
+            return False
+        return 0.0 <= time.time() - since < FLUX_FAULT_GIVE_UP_S
 
     # ---- the tick ----------------------------------------------------------
 
@@ -1116,6 +1145,11 @@ class FluxMixin:
                                      what="Recovery while switched off")
             return
         with self._state_lock:
+            # ITS OWN NAME FOR ITS OWN COUNT (audit of batch D). The tick wraps
+            # this method in a stage called "Flux supervisor". Counting the
+            # step's faults under that same name made the stage, which exits
+            # cleanly because the fault is caught here, announce "working
+            # again" on every tick while the step still failed.
             faults = _tick_stages.for_plugin(self)
             try:
                 self._flux_supervisor_step()
@@ -1128,7 +1162,10 @@ class FluxMixin:
                 # _flux_may_claim only, so the hand-back below and every later
                 # one are never delayed by it.
                 self.store["flux_fault_at"] = time.time()
-                unreported = faults.note_failure("Flux supervisor", time.time())
+                # The first fault of a run, for _flux_claim_waits_only_on_a_fault.
+                if not self.store.get("flux_fault_since"):
+                    self.store["flux_fault_since"] = time.time()
+                unreported = faults.note_failure(FLUX_STEP_FAULT_NAME, time.time())
                 if unreported is not None:
                     self.logger.exception(
                         "[Flux] Supervisor raised, so control is handed back and it "
@@ -1147,7 +1184,10 @@ class FluxMixin:
                 except Exception:
                     pass
             else:
-                faults.recovered("Flux supervisor", tag="[Flux]", what="The supervisor")
+                faults.recovered(FLUX_STEP_FAULT_NAME, tag="[Flux]", what="The supervisor")
+                # A whole wait with no new fault ends the run of faults.
+                if self.store.get("flux_fault_since") and self._flux_fault_backoff_left() <= 0.0:
+                    self.store["flux_fault_since"] = 0.0
 
     def _flux_recover_while_disabled(self):
         """Reconcile a claim left behind, without arming any trading.
@@ -1185,7 +1225,7 @@ class FluxMixin:
             if ex is None:
                 return
             log("[Flux] A claim journal was found while the strategy is switched "
-                "off — reconciling the inverter back to the baseline before "
+                "off - reconciling the inverter back to the baseline before "
                 "standing down.", level="WARNING")
         owner = self._flux_other_owner()
         if owner:
@@ -1217,7 +1257,7 @@ class FluxMixin:
             result = "pending"
         self.store["flux_last_result"] = result
         if result != "released":
-            self.store["flux_status"] = "switched off, but the hand-back is not confirmed — retrying"
+            self.store["flux_status"] = "switched off, but the hand-back is not confirmed - retrying"
             return
         self.flux_executor = None
         self.store["flux_status"] = "off"
@@ -1275,7 +1315,7 @@ class FluxMixin:
                 None, datetime.now(timezone.utc),
                 supervisor_owns=True, communications_ok=comms)
             self.store["flux_applied_key"]  = None
-            self.store["flux_status"] = f"standing down — {owner}"
+            self.store["flux_status"] = f"standing down - {owner}"
             return
         self.store["flux_clear_ticks"] = int(self.store.get("flux_clear_ticks") or 0) + 1
 
@@ -1285,7 +1325,7 @@ class FluxMixin:
             # is a hardware timer.
             self.store["flux_last_result"] = ex.step(
                 None, datetime.now(timezone.utc), communications_ok=False)
-            self.store["flux_status"] = "inverter unreachable — claim held, not confirmed"
+            self.store["flux_status"] = "inverter unreachable - claim held, not confirmed"
             return
 
         observation = self._flux_observation()
@@ -1319,7 +1359,7 @@ class FluxMixin:
         signature = _flux_strategy.commitment_signature(inputs.commitments)
         if signature != self.store.get("flux_commitment_signature"):
             if self.store.get("flux_commitment_signature") is not None:
-                log(f"[Flux] Grid-event commitments changed — re-planning. "
+                log(f"[Flux] Grid-event commitments changed - re-planning. "
                     f"{len(inputs.commitments)} now stand.")
             self.store["flux_commitment_signature"] = signature
             self.store["flux_applied_key"] = None

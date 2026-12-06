@@ -903,14 +903,14 @@ class Economics:
             return
         has_gas_meter = bool(self.octopus.gas_mprn and self.octopus.gas_serial)
         if not fin or not fin.get("elec") or (has_gas_meter and not fin.get("gas")):
-            self.logger.debug("[CostSettle] No ledger rates yet — skipping this cycle")
+            self.logger.debug("[CostSettle] No ledger rates yet - skipping this cycle")
             return
         elec_standing_p = fin["elec"].get("standing_p")
         gas_unit_p      = (fin.get("gas") or {}).get("unit_p")     if has_gas_meter else 0.0
         gas_standing_p  = (fin.get("gas") or {}).get("standing_p") if has_gas_meter else 0.0
         # Electricity rates are always required; gas rates only when a gas meter exists.
         if elec_standing_p is None or (has_gas_meter and None in (gas_unit_p, gas_standing_p)):
-            self.logger.debug("[CostSettle] Ledger missing standing/gas rates — skipping")
+            self.logger.debug("[CostSettle] Ledger missing standing/gas rates - skipping")
             return
         ledger = {
             "elec_standing_p": elec_standing_p,
@@ -958,7 +958,7 @@ class Economics:
             if imp is None:
                 # The fetch itself failed. "No readings yet" is a dict with kwh
                 # None, handled below; None means Octopus did not answer.
-                self.logger.debug(f"[CostSettle] import fetch failed for {date_str} — "
+                self.logger.debug(f"[CostSettle] import fetch failed for {date_str} - "
                                   f"leaving the other days for the next cycle")
                 break
             asked[date_str] = self._settle_cycle
@@ -1001,7 +1001,7 @@ class Economics:
                     self.logger.debug(f"[CostSettle] consumption fetch error {date_str}: {exc}")
                     gas = None
                 if gas is None:
-                    self.logger.debug(f"[CostSettle] gas fetch failed for {date_str} — "
+                    self.logger.debug(f"[CostSettle] gas fetch failed for {date_str} - "
                                       f"leaving the other days for the next cycle")
                     del asked[date_str]                        # not answered: first again next time
                     break
@@ -1010,7 +1010,7 @@ class Economics:
                 if not gas.get("complete", False):
                     self.logger.debug(
                         f"[CostSettle] gas for {date_str} only partially settled "
-                        f"({gas.get('slots', 0)} slot(s), coverage short of day end) — waiting")
+                        f"({gas.get('slots', 0)} slot(s), coverage short of day end) - waiting")
                     continue
                 try:
                     gas_kwh = float(gas["kwh"])

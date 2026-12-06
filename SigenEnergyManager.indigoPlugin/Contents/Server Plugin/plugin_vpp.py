@@ -76,7 +76,7 @@ class VppMixin:
             return
         if self.modbus.set_self_consumption():
             self.store["vpp_handback_pending"] = False
-            vpp_log("[VPP] Hand-back to Self Consumption confirmed on retry — "
+            vpp_log("[VPP] Hand-back to Self Consumption confirmed on retry - "
                 "inverter is back on the safe baseline.")
             self._settle_handback_floors()
 
@@ -135,7 +135,7 @@ class VppMixin:
         vpp_state = self.store.get("vpp_state", VPP_IDLE)
         vpp_event = self.store.get("vpp_event") or {}
         if vpp_state in (VPP_ANNOUNCED, VPP_PRE_CHARGING) and vpp_event:
-            max_export_kw = _as_float(self.pluginPrefs.get("maxExportKw"), 4.0)
+            max_export_kw = _max_export_kw(self)
             duration_hrs  = vpp_event.get("duration_hrs", 1.0)
             return max_export_kw * duration_hrs / VPP_DISCHARGE_EFFICIENCY
         return 0.0
@@ -160,7 +160,7 @@ class VppMixin:
         if start is None or end is None:
             return (0.0, 0.0)
 
-        max_export_kw = _as_float(self.pluginPrefs.get("maxExportKw"), 4.0)
+        max_export_kw = _max_export_kw(self)
 
         now_local   = _london_now()
         start_local = _to_london(start)   # naive values are returned unchanged
@@ -267,7 +267,7 @@ class VppMixin:
         if actual_mode is not None and actual_mode != expected_mode:
             log(
                 f"[Verify] VPP export mode drift: inverter={mode_names.get(actual_mode, actual_mode)} "
-                f"expected={mode_names.get(expected_mode, expected_mode)} — re-asserting",
+                f"expected={mode_names.get(expected_mode, expected_mode)} - re-asserting",
                 level="WARNING",
             )
             self.modbus.set_remote_ems_mode(expected_mode)
@@ -293,7 +293,7 @@ class VppMixin:
                 if actual_cap_w is not None and abs(actual_cap_w - expected_cap_w) > 300:
                     log(
                         f"[Verify] VPP bank charge-cap drift: inverter={actual_cap_w}W "
-                        f"expected={expected_cap_w}W — re-asserting (export would "
+                        f"expected={expected_cap_w}W - re-asserting (export would "
                         f"otherwise be banked instead of sold)",
                         level="WARNING",
                     )
@@ -322,7 +322,7 @@ class VppMixin:
             if actual_dis_w is not None and abs(actual_dis_w - inv_max_w) > 200:
                 log(
                     f"[Verify] VPP discharge-limit drift: inverter={actual_dis_w}W "
-                    f"expected={inv_max_w}W — re-asserting (a low cap throttles "
+                    f"expected={inv_max_w}W - re-asserting (a low cap throttles "
                     f"the paid export)",
                     level="WARNING",
                 )
@@ -332,9 +332,9 @@ class VppMixin:
                 if actual_chg_w is not None and actual_chg_w > 300:
                     log(
                         f"[Verify] VPP daytime-discharge charge cap drift: "
-                        f"inverter={actual_chg_w}W expected=0W — re-asserting "
+                        f"inverter={actual_chg_w}W expected=0W - re-asserting "
                         f"(open charge limit in 0x05 banks PV instead of "
-                        f"exporting it — the v5.29.0 failure)",
+                        f"exporting it - the v5.29.0 failure)",
                         level="WARNING",
                     )
                     self.modbus.set_charge_limit(0, quiet=True)
@@ -1073,7 +1073,7 @@ class VppMixin:
             if now < deadline:
                 return
             overshoot = (now - end_time).total_seconds() / 60.0
-            vpp_log(f"[VPP] BACKSTOP — window ended {_local_time(end_time)} but the export "
+            vpp_log(f"[VPP] BACKSTOP - window ended {_local_time(end_time)} but the export "
                 f"is still running {overshoot:.0f} min later. The Axle poll has not "
                 f"closed it, so the manager is force-ending it now. Check why "
                 f"_poll_vpp stopped advancing the state machine.", level="WARNING")
@@ -1110,7 +1110,7 @@ class VppMixin:
                     self.store["vpp_direction_warned"] = start_key
                     vpp_log(f"[VPP] Axle announced a '{direction}' event "
                         f"({_local_time(event['start_time'])}-"
-                        f"{_local_time(event['end_time'])}) — this plugin only "
+                        f"{_local_time(event['end_time'])}) - this plugin only "
                         f"self-drives EXPORT windows, so it will NOT be driven. "
                         f"If Axle have started sending import events, that needs "
                         f"building, not assuming.", level="WARNING")
@@ -1134,7 +1134,7 @@ class VppMixin:
 
             elif current_state != VPP_IDLE:
                 # Event cancelled / disappeared before the window opened — stand down.
-                vpp_log("[VPP] Event cancelled/disappeared before its window opened — "
+                vpp_log("[VPP] Event cancelled/disappeared before its window opened - "
                         "standing down")
                 self._restore_discharge_cutoff()
                 # 5.142.0: no mode write and export_active left alone. Since
@@ -1195,7 +1195,7 @@ class VppMixin:
             mins_late = int(-hours_to_start * 60)
             vpp_log(
                 f"[VPP] Late detection: event already active {_local_time(start_time)} - "
-                f"{_local_time(end_time)} {_zone_name(end_time)} (Axle published {mins_late} min late) — "
+                f"{_local_time(end_time)} {_zone_name(end_time)} (Axle published {mins_late} min late) - "
                 f"entering ACTIVE"
             )
             self.store["vpp_event"] = event
@@ -1221,7 +1221,7 @@ class VppMixin:
             # Single T-10min warning instead of the old minute-by-minute spam.
             # Fires once when we cross 10 min; latched via vpp_10min_warning_sent.
             if hours_to_start <= 10.0 / 60.0 and not self.store.get("vpp_10min_warning_sent"):
-                vpp_log(f"[VPP] Event in 10 minutes — Axle handover at T-5min, "
+                vpp_log(f"[VPP] Event in 10 minutes - Axle handover at T-5min, "
                     f"event window {_local_time(start_time)}-{_local_time(end_time)}")
                 self.store["vpp_10min_warning_sent"] = True
             # Existing pre-charge trigger at T-30min (unchanged)
@@ -1248,10 +1248,10 @@ class VppMixin:
                 self.store["vpp_active"] = True
                 self._trigger_event("vppStarted")
                 if self.store["vpp_flux_carries"]:
-                    vpp_log("[VPP] T-2min — the Flux sale is already at the export cap, "
+                    vpp_log("[VPP] T-2min - the Flux sale is already at the export cap, "
                         "so it carries the window and nothing changes on the inverter.")
                 else:
-                    vpp_log("[VPP] T-2min — self-driving export for the window "
+                    vpp_log("[VPP] T-2min - self-driving export for the window "
                         "(ignoring Axle dispatch; meter-settled).")
 
         elif current_state == VPP_ACTIVE:
@@ -1509,7 +1509,7 @@ class VppMixin:
             # Never silent: a file holding another window's readings means
             # something upstream filed them wrongly, and that is worth knowing.
             vpp_log(f"[VPP] Ignored {foreign} snapshot(s) in {os.path.basename(path)} "
-                f"that fall outside this event's window — they belong to a "
+                f"that fall outside this event's window - they belong to a "
                 f"different event and would have skewed the summary.",
                 level="WARNING")
 
@@ -1809,7 +1809,7 @@ class VppMixin:
             f"{window_str} window, driver {driver_str}, "
             f"EMS modes: {ems_modes_str}. Log: {path}")
         if external_seen:
-            vpp_log("[VPP] External control was detected during the window — the mode "
+            vpp_log("[VPP] External control was detected during the window - the mode "
                 "register held a value the plugin did not write. Check the JSONL "
                 "snapshots for when it changed.", level="WARNING")
 
@@ -1853,7 +1853,7 @@ class VppMixin:
         cap_kwh         = _as_float(self.pluginPrefs.get("batteryCapacityKwh"), BATTERY_CAPACITY_KWH)
         if cap_kwh <= 0:
             cap_kwh = BATTERY_CAPACITY_KWH   # guard the (required_kwh / cap_kwh) divisions below
-        max_export_kw   = _as_float(self.pluginPrefs.get("maxExportKw"), 4.0)
+        max_export_kw   = _max_export_kw(self)
         dawn_target_pct = self._dawn_target_pct()
 
         # For daytime events solar will recharge during/after the event, so we
@@ -1919,7 +1919,7 @@ class VppMixin:
             elif is_daytime:
                 vpp_log(
                     f"[VPP] SOC sufficient ({current_soc:.0f}%, {current_kwh:.1f} kWh) for "
-                    f"{duration_hrs:.1f}h export ({export_kwh:.1f} kWh) — daytime, solar will recharge"
+                    f"{duration_hrs:.1f}h export ({export_kwh:.1f} kWh) - daytime, solar will recharge"
                 )
             else:
                 vpp_log(
@@ -1930,7 +1930,7 @@ class VppMixin:
         else:
             shortfall = required_kwh - current_kwh
             vpp_log(
-                f"[VPP] SOC low ({current_soc:.0f}%, shortfall {shortfall:.1f} kWh) — "
+                f"[VPP] SOC low ({current_soc:.0f}%, shortfall {shortfall:.1f} kWh) - "
                 f"proceeding without grid import; Axle will assess at dispatch time",
                 level="WARNING",
             )
@@ -2002,10 +2002,10 @@ class VppMixin:
 
         if is_daytime:
             floor_pct = health_floor
-            reason    = "daytime event — solar will recharge"
+            reason    = "daytime event - solar will recharge"
         else:
             floor_pct = dawn_target_pct
-            reason    = "night event — protecting dawn floor"
+            reason    = "night event - protecting dawn floor"
 
         # Never below the absolute cutoff. The Flux reserve and every OTHER
         # commitment go on the backup reserve instead, computed with this event
@@ -2099,7 +2099,7 @@ class VppMixin:
                 if self.modbus.connected:
                     released = bool(self.modbus.set_self_consumption())
         if not released:
-            vpp_log("[VPP] Hand-back to Self Consumption NOT confirmed at window end — "
+            vpp_log("[VPP] Hand-back to Self Consumption NOT confirmed at window end - "
                 "the inverter may still be exporting. Re-asserting every tick until "
                 "it lands.", level="WARNING")
         self.store["vpp_handback_pending"] = not released
@@ -2253,7 +2253,7 @@ class VppMixin:
             # restart) — reset it to the health floor and drop back to Self
             # Consumption so the manager evaluates cleanly.
             vpp_log(f"[VPP] Persisted window ended during downtime "
-                f"(ended {_local_time(event.get('end_time'))}) — cleaning up")
+                f"(ended {_local_time(event.get('end_time'))}) - cleaning up")
             try:
                 if self.modbus:
                     self.modbus.set_self_consumption()
@@ -2279,7 +2279,7 @@ class VppMixin:
         self.store["vpp_active"] = (state == VPP_ACTIVE)
         if self.store.get("vpp_cutoff_raised"):
             self.store["raised_floor_unconfirmed"] = True
-        vpp_log(f"[VPP] Resuming persisted '{state}' window after restart — "
+        vpp_log(f"[VPP] Resuming persisted '{state}' window after restart - "
             f"{_local_time(event.get('start_time'))}-{_local_time(event.get('end_time'))} "
             f"(Axle API not required; cutoff-raised="
             f"{self.store.get('vpp_cutoff_raised', False)})")
@@ -2328,7 +2328,7 @@ class VppMixin:
             return ("sun" if pv_w is not None and pv_w > self.EXPORT_DAYLIGHT_PV_W
                     else "dark")
         except Exception as exc:
-            self.logger.debug(f"[VPP] Daylight check failed ({exc}) — assuming daylight")
+            self.logger.debug(f"[VPP] Daylight check failed ({exc}) - assuming daylight")
             return "assumed"
 
     def _drive_vpp_export(self, now_utc=None):
@@ -2366,7 +2366,7 @@ class VppMixin:
 
         first      = not self.store.get("export_active")
         inv_max_w  = int(_as_float(self.pluginPrefs.get("inverterMaxKw"), 10.0) * 1000)
-        target_w   = int(_as_float(self.pluginPrefs.get("maxExportKw"), 4.0) * 1000)
+        target_w   = int(_max_export_kw(self) * 1000)
         daytime    = self._export_is_daylight(now_utc)
 
         def assumed():
@@ -2415,7 +2415,7 @@ class VppMixin:
                 if ok:
                     self.store["vpp_export_mode"]       = 0x02
                     self.store["vpp_bank_charge_cap_w"] = -1   # force the cap write below
-                    vpp_log(f"[VPP] Bank-surplus export — PV {pv_w}W, home {home_w}W, surplus "
+                    vpp_log(f"[VPP] Bank-surplus export - PV {pv_w}W, home {home_w}W, surplus "
                         f"{surplus_w}W >= target {target_w}W: mode 0x02, charge cap "
                         f"{charge_cap_w}W (export {target_w}W from PV, bank the rest).")
             prev_cap = self.store.get("vpp_bank_charge_cap_w", -1)
@@ -2435,7 +2435,7 @@ class VppMixin:
                 if ok:
                     self.store["vpp_export_mode"]       = mode
                     self.store["vpp_bank_charge_cap_w"] = -1
-                    vpp_log(f"[VPP] Discharge export — PV {pv_w}W, home {home_w}W, surplus "
+                    vpp_log(f"[VPP] Discharge export - PV {pv_w}W, home {home_w}W, surplus "
                         f"{surplus_w}W < target {target_w}W: mode "
                         f"{'0x05 PV-first' if daytime else '0x06 ESS-first'}, battery tops "
                         f"the export up to {target_w}W."
@@ -2468,7 +2468,7 @@ class VppMixin:
 
         if not ok:
             self.store["vpp_export_submode"] = None
-            vpp_log(f"[VPP] The {sub} export write was NOT confirmed by the inverter — "
+            vpp_log(f"[VPP] The {sub} export write was NOT confirmed by the inverter - "
                     f"retrying on the next tick", level="WARNING")
             return
         self.store["vpp_export_submode"] = sub
@@ -2581,7 +2581,7 @@ class VppMixin:
             _vpp_ledger.save_ledger(path, ledger)
             self._vpp_ledger_cache = None
             vpp_log(f"[VPP] Ledger: recorded {round(float(export_kwh), 2)} kWh for "
-                f"{_local_time(start, '%d/%m %H:%M')} (our figure — Axle settles later)")
+                f"{_local_time(start, '%d/%m %H:%M')} (our figure - Axle settles later)")
         except Exception as exc:
             vpp_log(f"[VPP] Could not record event in ledger: {exc}", level="WARNING")
 
@@ -2626,8 +2626,9 @@ class VppMixin:
 
         summary = self._vpp_ledger_summary()
         life    = summary.get("lifetime_gbp")
-        vpp_log(f"[VPP] Ledger import complete — {added} new transaction(s). "
-            f"Lifetime {'£%.2f' % life if life is not None else 'unknown'}, "
+        life_s  = f"\u00a3{life:.2f}" if life is not None else "unknown"
+        vpp_log(f"[VPP] Ledger import complete - {added} new transaction(s). "
+            f"Lifetime {life_s}, "
             f"{summary.get('events_settled', 0)} settled, "
             f"{summary.get('events_pending', 0)} pending.")
 
@@ -2686,7 +2687,7 @@ class VppMixin:
         try:
             now = datetime.now(timezone.utc)
             duration_hrs = event.get("duration_hrs") or 0.0
-            max_export_kw = _as_float(self.pluginPrefs.get("maxExportKw"), 4.0)
+            max_export_kw = _max_export_kw(self)
             rate = _as_float(self.pluginPrefs.get("axleVppRatePerKwh"), 1.00)
             return {
                 "start_utc":    start.isoformat() if hasattr(start, "isoformat") else str(start),
@@ -2708,9 +2709,10 @@ class VppMixin:
             vpp_log(f"[VPP] Could not build next-event info: {exc}", level="WARNING")
             return None
 
-    def _update_vpp_device(self):
-        """Push VPP state to axleVppMonitor device."""
-        dev = self._find_device("axleVppMonitor")
+    def _update_vpp_device(self, dev=None):
+        """Push VPP state to the axleVppMonitor device (`dev` when one is given)."""
+        if dev is None:
+            dev = self._find_device("axleVppMonitor")
         if not dev:
             return
 
@@ -2724,7 +2726,7 @@ class VppMixin:
             end_str      = _local_time(event["end_time"])
             duration_hrs = event.get("duration_hrs", 0.0)
 
-        max_export_kw = _as_float(self.pluginPrefs.get("maxExportKw"), 4.0)
+        max_export_kw = _max_export_kw(self)
         vpp_rate      = _as_float(self.pluginPrefs.get("axleVppRatePerKwh"), 1.00)  # GBP/kWh, configurable (default £1)
         earnings_est  = round(max_export_kw * duration_hrs * vpp_rate, 2)
 
@@ -2873,7 +2875,7 @@ class VppMixin:
             self.store["vpp_is_daytime"]        = True
             self.store["vpp_export_submode"]    = None
             self.store["vpp_bank_charge_cap_w"] = -1
-            log("[Action] Force VPP export drive (test) — daytime context; live PV "
+            log("[Action] Force VPP export drive (test) - daytime context; live PV "
                 "decides bank vs discharge")
             self._drive_vpp_export()
 
@@ -2982,7 +2984,7 @@ class VppMixin:
         vpp_log(f"[VPP] Axle data imported:  {s.get('axle_fetched_local') or 'never'}"
             f"{f'  ({age:.0f} days old)' if age is not None and age >= 1 else ''}")
         if age is not None and age >= 14:
-            vpp_log("[VPP] Ledger is over a fortnight old — re-import from the Axle "
+            vpp_log("[VPP] Ledger is over a fortnight old - re-import from the Axle "
                 "account page to pick up newly settled events.", level="WARNING")
 
         vpp_log("[VPP] ---- recent events (paid / ours) ----")
@@ -3004,7 +3006,7 @@ class VppMixin:
         else:
             api = self.store.get("vpp_api_error")
             vpp_log(f"[VPP] Next event:          none announced"
-                f"{f'  — WARNING, Axle feed is failing: {api}' if api else ''}")
+                f"{f'  - WARNING, Axle feed is failing: {api}' if api else ''}")
         vpp_log("[VPP] =========================================")
         return True
 

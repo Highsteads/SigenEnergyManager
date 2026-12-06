@@ -17,7 +17,9 @@ def instant(hour, minute=0):
 
 def scenario(hour=16, **changes):
     buckets={f'2026-09-{day} {h:02d}:00:00':0 for day in (16,17) for h in range(24)}
-    site=fs.FluxSite(35.,10000,10000,4000,10000,True,efficiency=1.)
+    # reserve_pct pinned (06-12-2026): these sums were written against a 20%
+    # reserve, which was FluxSite's default until the default became the house's 15.
+    site=fs.FluxSite(35.,10000,10000,4000,10000,True,efficiency=1.,reserve_pct=20.)
     data=dict(now=instant(hour),local_tz=TZ,
         bands=fs.FluxBands(15.,25.,35.,4.,10.,28.,instant(23)),
         site=site,soc_pct=90.,house=fs.HalfHourProfile([.25]*48,TZ),

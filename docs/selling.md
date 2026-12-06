@@ -53,4 +53,4 @@ On Octopus Flux, the price paid for exports between 4pm and 7pm is the highest o
 
 ## Trying out a different target
 
-If you are wondering whether a different **Daytime charge target** would suit you better, tick **Log-only daytime-target comparison** and put the target you have in mind in **Compare the charge target against**. Nothing on the inverter changes. Each night the plugin records how much selling your real target held back compared with the other one, and what the evening's imports would have cost on Tracker and Agile. **Plugins → Sigenergy Manager → Show 90% vs 95% / Agile Shadow Comparison** shows the last three weeks.
+If you are wondering whether a different **Daytime charge target** would suit you better, tick **Log-only daytime-target comparison** and put the target you have in mind in **Compare the charge target against**. Nothing on the inverter changes. Each night the plugin records how much selling your real target held back compared with the other one, and what the evening's imports would have cost on Tracker and Agile. **Plugins → Sigenergy Manager → Show Charge Target / Agile Shadow Comparison** shows the last three weeks.

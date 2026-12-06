@@ -24,6 +24,7 @@
 #              1.5 (failure paths return None — caller holds previous level, no false all-clear)
 
 import re
+import time
 import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
@@ -71,10 +72,24 @@ class StormReason(str):
         return obj
 
 
+# One word for each hazard. The feeds use both forms, sometimes in one title
+# ("wind" in MeteoAlarm, "winds" in a Met Office headline), and a message built
+# from both read "a warning for wind and winds".
+_HAZARD_SAME_AS = {"winds": "wind", "gales": "gale", "storms": "storm",
+                   "thunderstorms": "thunderstorm", "flood": "flooding"}
+
+
+def hazard_word(word):
+    """The one word a hazard is said with: "winds" is "wind", "flood" is "flooding"."""
+    word = str(word).strip().lower()
+    return _HAZARD_SAME_AS.get(word, word)
+
+
 def _hazard_words(hazard_lower):
-    """The power-cut hazard words in a normalised hazard text, each once, in order."""
+    """The power-cut hazards in a normalised hazard text, each once, in order."""
     words = []
     for word in _HAZARD_RE.findall(hazard_lower or ""):
+        word = hazard_word(word)
         if word not in words:
             words.append(word)
     return words
@@ -217,6 +232,39 @@ _COLOUR_RE = re.compile(r"\b(red|amber|yellow)\b")
 # Public API
 # ============================================================
 
+# Limits on reading a feed (06-12-2026). The 15 s timeout applies to each wait
+# on the socket, not to the whole answer, so a server that sent a byte every
+# few seconds could keep a read going for as long as it liked. FEED_DEADLINE_S
+# is the whole fetch; FEED_MAX_BYTES is far above either feed (about 100 KB).
+FEED_TIMEOUT_S  = 15
+FEED_DEADLINE_S = 30
+FEED_MAX_BYTES  = 8 * 1024 * 1024
+_FEED_CHUNK     = 65536
+
+
+def _fetch_feed(url):
+    """The feed's bytes, or an exception: a network error, the whole fetch
+    taking longer than FEED_DEADLINE_S, or a body larger than FEED_MAX_BYTES."""
+    req = urllib.request.Request(url, headers={"User-Agent": "SigenEnergyManager/1.0"})
+    started = time.monotonic()
+    chunks, size = [], 0
+    with urllib.request.urlopen(req, timeout=FEED_TIMEOUT_S) as resp:
+        while True:
+            # read1 returns what has arrived rather than waiting to fill the
+            # request, so the clock is looked at after every wait on the socket.
+            chunk = resp.read1(_FEED_CHUNK)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > FEED_MAX_BYTES:
+                raise ValueError(f"the feed is larger than {FEED_MAX_BYTES // (1024 * 1024)} MB")
+            chunks.append(chunk)
+            if time.monotonic() - started > FEED_DEADLINE_S:
+                raise TimeoutError(
+                    f"the feed had not all arrived after {FEED_DEADLINE_S} seconds")
+    return b"".join(chunks)
+
+
 def check_storm_level(lat, lon, location_name="your location"):
     """
     Check the MeteoAlarm CAP feed for active wind/storm warnings covering the
@@ -242,9 +290,7 @@ def check_storm_level(lat, lon, location_name="your location"):
     """
     url = "https://feeds.meteoalarm.org/feeds/meteoalarm-legacy-atom-united-kingdom"
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "SigenEnergyManager/1.0"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            xml_bytes = resp.read()
+        xml_bytes = _fetch_feed(url)
     except Exception as exc:
         return None, f"MeteoAlarm unavailable: {exc}"
 
@@ -377,7 +423,7 @@ def check_storm_level(lat, lon, location_name="your location"):
             # Storm is forecast but still more than STORM_ACTIVATE_HOURS away
             hrs_away = (onset_dt - now_utc).total_seconds() / 3600
             pending.append(
-                f"MeteoAlarm {level.upper()} (in {hrs_away:.0f}h — monitoring, not yet active): {title}"
+                f"MeteoAlarm {level.upper()} (in {hrs_away:.0f}h - monitoring, not yet active): {title}"
             )
             continue   # Do not activate override yet
 
@@ -399,10 +445,10 @@ def check_storm_level(lat, lon, location_name="your location"):
     # atom:title fallback still yield valid levels/pending items, and discarding
     # a real title-parsed warning is exactly the failure this guard exists to stop.
     if entries_total > 0 and entries_known == 0 and highest == "none" and not pending:
-        return None, (f"MeteoAlarm feed format unrecognised — {entries_total} "
+        return None, (f"MeteoAlarm feed format unrecognised - {entries_total} "
                       f"entries, 0 parseable (storm_watch parser may need updating)")
     if entries_known == 0 and highest != "none":
-        reasons.append("(parsed from titles only — MeteoAlarm schema may have drifted)")
+        reasons.append("(parsed from titles only - MeteoAlarm schema may have drifted)")
 
     if highest == "none":
         base = f"MeteoAlarm: no active wind/storm warnings covering {location_name}"
@@ -508,10 +554,7 @@ def check_met_office_level(region, now_utc=None, xml_bytes=None):
     now_utc = now_utc or datetime.now(timezone.utc)
     if xml_bytes is None:
         try:
-            req = urllib.request.Request(MET_OFFICE_WARNINGS_URL,
-                                         headers={"User-Agent": "SigenEnergyManager/1.0"})
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                xml_bytes = resp.read()
+            xml_bytes = _fetch_feed(MET_OFFICE_WARNINGS_URL)
         except Exception as exc:
             return None, f"Met Office unavailable: {exc}"
 

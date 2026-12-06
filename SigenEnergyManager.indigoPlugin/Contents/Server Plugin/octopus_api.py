@@ -70,6 +70,7 @@ import base64
 import json
 import logging
 import re
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -109,6 +110,27 @@ REQUEST_TIMEOUT   = 15   # seconds
 RATES_CACHE_TTL       = 1800   # 30 min - rates change daily but check frequently for tomorrow
 RATES_NEG_CACHE_TTL   = 120    # 2 min - debounce failed rate/tariff fetches (keep last good)
 FINANCIALS_CACHE_TTL  = 1800   # 30 min - standing/unit rates change at most daily; balance slowly
+
+# Whether THIS thread may go to Octopus for the account's ledger (06-12-2026).
+# The dashboard's web server answers /api/status on its own threads, and when
+# the 30-minute ledger had just expired the first such request made the Kraken
+# call itself: up to 15 s on a slow day, against the 12 s the Dashboards plugin
+# waits. A thread that sets this is answered from what is already held, however
+# old, and the plugin's own thread does the refreshing as it always has.
+_THIS_THREAD = threading.local()
+
+
+def memory_only(on):
+    """Bar (True) or allow (False) ledger fetches on the calling thread.
+
+    Returns what it was, so a caller can put it back:
+        was = memory_only(True)
+        try: ...
+        finally: memory_only(was)
+    """
+    was = bool(getattr(_THIS_THREAD, "memory_only", False))
+    _THIS_THREAD.memory_only = bool(on)
+    return was
 FINANCIALS_NEG_CACHE_TTL = 120 # 2 min - debounce failures so /api/status can't hammer Kraken
 FINANCIALS_FAIL_WARN_COUNT = 5    # consecutive failures before one WARNING at default level
 FINANCIALS_STALE_WARN_AGE  = 7200 # 2h - warn once when served financials are older than this
@@ -533,7 +555,7 @@ class OctopusAPI:
             self.tariff_override = ""
             self.logger.warning(
                 f"[Octopus] Tariff override '{tariff_override}' is not one of "
-                f"{', '.join(TARIFF_OVERRIDE_CHOICES)} — ignoring it and detecting "
+                f"{', '.join(TARIFF_OVERRIDE_CHOICES)} - ignoring it and detecting "
                 f"the tariff from your account as usual.")
 
         # HTTP Basic auth header (api_key as username, empty password)
@@ -585,7 +607,7 @@ class OctopusAPI:
         if count >= self._RATE_LIMIT_HARD:
             self.logger.warning(
                 f"[Octopus] Rate-limit guard: {count} requests in last hour "
-                f"(cap {self._RATE_LIMIT_HARD}). Skipping this call — using cache."
+                f"(cap {self._RATE_LIMIT_HARD}). Skipping this call - using cache."
             )
             return False
         if count >= self._RATE_LIMIT_WARN and (count - self._RATE_LIMIT_WARN) % 5 == 0:
@@ -690,7 +712,7 @@ class OctopusAPI:
             self.logger.warning(
                 f"[Octopus] Tariff override is set to '{key}' but no live product could "
                 f"be found for it, so there are no rates to plan from. Check the product "
-                f"is still listed at {OCTOPUS_API_BASE}/products/ — until then the "
+                f"is still listed at {OCTOPUS_API_BASE}/products/ - until then the "
                 f"planner falls back to its no-rates branch.")
 
         info = {
@@ -786,7 +808,10 @@ class OctopusAPI:
         # publishes tomorrow's Agile rates around 16:00; before then that fetch returns [],
         # which is correct rather than fatal — the planner simply chooses from what exists.
         if tariff_info and tariff_info.get("tariff_key") == TARIFF_AGILE:
-            today = datetime.now().date()
+            # London's date, not the host's (06-12-2026): Agile days are London
+            # days, and on a machine set to another zone the host's "today" can
+            # be London's tomorrow, so the slot in force now was never fetched.
+            today = london_now().date()
             slots = []
             for day in (today, today + timedelta(days=1)):
                 try:
@@ -810,7 +835,7 @@ class OctopusAPI:
                 kept = [s for s in self._last_agile_slots if s[0] > _cutoff]
                 if kept and not self._agile_stale_warned:
                     self.logger.warning(
-                        f"[Octopus] Agile rate fetch returned nothing — planning on "
+                        f"[Octopus] Agile rate fetch returned nothing - planning on "
                         f"the {len(kept)} slot(s) still ahead from the last good fetch")
                     self._agile_stale_warned = True
                 slots = kept
@@ -833,7 +858,7 @@ class OctopusAPI:
         Returns list of (datetime, rate_p) tuples sorted by time, or [].
         """
         if target_date is None:
-            target_date = datetime.now().date()
+            target_date = london_now().date()       # an Agile day is a London day
 
         cache_key = f"agile_{target_date}"
         now = time.time()
@@ -1048,17 +1073,17 @@ class OctopusAPI:
             if age is not None:
                 self.logger.warning(
                     f"[Octopus] Kraken financials failing "
-                    f"({self._financials_fail_count} consecutive) — serving "
+                    f"({self._financials_fail_count} consecutive) - serving "
                     f"cached data {age / 3600.0:.1f}h old")
             else:
                 self.logger.warning(
                     f"[Octopus] Kraken financials failing "
-                    f"({self._financials_fail_count} consecutive) — no cached data")
+                    f"({self._financials_fail_count} consecutive) - no cached data")
         elif (age is not None and age > FINANCIALS_STALE_WARN_AGE
                 and not self._financials_stale_warned):
             self._financials_stale_warned = True
             self.logger.warning(
-                f"[Octopus] Kraken financials stale — serving cached data "
+                f"[Octopus] Kraken financials stale - serving cached data "
                 f"{age / 3600.0:.1f}h old (fetches still failing)")
         return self._financials_cache
 
@@ -1081,6 +1106,11 @@ class OctopusAPI:
         now = time.time()
         if (not force and self._financials_cache is not None
                 and now - self._financials_cache_at < FINANCIALS_CACHE_TTL):
+            return self._financials_cache
+        # A thread that must not wait on Octopus (a dashboard request) is given
+        # what is held, old or absent, and the failure counters are left alone:
+        # nothing was tried. A forced refresh is never held back.
+        if not force and getattr(_THIS_THREAD, "memory_only", False):
             return self._financials_cache
         # Debounce failures: after a recent failure return the last good value
         # (or None) without re-hitting the network on every /api/status poll.
@@ -1340,12 +1370,12 @@ class OctopusAPI:
                 codes = sorted({(e.get("extensions") or {}).get("errorCode", "?") for e in errs})
                 self.logger.warning(
                     f"[Octopus] Saving Sessions: the account block came back as an error "
-                    f"({', '.join(codes)}) — cannot tell whether this account has joined the "
+                    f"({', '.join(codes)}) - cannot tell whether this account has joined the "
                     f"campaign, so no session alerts will fire until this clears.")
                 self._kraken_token = None   # auth-shaped; force a fresh token next attempt
             else:
                 self.logger.warning(
-                    "[Octopus] Saving Sessions: no account block returned — cannot tell "
+                    "[Octopus] Saving Sessions: no account block returned - cannot tell "
                     "whether this account has joined the campaign.")
             return self._saving_sessions_failed(now)
 
@@ -1927,7 +1957,7 @@ class OctopusAPI:
             return
         self._tz_warned = True
         self.logger.error(
-            "No Europe/London time zone available (neither zoneinfo nor pytz) — "
+            "No Europe/London time zone available (neither zoneinfo nor pytz) - "
             "consumption day windows and rate schedules cannot be built correctly."
         )
 
@@ -2038,7 +2068,7 @@ class OctopusAPI:
             self._rates_neg_at[cache_key] = now
             if cached:
                 self.logger.debug(
-                    f"[Octopus] {tariff_key} rate fetch returned nothing — serving the "
+                    f"[Octopus] {tariff_key} rate fetch returned nothing - serving the "
                     f"last good bands")
             return cached["data"] if cached else {}
 
@@ -2051,7 +2081,7 @@ class OctopusAPI:
                 self.logger.warning(
                     f"[Octopus] {tariff_key} cheap window from live rates is "
                     f"{derived[0]}-{derived[1]}, not the {window.get('cheap_start')}-"
-                    f"{window.get('cheap_end')} in TARIFF_WINDOWS — using the live one")
+                    f"{window.get('cheap_end')} in TARIFF_WINDOWS - using the live one")
             window["cheap_start"], window["cheap_end"] = derived
         else:
             self.logger.debug(
@@ -2297,7 +2327,7 @@ class OctopusAPI:
             # price happened to be. It was the one failure on the path that logged
             # below the level anything watches.
             self.logger.warning(
-                f"[Octopus] Product probe failed ({e}) — no product code for "
+                f"[Octopus] Product probe failed ({e}) - no product code for "
                 f"{prefixes}, so no rates can be fetched for it this cycle")
 
         return None
@@ -2394,7 +2424,7 @@ class OctopusAPI:
                      .get("obtainKrakenToken") or {}).get("token")
             if not token and (payload or {}).get("errors"):
                 self.logger.warning(
-                    f"Kraken auth failed — check the Octopus API key: "
+                    f"Kraken auth failed - check the Octopus API key: "
                     f"{payload['errors']}")
             if token:
                 self._kraken_token    = token
@@ -2859,7 +2889,7 @@ class OctopusAPI:
             raise OctopusApiError("requests library not available")
 
         if not self._record_request():
-            raise OctopusApiError("Rate-limit guard active — request skipped")
+            raise OctopusApiError("Rate-limit guard active - request skipped")
 
         headers = {"Accept": "application/json"}
         if authenticated:

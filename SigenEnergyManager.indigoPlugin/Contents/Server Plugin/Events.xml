@@ -10,7 +10,7 @@
     <Event id="exportStarted">
         <Name>Grid Export Started</Name>
         <TriggerLabel>Battery export to grid started</TriggerLabel>
-        <Description>Fires when the battery starts selling to the grid: an overnight export that makes room for tomorrow's solar, or the start of an Axle VPP export.</Description>
+        <Description>Fires when the battery starts selling to the grid: an overnight export that makes room for tomorrow's solar, the start of an Axle VPP export, or a Force Export action.</Description>
     </Event>
 
     <Event id="exportStopped">

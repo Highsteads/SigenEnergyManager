@@ -182,6 +182,7 @@
 import math
 from dataclasses import dataclass, field, replace
 from flux_strategy import FLUX_CHARGE_END
+import economics
 from datetime import datetime, timedelta, timezone
 from typing import Optional, List, Dict, Tuple
 
@@ -714,7 +715,7 @@ class ManagerSnapshot:
                                          # Added v5.83.0: the Happy Hour import decision
                                          # needs the CHARGE rate, and max_export_kw is the
                                          # DNO EXPORT cap (4 kW here) — a different number.
-    export_rate_p:      float = 12.0     # live export unit rate (p/kWh), for advisory revenue
+    export_rate_p:      float = economics.DEFAULT_EXPORT_RATE_P   # live export unit rate (p/kWh), for advisory revenue
 
     # Daily consumption estimates (24h sufficiency model)
     # Four day types. There was one "weekday" and one "weekend" figure until
@@ -1028,6 +1029,21 @@ class Decision:
 # BatteryManager
 # ============================================================
 
+def _export_rate_p(snapshot):
+    """The export rate, pence per kWh, a preview's revenue is worked out at.
+
+    The snapshot's own rate when it holds a number, a real nought included
+    (`rate or 12.0` read a nought as missing). When it holds none, the one
+    fallback in economics.py, read at the time of asking.
+    """
+    rate = getattr(snapshot, "export_rate_p", None)
+    try:
+        rate = float(rate)
+    except (TypeError, ValueError):
+        return economics.DEFAULT_EXPORT_RATE_P
+    return rate if math.isfinite(rate) else economics.DEFAULT_EXPORT_RATE_P
+
+
 def _spoken_hm(hm):
     """ "16:00" -> "4pm", "02:30" -> "2:30am": a tariff boundary as a person says it."""
     try:
@@ -1140,7 +1156,7 @@ class BatteryManager:
             override.audit_trail = audit
             return override
         audit.append(("OVERRIDE", (
-            "skipped — vpp_active=False, no running flood export, "
+            "skipped - vpp_active=False, no running flood export, "
             f"saving_session_active={snapshot.saving_session_active}, "
             f"happy_hour_active={snapshot.happy_hour_active}"
         )))
@@ -1165,9 +1181,9 @@ class BatteryManager:
             cover.audit_trail = audit
             return cover
         audit.append(("EVENT-COVER", (
-            "skipped — no Axle event needs covering"
+            "skipped - no Axle event needs covering"
             if not snapshot.event_cover_reason else
-            f"skipped — planned, not yet time: {snapshot.event_cover_reason}")))
+            f"skipped - planned, not yet time: {snapshot.event_cover_reason}")))
 
         # 1c. The Flux cheap window when Flux is not running it (3.15).
         cheap = self._check_cheap_window_fallback(snapshot, balance)
@@ -1176,9 +1192,9 @@ class BatteryManager:
             cheap.audit_trail = audit
             return cheap
         audit.append(("CHEAP-WINDOW", (
-            "skipped — the Flux controller runs the cheap window"
+            "skipped - the Flux controller runs the cheap window"
             if snapshot.flux_owns_cheap_window else
-            "skipped — not the Flux cheap window")))
+            "skipped - not the Flux cheap window")))
 
         # 2. Resilience buffer (flat-rate any-time; TOU only in the cheap window
         #    when tomorrow is already covered; Agile in the cheapest block, v5.101.0
@@ -1190,7 +1206,7 @@ class BatteryManager:
             return resilience
         audit.append((
             "RESILIENCE",
-            f"skipped — tariff={snapshot.tariff.tariff_key}, daytime={balance.is_daytime}, "
+            f"skipped - tariff={snapshot.tariff.tariff_key}, daytime={balance.is_daytime}, "
             f"SOC {snapshot.current_soc_pct:.1f}% vs dawn_target {snapshot.dawn_target_pct:.0f}%"
         ))
 
@@ -1201,11 +1217,11 @@ class BatteryManager:
                 audit.append(("FLOOD-PREP", f"matched -> {flood.reason}"))
                 flood.audit_trail = audit
                 return flood
-            audit.append(("FLOOD-PREP", "skipped — gate conditions not met (SOC or forecast)"))
+            audit.append(("FLOOD-PREP", "skipped - gate conditions not met (SOC or forecast)"))
         else:
             audit.append((
                 "FLOOD-PREP",
-                f"skipped — export_enabled={snapshot.export_enabled}, "
+                f"skipped - export_enabled={snapshot.export_enabled}, "
                 f"daytime={balance.is_daytime}"
             ))
 
@@ -1224,10 +1240,10 @@ class BatteryManager:
             decision.audit_trail = audit
             return decision
         audit.append(("IMPORT", (
-            "skipped — no forecast and no recent average, so nothing is planned for "
+            "skipped - no forecast and no recent average, so nothing is planned for "
             f"{_refill_word(balance)}"
             if balance.solar_basis == SOLAR_BASIS_UNKNOWN else
-            f"skipped — import_needed=False (battery+solar covers {_refill_word(balance)})")))
+            f"skipped - import_needed=False (battery+solar covers {_refill_word(balance)})")))
 
         # 5. Daytime solar overflow: export surplus PV that would otherwise be clipped
         # v3.11 — set when the bank-first gate is what refused, so plugin.py can log the
@@ -1267,14 +1283,14 @@ class BatteryManager:
             elif _tag == "unknown":
                 _bank_first_state   = BANK_FIRST_RELEASED
         else:
-            audit.append(("OVERFLOW", "skipped — export not enabled"))
+            audit.append(("OVERFLOW", "skipped - export not enabled"))
 
         # 5b. Release a previously-applied overflow cap if conditions no longer hold
         if snapshot.solar_overflow_active:
             release = Decision(
                 action          = ACTION_SELF_CONSUMPTION,
                 reason          = (
-                    f"Solar overflow: conditions no longer met — releasing charge cap "
+                    f"Solar overflow: conditions no longer met - releasing charge cap "
                     f"(24h surplus {balance.surplus_kwh:.1f} kWh, "
                     f"daytime={balance.is_daytime})"
                 ),
@@ -1301,7 +1317,7 @@ class BatteryManager:
                 (f"{_refill_word(balance, capital=True)} cannot be judged"
                  + _forecast_note(balance))
                 if balance.solar_basis == SOLAR_BASIS_UNKNOWN else
-                (f"24h sufficient — surplus {balance.surplus_kwh:.1f} kWh | "
+                (f"24h sufficient - surplus {balance.surplus_kwh:.1f} kWh | "
                  f"{_refill_word(balance)}: {balance.available_tomorrow_kwh:.1f} kWh avail, "
                  f"need {balance.tomorrow_need_kwh:.1f} kWh"
                  + _balance_extras(balance)
@@ -1349,7 +1365,7 @@ class BatteryManager:
                 return Decision(
                     action = ACTION_SELF_CONSUMPTION,
                     reason = "VPP event active but export currently disabled "
-                             "(power-cut lockout / storm) — standing down",
+                             "(power-cut lockout / storm) - standing down",
                 )
             # Self-drive the export window instead of standing down. Axle settle on
             # the meter reading, so exporting it ourselves counts identically — and
@@ -1358,7 +1374,7 @@ class BatteryManager:
             # next event"). We no longer wait for or hand control to Axle.
             return Decision(
                 action = ACTION_VPP_EXPORT,
-                reason = "VPP event active — self-driving export (Axle dispatch ignored)",
+                reason = "VPP event active - self-driving export (Axle dispatch ignored)",
             )
         if snapshot.saving_session_active and snapshot.happy_hour_active:
             # A turn-down (export) and a happy hour (import) cannot both be right,
@@ -1368,7 +1384,7 @@ class BatteryManager:
             # something upstream is wrong and quietly picking one would hide it.
             return Decision(
                 action = ACTION_SELF_CONSUMPTION,
-                reason = "Saving Session AND Happy Hour both live — refusing to guess "
+                reason = "Saving Session AND Happy Hour both live - refusing to guess "
                          "which way to drive the battery; standing down",
             )
         if snapshot.happy_hour_active:
@@ -1386,7 +1402,7 @@ class BatteryManager:
                 window_hours   = snapshot.happy_hour_hours,
             )
             if kwh > 0:
-                reason = (f"Octopus Happy Hour — free electricity, importing up to "
+                reason = (f"Octopus Happy Hour - free electricity, importing up to "
                           f"{kwh:.1f} kWh to fill headroom "
                           f"({snapshot.current_soc_pct:.0f}% -> {target:.0f}% target)")
             else:
@@ -1396,7 +1412,7 @@ class BatteryManager:
                 # grid, which was free, sat idle. Held in the import mode with the
                 # battery's own discharge pinned at zero, the house runs on free
                 # power until the window closes and the battery keeps every kWh.
-                reason = (f"Octopus Happy Hour — battery at "
+                reason = (f"Octopus Happy Hour - battery at "
                           f"{snapshot.current_soc_pct:.0f}% against a {target:.0f}% "
                           f"target, so it takes no more; the house runs on the free "
                           f"grid power until the hour ends")
@@ -1415,7 +1431,7 @@ class BatteryManager:
                 return Decision(
                     action = ACTION_SELF_CONSUMPTION,
                     reason = "Saving Session window but export currently disabled "
-                             "(power-cut lockout / storm) — standing down",
+                             "(power-cut lockout / storm) - standing down",
                 )
             balance = self._calculate_24h_balance(snapshot)
             reserve_pct = max(snapshot.dawn_target_pct, snapshot.health_cutoff_pct)
@@ -1446,12 +1462,12 @@ class BatteryManager:
                 rate_str = (
                     f"about {bonus_p + snapshot.export_rate_p:.0f}p/kWh "
                     f"({snapshot.export_rate_p:.0f}p export plus {bonus_p:.0f}p bonus), "
-                    f"roughly £{kwh * (bonus_p + snapshot.export_rate_p) / 100.0:.2f}"
+                    f"roughly \u00a3{kwh * (bonus_p + snapshot.export_rate_p) / 100.0:.2f}"
                     if snapshot.saving_session_points_kwh > 0 else
-                    "value unknown — Octopus did not publish a points rate for it")
+                    "value unknown - Octopus did not publish a points rate for it")
                 return Decision(
                     action = ACTION_SAVING_SESSION,
-                    reason = (f"Octopus Saving Session — exporting up to {kwh:.1f} kWh "
+                    reason = (f"Octopus Saving Session - exporting up to {kwh:.1f} kWh "
                               f"above baseline to win the session and its Happy Hour "
                               f"token; pays {rate_str} "
                               f"(dawn projection {balance.battery_at_dawn_kwh:.1f} kWh "
@@ -1550,13 +1566,13 @@ class BatteryManager:
         rate_str      = (f"{snapshot.tariff.today_rate_p:.2f}p/kWh"
                          if snapshot.tariff.today_rate_p else "")
         context       = (f"flat rate {rate_str}" if is_flat
-                         else f"cheap window {snapshot.tariff.cheap_start}–"
+                         else f"cheap window {snapshot.tariff.cheap_start} to "
                               f"{snapshot.tariff.charging_end}")
         return Decision(
             action          = ACTION_START_IMPORT,
             reason          = (
                 f"Resilience buffer: {snapshot.current_soc_pct:.1f}% below "
-                f"{buffer_pct:.0f}% minimum — importing {deficit_kwh:.1f} kWh "
+                f"{buffer_pct:.0f}% minimum - importing {deficit_kwh:.1f} kWh "
                 f"to {buffer_target:.0f}% for power-cut protection "
                 f"({context}, solar recharges from dawn)"
             ),
@@ -2113,13 +2129,21 @@ class BatteryManager:
                 action          = ACTION_SELF_CONSUMPTION,
                 reason          = (
                     f"Import target {target_soc:.0f}% already met "
-                    f"({snapshot.current_soc_pct:.1f}% SOC) — no import needed"
+                    f"({snapshot.current_soc_pct:.1f}% SOC) - no import needed"
                 ),
                 dawn_viable     = True,
                 soc_at_dawn_kwh = balance.battery_at_dawn_kwh,
             )
 
-        # Tariff-specific import timing
+        # Tariff-specific import timing.
+        #
+        # Which of these run here (06-12-2026): the house is on Octopus Flux and
+        # is staying on it, so _plan_tou_import is the live one. The Tracker,
+        # Agile and Flexible planners below are reached only when the account
+        # itself is on one of those tariffs, or when the "tariffOverride"
+        # setting forces one; neither is so today, and Go would come only with
+        # an electric car. They are kept, with their tests, because that
+        # setting can still select them. They are not unused code to delete.
         if tariff.tariff_key in (TARIFF_GO, TARIFF_FLUX, TARIFF_IGO, TARIFF_IFLUX):
             return self._plan_tou_import(snapshot, balance, target_soc)
 
@@ -2431,7 +2455,7 @@ class BatteryManager:
                 return Decision(
                     action         = ACTION_SCHEDULE_IMPORT,
                     reason         = (
-                        f"{_refill_word(balance, capital=True)} at risk — Tracker rate "
+                        f"{_refill_word(balance, capital=True)} at risk - Tracker rate "
                         f"tomorrow {tomorrow_rate:.2f}p "
                         f"({saving_p:.2f}p/kWh cheaper than today {today_rate:.2f}p, "
                         f"exceeds ~1.4p/kWh efficiency loss). Deferring import to 00:05"
@@ -2449,7 +2473,7 @@ class BatteryManager:
             reason          = (
                 f"{_refill_word(balance, capital=True)} shortfall "
                 f"({balance.available_tomorrow_kwh:.1f} kWh avail, "
-                f"need {balance.tomorrow_need_kwh:.1f}) — Tracker flat rate ({rate_str}). "
+                f"need {balance.tomorrow_need_kwh:.1f}) - Tracker flat rate ({rate_str}). "
                 f"Grid imports direct to house; pre-charging wastes ~6% conversion loss "
                 f"with no rate benefit"
             ),
@@ -2471,12 +2495,12 @@ class BatteryManager:
         """
         if purpose == "reserve":
             reason = (f"Reserve short ({balance.import_kwh:.1f} kWh to hold {reserve_pct:.0f}% "
-                      f"at dawn) — top-up HELD: {why}. The battery keeps what it has "
+                      f"at dawn) - top-up HELD: {why}. The battery keeps what it has "
                       f"until a price is available")
         else:
             reason = (f"{_refill_word(balance, capital=True)} shortfall "
                       f"({balance.available_tomorrow_kwh:.1f} kWh avail, "
-                      f"need {balance.tomorrow_need_kwh:.1f}) — import HELD: {why}. "
+                      f"need {balance.tomorrow_need_kwh:.1f}) - import HELD: {why}. "
                       f"Grid supplies the house directly until a price is available")
         return Decision(
             action          = ACTION_SELF_CONSUMPTION,
@@ -2589,7 +2613,7 @@ class BatteryManager:
             return Decision(
                 action          = ACTION_SELF_CONSUMPTION,
                 reason          = (
-                    f"{_refill_word(balance, capital=True)} shortfall — cheapest Agile "
+                    f"{_refill_word(balance, capital=True)} shortfall - cheapest Agile "
                     f"block {span} averages "
                     f"{mean_p:.2f}p, {effective:.2f}p after "
                     f"~{(1 - snapshot.efficiency) * 100:.0f}% conversion loss, vs "
@@ -2608,7 +2632,7 @@ class BatteryManager:
             return Decision(
                 action         = ACTION_START_IMPORT,
                 reason         = (
-                    f"{head} — cheapest Agile block {span} is now "
+                    f"{head} - cheapest Agile block {span} is now "
                     f"({mean_p:.2f}p/kWh average), importing {need_grid:.1f} kWh{tail}"
                 ),
                 power_watts    = 10000,
@@ -2619,7 +2643,7 @@ class BatteryManager:
         return Decision(
             action         = ACTION_SCHEDULE_IMPORT,
             reason         = (
-                f"{head} — Agile import {span} ({mean_p:.2f}p/kWh average, "
+                f"{head} - Agile import {span} ({mean_p:.2f}p/kWh average, "
                 f"{min(block):.2f}p cheapest half-hour){tail}"
             ),
             power_watts    = 10000,
@@ -2672,7 +2696,7 @@ class BatteryManager:
             reason          = (
                 f"{_refill_word(balance, capital=True)} shortfall "
                 f"({balance.available_tomorrow_kwh:.1f} kWh avail, "
-                f"need {balance.tomorrow_need_kwh:.1f}) — Flexible flat rate ({rate_str}). "
+                f"need {balance.tomorrow_need_kwh:.1f}) - Flexible flat rate ({rate_str}). "
                 f"Grid imports direct to house; pre-charging wastes ~6% conversion loss "
                 f"with no rate benefit"
             ),
@@ -2781,11 +2805,11 @@ class BatteryManager:
         the line the owner reads every single day of the season this exists for.
         """
         if not balance.is_daytime:
-            return ("night", "skipped — night (daytime gate)")
+            return ("night", "skipped - night (daytime gate)")
 
         if balance.surplus_kwh < MIN_EXPORT_KWH:
             return ("surplus_24h",
-                    f"skipped — 24h surplus {balance.surplus_kwh:.1f} kWh below the "
+                    f"skipped - 24h surplus {balance.surplus_kwh:.1f} kWh below the "
                     f"{MIN_EXPORT_KWH:.1f} kWh minimum: every kWh is worth more kept")
 
         _surplus   = self._overflow_physics_surplus(snapshot, balance)
@@ -2793,7 +2817,7 @@ class BatteryManager:
                       else SOLAR_OVERFLOW_ENGAGE_KWH)
         if _surplus < _threshold:
             return ("physics",
-                    f"skipped — physics surplus {_surplus:+.1f} kWh vs "
+                    f"skipped - physics surplus {_surplus:+.1f} kWh vs "
                     f"{_threshold:.1f} kWh "
                     f"{'release' if snapshot.solar_overflow_active else 'engage'} "
                     f"threshold, 24h surplus {balance.surplus_kwh:.1f} kWh")
@@ -2802,14 +2826,14 @@ class BatteryManager:
         # by these, so reaching them at all means solar_overflow_active is False.
         if self._overflow_dwell_blocked(snapshot):
             return ("dwell",
-                    f"skipped — re-engage dwell running "
+                    f"skipped - re-engage dwell running "
                     f"({SOLAR_OVERFLOW_MIN_DWELL_MIN:.0f} min since the last release)")
 
         if self._overflow_bank_first_blocked(snapshot):
             soc_gate = min(SOLAR_OVERFLOW_BANK_FIRST_SOC_MAX,
                            max(0.0, float(snapshot.solar_overflow_bank_first_soc)))
             return ("bank_first",
-                    f"skipped — banking first: SOC {snapshot.current_soc_pct:.1f}% below "
+                    f"skipped - banking first: SOC {snapshot.current_soc_pct:.1f}% below "
                     f"{soc_gate:.0f}%, and today's {snapshot.raw_today_kwh:.1f} kWh forecast "
                     f"cannot fill the {snapshot.max_export_kw:.0f} kW export cap. Physics "
                     f"surplus {_surplus:+.1f} kWh would otherwise have started an export")
@@ -2817,8 +2841,8 @@ class BatteryManager:
         # Should be unreachable — _check_solar_overflow returned None with every known
         # gate passing. Say so rather than inventing a reason.
         return ("unknown",
-                f"skipped — no gate claimed the refusal (physics surplus {_surplus:+.1f} kWh, "
-                f"24h surplus {balance.surplus_kwh:.1f} kWh). This is a bug — please report it")
+                f"skipped - no gate claimed the refusal (physics surplus {_surplus:+.1f} kWh, "
+                f"24h surplus {balance.surplus_kwh:.1f} kWh). This is a bug - please report it")
 
     def _overflow_physics_surplus(
         self, snapshot: ManagerSnapshot, balance: SufficiencyBalance
@@ -3316,7 +3340,7 @@ class BatteryManager:
         refill_label      = preview["refill_label"]
         # 3.16 (review 02-10-2026): the rate the revenue was worked out at, not a
         # hard-coded "12p" (Flux exports at 9.7p overnight).
-        rate_p            = snapshot.export_rate_p or 12.0
+        rate_p            = _export_rate_p(snapshot)
 
         if refill_vpp_kwh > 0.01:
             demand_str = (
@@ -3328,12 +3352,12 @@ class BatteryManager:
         return Decision(
             action          = ACTION_START_EXPORT,
             reason          = (
-                f"Flood prevention: SOC {snapshot.current_soc_pct:.1f}% → "
+                f"Flood prevention: SOC {snapshot.current_soc_pct:.1f}% to "
                 f"{effective_target:.0f}% ({export_kwh:.1f} kWh @ {rate_p:.1f}p = "
-                f"~£{revenue_gbp:.2f}). "
+                f"~\u00a3{revenue_gbp:.2f}). "
                 f"{refill_label} {refill_solar_kwh:.1f} kWh forecast "
                 f">= {FLOOD_PREV_FORECAST_MULT:.0f}x need ({demand_str}) "
-                f"— solar refills without reimport. "
+                f"- solar refills without reimport. "
                 f"Lower dawn SOC sustains DNO-capped export through peak hours"
             ),
             power_watts     = int(snapshot.max_export_kw * 1000),
@@ -3412,7 +3436,7 @@ class BatteryManager:
             "target_headroom_ok":   bool(target_headroom_ok),
             "would_fire":           would_fire,
             "expected_export_kwh":  round(export_kwh, 2),
-            "expected_revenue_gbp": round(export_kwh * (snapshot.export_rate_p or 12.0) / 100.0, 2),
+            "expected_revenue_gbp": round(export_kwh * _export_rate_p(snapshot) / 100.0, 2),
         }
 
     def compute_flood_preview(self, snapshot: ManagerSnapshot) -> dict:
@@ -3449,7 +3473,7 @@ class BatteryManager:
             return Decision(
                 action      = ACTION_SELF_CONSUMPTION,
                 reason      = (
-                    f"Flood prevention: aborting — export disabled mid-drain "
+                    f"Flood prevention: aborting - export disabled mid-drain "
                     f"(storm/lockout) at SOC {snapshot.current_soc_pct:.1f}%"
                 ),
                 dawn_viable = True,
@@ -3467,7 +3491,7 @@ class BatteryManager:
                 action      = ACTION_SELF_CONSUMPTION,
                 reason      = (
                     f"Flood prevention: stopping at dawn (SOC {snapshot.current_soc_pct:.1f}%, "
-                    f"target {target:.0f}%) — daytime solar will continue charging"
+                    f"target {target:.0f}%) - daytime solar will continue charging"
                 ),
                 dawn_viable = True,
             )
@@ -3481,7 +3505,7 @@ class BatteryManager:
                 action      = ACTION_SELF_CONSUMPTION,
                 reason      = (
                     f"Flood prevention: target {effective_stop:.0f}% reached "
-                    f"(SOC {snapshot.current_soc_pct:.1f}%) — returning to self-consumption"
+                    f"(SOC {snapshot.current_soc_pct:.1f}%) - returning to self-consumption"
                 ),
                 dawn_viable = True,
             )
@@ -3499,7 +3523,7 @@ class BatteryManager:
             return Decision(
                 action      = ACTION_SELF_CONSUMPTION,
                 reason      = (
-                    f"Flood prevention: aborting — {refill_label.lower()} forecast "
+                    f"Flood prevention: aborting - {refill_label.lower()} forecast "
                     f"{refill_solar_kwh:.1f} kWh no longer >= "
                     f"{FLOOD_PREV_FORECAST_MULT:.0f}x need "
                     f"({refill_demand_kwh:.1f} kWh{vpp_note})"
@@ -3513,7 +3537,7 @@ class BatteryManager:
         return Decision(
             action          = ACTION_START_EXPORT,
             reason          = (
-                f"Flood prevention in progress: SOC {snapshot.current_soc_pct:.1f}% → "
+                f"Flood prevention in progress: SOC {snapshot.current_soc_pct:.1f}% to "
                 f"{effective_stop:.0f}% target "
                 f"({snapshot.current_soc_pct - effective_stop:.1f}% remaining)"
             ),

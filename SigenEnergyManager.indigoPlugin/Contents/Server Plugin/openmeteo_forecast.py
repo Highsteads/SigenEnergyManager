@@ -330,7 +330,7 @@ class OpenMeteoForecast:
             _dawn_times ({"YYYY-MM-DD": tz-aware datetime of first PV > threshold})
         """
         if not REQUESTS_AVAILABLE:
-            self.logger.error("[OpenMeteo] requests not available — cannot fetch forecast")
+            self.logger.error("[OpenMeteo] requests not available - cannot fetch forecast")
             return self._empty_forecast("requests not installed")
 
         now       = time.time()
@@ -375,7 +375,7 @@ class OpenMeteoForecast:
                              and self._cache_usable_as_fallback())
             if prev_complete:
                 self.logger.warning(
-                    f"[OpenMeteo] Partial fetch ({arrays_ok}/{arrays_total} arrays) — "
+                    f"[OpenMeteo] Partial fetch ({arrays_ok}/{arrays_total} arrays) - "
                     f"keeping the previous complete forecast rather than overwriting "
                     f"with a low total."
                 )
@@ -388,7 +388,7 @@ class OpenMeteoForecast:
             combined["lastUpdate"]     = datetime.now().strftime("%H:%M:%S")
             self.logger.warning(
                 f"[OpenMeteo] Partial fetch ({arrays_ok}/{arrays_total} arrays) and no "
-                f"complete cache — serving degraded forecast (status "
+                f"complete cache - serving degraded forecast (status "
                 f"'{combined['forecastStatus']}'); not caching."
             )
             return self._enrich_forecast(combined)
@@ -406,7 +406,7 @@ class OpenMeteoForecast:
                 and arrays_total > 0):
             combined["forecastStatus"] = "OK (cached - downloads failing)"
             self.logger.warning(
-                f"[OpenMeteo] Every array download failed — serving the cached "
+                f"[OpenMeteo] Every array download failed - serving the cached "
                 f"forecast from {(now - data_at) / 3600.0:.1f}h ago, dated as such")
 
         self._save_cache(combined, cached_time=data_at)
@@ -468,12 +468,12 @@ class OpenMeteoForecast:
         age = time.time() - self._cached_time
         if not 0 <= age < STALE_FALLBACK_TTL:
             self.logger.warning(
-                f"[OpenMeteo] Cached forecast is {age / 3600:.1f}h old — too stale "
+                f"[OpenMeteo] Cached forecast is {age / 3600:.1f}h old - too stale "
                 f"to stand in for a failed fetch")
             return False
         if not self._cache_is_for_today(self._cached_forecast):
             self.logger.warning(
-                "[OpenMeteo] Cached forecast is for another day — not serving it "
+                "[OpenMeteo] Cached forecast is for another day - not serving it "
                 "in place of a failed fetch")
             return False
         return True
@@ -527,7 +527,7 @@ class OpenMeteoForecast:
                            already rolled over to the new day.
         """
         if date_str is None:
-            date_str = datetime.now().strftime("%Y-%m-%d")
+            date_str = london_now().strftime("%Y-%m-%d")       # London's day, not the host's
 
         self._record_model_day(actual_pv_kwh, date_str)
 
@@ -539,7 +539,7 @@ class OpenMeteoForecast:
         if morning_kwh <= 0.0:
             self.logger.debug(
                 f"[OpenMeteo] No morning baseline for {date_str} (have "
-                f"{sorted(self._morning_baselines) or 'none'}) — skipping accuracy "
+                f"{sorted(self._morning_baselines) or 'none'}) - skipping accuracy "
                 f"record for this day"
             )
             return
@@ -636,7 +636,7 @@ class OpenMeteoForecast:
         self._correction_bands  = self._compute_correction_bands(records)
         self.logger.info(
             f"[OpenMeteo] Repaired {repaired} accuracy record(s) that had lost their "
-            "actual PV total to the midnight counter reset — bias bands recomputed")
+            "actual PV total to the midnight counter reset - bias bands recomputed")
         self._log_bands("Repaired")
         return repaired
 
@@ -735,7 +735,7 @@ class OpenMeteoForecast:
             gti_data = self._fetch_array(array_cfg)
             if gti_data is None:
                 self.logger.warning(
-                    f"[OpenMeteo] {array_cfg['name']} array fetch failed — skipping"
+                    f"[OpenMeteo] {array_cfg['name']} array fetch failed - skipping"
                 )
                 continue
 
@@ -1204,7 +1204,7 @@ class OpenMeteoForecast:
         # fetch for the remaining arrays this cycle and go straight to fallback.
         if self._network_down_this_cycle:
             self.logger.debug(
-                f"[OpenMeteo] {array_cfg['name']}: network down this cycle — "
+                f"[OpenMeteo] {array_cfg['name']}: network down this cycle - "
                 f"skipping live fetch")
             return self._served_fallback(fallback_data, fallback_at)
 
@@ -1238,7 +1238,7 @@ class OpenMeteoForecast:
                 if attempt < RETRY_ATTEMPTS:
                     self.logger.warning(
                         f"[OpenMeteo] {array_cfg['name']}: transient network "
-                        f"error (attempt {attempt}/{RETRY_ATTEMPTS}) — "
+                        f"error (attempt {attempt}/{RETRY_ATTEMPTS}) - "
                         f"{type(e).__name__}: {e}; retrying in "
                         f"{RETRY_BACKOFF_S}s"
                     )
@@ -1246,7 +1246,7 @@ class OpenMeteoForecast:
                 else:
                     self.logger.warning(
                         f"[OpenMeteo] {array_cfg['name']}: transient network "
-                        f"error after {RETRY_ATTEMPTS} attempts — "
+                        f"error after {RETRY_ATTEMPTS} attempts - "
                         f"{type(e).__name__}: {e}"
                     )
                     self._network_down_this_cycle = True
@@ -1270,7 +1270,7 @@ class OpenMeteoForecast:
                     # ERROR. The 3-of-4 fallback / cache keeps the manager running.
                     self.logger.warning(
                         f"[OpenMeteo] {array_cfg['name']}: HTTP "
-                        f"{response.status_code} (server-side, transient) — "
+                        f"{response.status_code} (server-side, transient) - "
                         f"using cached/partial forecast"
                     )
                 else:
@@ -1319,7 +1319,7 @@ class OpenMeteoForecast:
             if clamped:
                 self.logger.debug(
                     f"[OpenMeteo] {array_cfg['name']}: clamped {clamped} "
-                    f"implausible GTI samples to [0, {GTI_MAX_WM2:.0f}] W/m²"
+                    f"implausible GTI samples to [0, {GTI_MAX_WM2:.0f}] W/m2"
                 )
 
             self._save_array_cache(array_cfg["name"], result)
@@ -1461,7 +1461,7 @@ class OpenMeteoForecast:
         if not records:
             return 1.0
 
-        current_month = datetime.now().strftime("%Y-%m")
+        current_month = london_now().strftime("%Y-%m")         # London's month, not the host's
 
         same_month = [
             r for r in records
@@ -1641,7 +1641,7 @@ class OpenMeteoForecast:
             # and the script reading this file plans the night on it.
             if not hourly_out:
                 self.logger.warning(
-                    "[OpenMeteo] No hourly buckets to publish — optimiser file left as it was")
+                    "[OpenMeteo] No hourly buckets to publish - optimiser file left as it was")
                 return
 
             cached_time = self._cached_time or time.time()
@@ -1670,8 +1670,8 @@ class OpenMeteoForecast:
 
             self.logger.debug(
                 f"[OpenMeteo] Wrote optimiser file: {len(hourly_out)} slots, "
-                f"today {today_kwh:.1f} kWh (raw {raw_today_kwh:.1f}, ×{factor_today:.3f}), "
-                f"tomorrow {tomorrow_kwh:.1f} kWh (raw {raw_tomorrow_kwh:.1f}, ×{factor_tomorrow:.3f})"
+                f"today {today_kwh:.1f} kWh (raw {raw_today_kwh:.1f}, x{factor_today:.3f}), "
+                f"tomorrow {tomorrow_kwh:.1f} kWh (raw {raw_tomorrow_kwh:.1f}, x{factor_tomorrow:.3f})"
             )
 
         except Exception as e:
@@ -1832,7 +1832,7 @@ class OpenMeteoForecast:
                 if _cached_today != _local_today:
                     self.logger.warning(
                         f"[OpenMeteo] Disk cache is for {_cached_today}, not today "
-                        f"({_local_today}) — skipping pre-warm; first fetch will refresh."
+                        f"({_local_today}) - skipping pre-warm; first fetch will refresh."
                     )
                     return
 
@@ -1866,7 +1866,7 @@ class OpenMeteoForecast:
             stale_h = (CACHE_TTL / 3600.0) * 6   # warn if older than 3 hours
             if age_h > stale_h:
                 self.logger.warning(
-                    f"[OpenMeteo] Stale disk cache (age {age_h:.1f}h) — data may be outdated"
+                    f"[OpenMeteo] Stale disk cache (age {age_h:.1f}h) - data may be outdated"
                 )
             else:
                 self.logger.info(
@@ -1916,7 +1916,7 @@ class OpenMeteoForecast:
         self._tz_warned = True
         self.logger.error(
             "[OpenMeteo] No Europe/London time zone available (neither zoneinfo "
-            "nor pytz) — Open-Meteo returns LOCAL times, so dawn detection and "
+            "nor pytz) - Open-Meteo returns LOCAL times, so dawn detection and "
             "the hourly slot keys cannot be trusted."
         )
 

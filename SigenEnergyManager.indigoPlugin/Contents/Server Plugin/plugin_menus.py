@@ -97,16 +97,48 @@ class MenusActionsMixin:
         its place. The stand-down is put back as it was. Flux still waits its
         usual few clear ticks before it claims, and the manager has the inverter
         meanwhile, as it would have had anyway.
+
+        WHAT IS KNOWN, AND NO MORE (audit of batch D). Each force command is
+        several writes: Remote EMS on, a mode, one or two limits. A False says
+        one of them failed, not which, so a mode or a limit may already be set.
+        The line said "Nothing was changed", which was a guess. With nothing
+        else driving the inverter, Self Consumption is written again here (it
+        resets the mode and both limits) and, if that is not confirmed either,
+        the per-tick hand-back retry asks until it is. Where something was
+        already running it is left alone: it is still what the flags describe,
+        and the register check that runs every minute puts its mode and limits
+        back. Only with no connection at all is it certain nothing was sent.
         """
         for key, value in before.items():
             if value is None:
                 self.store.pop(key, None)
             else:
                 self.store[key] = value
-        why = ("the inverter refused the command or did not answer"
-               if self.modbus else "the plugin has no connection to the inverter")
-        log(f"[Action] {what} did not take effect: {why}. Nothing was changed, and "
-            f"the Flux controller is not held back by it.", level="WARNING")
+        flux = "The Flux controller is not held back by it."
+        if not self.modbus:
+            log(f"[Action] {what} did not take effect: the plugin has no connection "
+                f"to the inverter. Nothing was sent. {flux}", level="WARNING")
+            return
+        head = (f"[Action] {what} did not take effect: the inverter refused the "
+                f"command or did not answer. The command is several writes and some "
+                f"of them may have reached the inverter before it failed.")
+        if self._inverter_in_use():
+            log(f"{head} What was running before is still the plugin's to drive, and "
+                f"its register check, which runs every minute, puts the mode and the "
+                f"limits back. {flux}", level="WARNING")
+            return
+        try:
+            confirmed = bool(self.modbus.set_self_consumption())
+        except Exception:                                    # noqa: BLE001
+            confirmed = False
+        if confirmed:
+            log(f"{head} Self Consumption was written again and the inverter "
+                f"confirmed it. {flux}", level="WARNING")
+            return
+        self.store["vpp_handback_pending"] = True
+        log(f"{head} Self Consumption was asked for again and the inverter did not "
+            f"confirm that either, so it is asked again on every tick until it "
+            f"answers. {flux}", level="WARNING")
 
     def actionForceGridImport(self, action):
         """Action: Force immediate grid import. Clamps to the bounds the ConfigUI
@@ -120,7 +152,7 @@ class MenusActionsMixin:
             # answer. Pause the manager first if the window really must be overridden.
             _vpp_state = self.store.get("vpp_state", VPP_IDLE)
             if _vpp_state in (VPP_PRE_CHARGING, VPP_ACTIVE):
-                log(f"[Action] Force grid import REFUSED — a VPP window is "
+                log(f"[Action] Force grid import REFUSED - a VPP window is "
                     f"{_vpp_state} and importing now would forfeit the export "
                     f"premium. Pause the manager first if you need to override it.",
                     level="WARNING")
@@ -168,8 +200,10 @@ class MenusActionsMixin:
             if self.modbus and self.modbus.night_export(discharge_w):
                 if self.store.get("import_active"):
                     self._restore_import_cutoff()          # v5.100.0
+                was_exporting = bool(self.store.get("export_active"))
                 self.store["export_active"]  = True
                 self.store["import_active"]  = False
+                _note_export_started(self, was_exporting)
             else:
                 self._manual_force_failed("Force Grid Export", flux_before)
 
@@ -187,10 +221,12 @@ class MenusActionsMixin:
             flux_before = self._flux_preempt_before()
             self._flux_preempt("a Force Daytime Export action")
             inv_max_w = int(_as_float(self.pluginPrefs.get("inverterMaxKw"), 10.0) * 1000)
-            log("[Action] Force daytime export: mode 0x05 (Discharge PV First) — test")
+            log("[Action] Force daytime export: mode 0x05 (Discharge PV First) - test")
             if self.modbus and self.modbus.daytime_export(inv_max_w):
+                was_exporting = bool(self.store.get("export_active"))
                 self.store["export_active"] = True
                 self.store["import_active"] = False
+                _note_export_started(self, was_exporting)
             else:
                 self._manual_force_failed("Force Daytime Export", flux_before)
 
@@ -279,9 +315,10 @@ class MenusActionsMixin:
     def menuRefreshAll(self):
         """Menu: Force refresh solar forecast + Octopus + re-evaluate manager.
 
-        Runs under _state_lock like every sibling action callback — unlocked it
-        raced the background tick, running the manager (store mutation + Modbus
-        writes) concurrently on two threads.
+        Takes no lock of its own (since v5.45.0). The two fetches go to the
+        network on this callback's thread, each bounded by its own timeout, and
+        must not hold _state_lock while they wait. _evaluate_manager takes the
+        lock itself, so the manager still never runs on two threads at once.
         """
         log("[Menu] Refresh All: fetching solar forecast, Octopus and re-evaluating...")
         # v5.45.0: no outer lock — the fetches run unlocked by design and
@@ -435,7 +472,7 @@ class MenusActionsMixin:
 
         rows = [r for r in records if r.get("solar_overflow_shadow")][-21:]
         if not rows:
-            log("[Shadow] No completed-day comparison available yet — first row is written at midnight")
+            log("[Shadow] No completed-day comparison available yet - first row is written at midnight")
             return True
         log(f"[Shadow] SOC-target pacing / Tracker vs Agile baseline ({len(rows)} days)")
         for row in reversed(rows):
@@ -445,7 +482,7 @@ class MenusActionsMixin:
             soc = s.get("observed_end_soc_pct")
             tracker = tariff.get("tracker_cost_gbp")
             agile = tariff.get("agile_cost_gbp")
-            costs = (f"Tracker £{tracker:.2f} / Agile £{agile:.2f}"
+            costs = (f"Tracker \u00a3{tracker:.2f} / Agile \u00a3{agile:.2f}"
                      if tracker is not None and agile is not None else
                      f"tariff coverage incomplete ({tariff.get('missing_price_slots', 0)} import slots)")
             samples = int(s.get("samples", 0) or 0)
@@ -460,8 +497,8 @@ class MenusActionsMixin:
                 verdict = (f"the stricter target withheld ~{export:.2f}kWh of export")
             else:
                 reason = str(s.get("skipped_reason") or "")
-                verdict = ("no comparison ran — " + reason if reason else
-                           "no comparison ran (no reason recorded — pre-v5.106.0 row)")
+                verdict = ("no comparison ran - " + reason if reason else
+                           "no comparison ran (no reason recorded - pre-v5.106.0 row)")
             log(
                 f"[Shadow] {row.get('date', '?')}: {pair}, samples={samples}; "
                 f"{verdict}; end SOC={soc if soc is not None else '?'}%; "
@@ -487,7 +524,7 @@ class MenusActionsMixin:
 
         rows = [r for r in records if r.get("bank_first")][-21:]
         if not rows:
-            log("[BankFirst] No completed-day record yet — the first row is written at midnight")
+            log("[BankFirst] No completed-day record yet - the first row is written at midnight")
             return True
 
         log(f"[BankFirst] Daytime export hold, last {len(rows)} days")
@@ -518,16 +555,16 @@ class MenusActionsMixin:
         _clip = sum(int(r["bank_first"].get("clip_boundary_minutes", 0)) for r in rows)
         _held = sum(float(r["bank_first"].get("export_withheld_kwh", 0.0)) for r in rows)
         if _clip == 0:
-            log(f"[BankFirst] No clip-boundary minutes across {len(rows)} days — holding "
+            log(f"[BankFirst] No clip-boundary minutes across {len(rows)} days - holding "
                 f"export back cost nothing measurable. {_held:.1f} kWh delayed, not lost.")
         else:
-            log(f"[BankFirst] {_clip} clip-boundary minutes across {len(rows)} days — solar "
+            log(f"[BankFirst] {_clip} clip-boundary minutes across {len(rows)} days - solar "
                 f"was being thrown away with the battery full. Lower the kWh threshold.",
                 level="WARNING")
         _promoted = [r["date"] for r in rows if r["bank_first"].get("promoted_local")]
         if _promoted:
             log(f"[BankFirst] Held then released as the forecast rose on {len(_promoted)} "
-                f"day(s) ({', '.join(_promoted)}) — marked * above. Since v5.106.0 that "
+                f"day(s) ({', '.join(_promoted)}) - marked * above. Since v5.106.0 that "
                 f"needs the forecast to clear the threshold by "
                 f"{BANK_FIRST_PROMOTE_MARGIN_KWH:.0f} kWh, not by any amount.")
         return True
@@ -536,7 +573,7 @@ class MenusActionsMixin:
         """Menu: Log current Tracker/Go/Flux rates from cached Octopus data."""
         rates = self.latest_rates_data
         if not rates:
-            log("[Tariff] No rates cached yet — run Refresh All first", level="WARNING")
+            log("[Tariff] No rates cached yet - run Refresh All first", level="WARNING")
             return True
 
         tariff_info = rates.get("tariff_info", {})
@@ -598,7 +635,7 @@ class MenusActionsMixin:
             log(f"[SavingSessions] Fetch failed: {exc}", level="WARNING")
             return
         if not data:
-            log("[SavingSessions] Could not read the account — see the warnings above.",
+            log("[SavingSessions] Could not read the account - see the warnings above.",
                 level="WARNING")
             return
 
@@ -765,7 +802,7 @@ class MenusActionsMixin:
         # Modbus
         log("Modbus inverter:")
         if not self.modbus:
-            log("  FAIL — Modbus not initialised (no inverter IP configured)",
+            log("  FAIL - Modbus not initialised (no inverter IP configured)",
                 level="ERROR")
         else:
             try:
@@ -776,55 +813,55 @@ class MenusActionsMixin:
                 if ok and self.modbus.connected:
                     inv = self.latest_inverter_data or {}
                     soc = inv.get("batterySoc", "unknown")
-                    log(f"  OK — connected, SOC {soc}%")
+                    log(f"  OK - connected, SOC {soc}%")
                 else:
-                    log("  FAIL — cannot connect to inverter", level="ERROR")
+                    log("  FAIL - cannot connect to inverter", level="ERROR")
             except Exception as exc:
-                log(f"  FAIL — {exc}", level="ERROR")
+                log(f"  FAIL - {exc}", level="ERROR")
 
         # Octopus
         log("Octopus API:")
         if not self.octopus or not self.octopus.api_key:
-            log("  SKIP — no Octopus API key configured")
+            log("  SKIP - no Octopus API key configured")
         else:
             try:
                 t = self.octopus.get_current_tariff(force=False)
                 if t:
-                    log(f"  OK — tariff {t.get('display_name', 'unknown')} "
+                    log(f"  OK - tariff {t.get('display_name', 'unknown')} "
                         f"({t.get('tariff_code', '')})")
                 else:
-                    log("  FAIL — could not detect tariff (auth or network)",
+                    log("  FAIL - could not detect tariff (auth or network)",
                         level="ERROR")
             except Exception as exc:
-                log(f"  FAIL — {exc}", level="ERROR")
+                log(f"  FAIL - {exc}", level="ERROR")
 
         # Open-Meteo
         log("Open-Meteo forecast:")
         try:
             data = self.latest_forecast_data
             if data and data.get("correctedTomorrowKwh") is not None:
-                log(f"  OK — tomorrow {data.get('correctedTomorrowKwh', 0):.1f} kWh "
+                log(f"  OK - tomorrow {data.get('correctedTomorrowKwh', 0):.1f} kWh "
                     f"(cache age {data.get('cache_age_hours', 0):.1f}h)")
             else:
-                log("  WARN — no forecast cached yet — try Menu > Refresh All Data Now",
+                log("  WARN - no forecast cached yet - try Menu > Refresh All Data Now",
                     level="WARNING")
         except Exception as exc:
-            log(f"  FAIL — {exc}", level="ERROR")
+            log(f"  FAIL - {exc}", level="ERROR")
 
         # Axle
         log("Axle VPP:")
         if not self.axle:
-            log("  SKIP — Axle integration disabled or no API key")
+            log("  SKIP - Axle integration disabled or no API key")
         else:
             try:
                 event = self.axle.get_next_event()
                 if event:
                     start = _local_time(event["start_time"], "%H:%M %d/%m")
-                    log(f"  OK — next event {start} ({event.get('import_export')})")
+                    log(f"  OK - next event {start} ({event.get('import_export')})")
                 else:
-                    log("  OK — connected, no event scheduled")
+                    log("  OK - connected, no event scheduled")
             except Exception as exc:
-                log(f"  FAIL — {exc}", level="ERROR")
+                log(f"  FAIL - {exc}", level="ERROR")
 
         # Pushover
         log("Pushover plugin:")
@@ -832,13 +869,13 @@ class MenusActionsMixin:
             po = indigo.server.getPlugin("io.thechad.indigoplugin.pushover")
             if po and po.isEnabled():
                 user = self._resolve_pushover_user()
-                log(f"  OK — plugin enabled, user token "
+                log(f"  OK - plugin enabled, user token "
                     f"{'set' if user else 'NOT SET'}")
             else:
-                log("  WARN — Pushover plugin not enabled (storm/VPP alerts skipped)",
+                log("  WARN - Pushover plugin not enabled (storm/VPP alerts skipped)",
                     level="WARNING")
         except Exception as exc:
-            log(f"  WARN — {exc}", level="WARNING")
+            log(f"  WARN - {exc}", level="WARNING")
 
         log("=" * 56)
         log("Self-test complete.")
@@ -851,7 +888,7 @@ class MenusActionsMixin:
             log("[PowerCut] No grid outages have been observed since plugin start.")
             return True
         log("=" * 56)
-        log("Power cut log — last 20 grid-status transitions")
+        log("Power cut log - last 20 grid-status transitions")
         log("=" * 56)
         for ev in events[-20:]:
             log(f"  {ev}")

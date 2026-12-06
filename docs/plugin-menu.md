@@ -13,7 +13,7 @@ These are under **Plugins → Sigenergy Manager**. Most of them write their answ
 | **Show Manager Status** | A summary of everything now — the battery, the solar, the grid, the house, the forecast, your tariff and what the plugin has decided. |
 | **Show Daily History (Last 7 Days)** | A line for each of the last seven days — solar made against the forecast, bought, sold, used, and whether the battery charged from the grid, sold, or ran an Axle event. |
 | **Show Bank-First Export Report** | The last three weeks of holding back daytime selling on smaller days — each day's forecast, how long selling was held, how much it kept back, how full the battery got, and whether any solar was lost as a result. [Selling to the grid](selling.md) explains the hold. |
-| **Show 90% vs 95% / Agile Shadow Comparison** | The last three weeks of the log-only comparison between your daytime charge target and the one you are thinking of, with the evening's imports priced on Tracker and Agile. Only filled in while **Log-only daytime-target comparison** is ticked. |
+| **Show Charge Target / Agile Shadow Comparison** | The last three weeks of the log-only comparison between your daytime charge target and the one you are thinking of, with the evening's imports priced on Tracker and Agile. Only filled in while **Log-only daytime-target comparison** is ticked. |
 | **Show Current Tariff Rates** | Your tariff and its prices for today and tomorrow, buying and selling. |
 | **Show Saving Sessions** | Whether you have joined Octopus Saving Sessions, how many Happy Hour tokens you hold, and each session still to come, with whether you are in it. It only reports — it never joins a session. |
 | **Show VPP Status** | Whether an Axle event is due, and when. |

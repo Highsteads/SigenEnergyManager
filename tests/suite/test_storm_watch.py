@@ -12,6 +12,7 @@
 # Date:        26-06-2026
 # Version:     1.0
 
+import io
 import os
 import sys
 import unittest
@@ -55,7 +56,7 @@ def _entry_legacy(level_code="3", atype="Wind", polygon=_COVERS):
 
 def _run(xml_bytes, **kwargs):
     cm = MagicMock()
-    cm.__enter__.return_value.read.return_value = xml_bytes
+    cm.__enter__.return_value = io.BytesIO(xml_bytes)   # a real stream: the fetch reads in pieces
     orig = storm_watch.urllib.request.urlopen
     storm_watch.urllib.request.urlopen = lambda req, timeout=None: cm
     try:

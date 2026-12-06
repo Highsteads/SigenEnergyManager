@@ -3797,10 +3797,6 @@ class TestGridOnlyDayAtItsOwnRate(unittest.TestCase):
         self.assertEqual(p._flux_status_payload()["mode"], "")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class TestThePausedSaleIsRemembered(_FluxCase):
     """5.150.6 (04-12-2026): a peak sale stopped for being too small is recorded, and
     the record is handed back to the planner, so the sale restarts in the same peak
@@ -3838,3 +3834,7 @@ class TestThePausedSaleIsRemembered(_FluxCase):
     def test_a_fresh_plugin_has_no_stamp(self):
         p, _when = self._at((18, 4))
         self.assertIsNone(p.store.get("flux_sale_paused_at"))
+
+
+if __name__ == "__main__":
+    unittest.main()

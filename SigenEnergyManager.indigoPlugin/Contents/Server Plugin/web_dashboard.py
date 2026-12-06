@@ -6,11 +6,16 @@
 #              Started from plugin.startup(), stopped on plugin.shutdown().
 # Author:      CliveS & Claude Opus 5
 # Date:        24-08-2026
-# Version:     1.7 (01-11-2026: a loopback caller is trusted only when the request
+# Version:     1.8 (06-12-2026: an answer that could not be built is HTTP 500 with
+#              fixed words, the fault itself going to the log; the token cookie is
+#              given to every caller who had to show the token, a tunnel visitor
+#              on this machine included; five more forwarding headers count as
+#              "came from outside".)
+# 1.7 - 01-11-2026: a loopback caller is trusted only when the request
 #              was addressed to this machine (Host 127.0.0.1/localhost/::1, or none)
 #              and carries no tunnel header. cloudflared and `tailscale serve` run on
 #              this Mac and connect from 127.0.0.1, so their visitors used to skip
-#              the token; a DNS-rebinding page did too.)
+#              the token; a DNS-rebinding page did too.
 # 1.6 - page moved out to dashboard.html; Chart.js bundle and the
 #              /chart.js route dropped with the charts. The seven JSON endpoints
 #              are unchanged - the Dashboards plugin proxies all of them.)
@@ -31,6 +36,7 @@ import math
 import os
 import socketserver
 import threading
+import time
 
 DASHBOARD_PORT = 8179
 
@@ -44,6 +50,16 @@ DASHBOARD_BIND_ALL      = ""
 # Name of the cookie that carries the token once a browser has presented it in
 # a query string, so the 5s poll does not have to repeat the token every time.
 AUTH_COOKIE = "sigen_dash"
+
+# What a caller is told when an answer could not be built (1.8). The fault's own
+# text stays in the log: it can name a file, a folder or an address, and the
+# caller needs none of that to know the answer failed.
+API_ERROR_TEXT = ("The plugin could not build this answer. "
+                  "The reason is in the Indigo event log.")
+
+# One warning per path in this many seconds; the page asks every five seconds,
+# and a fault that lasts would otherwise fill the log. The rest go to debug.
+API_ERROR_WARN_EVERY_S = 600
 
 def _json_safe(obj):
     """Recursively replace NaN/Infinity floats with None so the emitted JSON is
@@ -77,7 +93,7 @@ _FALLBACK_HTML = """<!DOCTYPE html>
 <h1>Sigenergy Monitor</h1>
 <p>The dashboard page (<code>dashboard.html</code>) is missing from the plugin
 bundle, so only this placeholder can be shown.</p>
-<p>The data API is unaffected — <a href="/api/status">/api/status</a> still
+<p>The data API is unaffected - <a href="/api/status">/api/status</a> still
 returns the live figures, and the Dashboards plugin reads it directly.</p>
 </body></html>
 """
@@ -162,8 +178,13 @@ class _DashboardHandler(http.server.BaseHTTPRequestHandler):
 
     # Headers a tunnel on this machine adds to what it forwards (1.7). A request
     # carrying any of them came from outside, whatever its socket address says.
-    _TUNNEL_HEADERS = ("Cf-Connecting-Ip", "Cf-Ray", "Tailscale-User-Login",
-                       "Tailscale-User-Name", "X-Forwarded-Host")
+    # 1.8 adds the five a general proxy sets, so one that rewrites Host to
+    # 127.0.0.1 is still seen for what it is. The Dashboards plugin's own
+    # request carries none of them.
+    _TUNNEL_HEADERS = ("Cf-Connecting-Ip", "Cf-Ray", "Cf-Visitor",
+                       "Tailscale-User-Login", "Tailscale-User-Name",
+                       "X-Forwarded-Host", "X-Forwarded-For", "X-Real-Ip",
+                       "Forwarded", "Via")
 
     def _addressed_to_this_machine(self):
         """True when the request names this machine as its host (1.7).
@@ -241,11 +262,32 @@ class _DashboardHandler(http.server.BaseHTTPRequestHandler):
                     return default
         return default
 
+    # path -> when its failure was last warned of (monotonic seconds). Shared by
+    # every handler: one is made for each connection.
+    _failures_said = {}
+
+    def _note_failure(self, exc):
+        """Say why an answer could not be built: a warning, then debug (1.8)."""
+        log = logging.getLogger("Sigenergy")
+        path = self.path.split("?", 1)[0]
+        line = (f"[Web] The dashboard could not answer {path}, so the caller was "
+                f"sent an error and no figures. The fault was {exc!r}.")
+        now = time.monotonic()
+        last = self._failures_said.get(path)
+        if last is None or now - last >= API_ERROR_WARN_EVERY_S:
+            self._failures_said[path] = now
+            log.warning(f"{line} While it lasts this is said once in ten minutes.")
+        else:
+            log.debug(line)
+
     def _send_api(self, producer):
         """Run a data producer and send JSON with a meaningful HTTP STATUS, so the
         browser consumers' `!r.ok` guards actually fire on failure. Errors used to
         be returned as HTTP 200 with an {error} body, which those guards never caught
-        (they then tried to render the error object as data)."""
+        (they then tried to render the error object as data).
+
+        1.8: the 500 carries fixed words. The fault's own text is logged, not
+        sent."""
         if self._plugin_ref is None:
             self._send(503, "application/json", b'{"error":"plugin not ready"}')
             return
@@ -256,7 +298,11 @@ class _DashboardHandler(http.server.BaseHTTPRequestHandler):
         try:
             code, body = 200, json.dumps(_json_safe(producer())).encode()
         except Exception as exc:
-            code, body = 500, json.dumps({"error": str(exc)}).encode()
+            code, body = 500, json.dumps({"error": API_ERROR_TEXT}).encode()
+            try:
+                self._note_failure(exc)
+            except Exception:                           # noqa: BLE001
+                pass            # the caller still gets its 500
         try:
             self._send(code, "application/json", body)
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
@@ -272,8 +318,14 @@ class _DashboardHandler(http.server.BaseHTTPRequestHandler):
             # A browser that authenticated with ?token= gets a cookie, so the
             # page's own 5s poll carries the token without it sitting in every
             # URL (and in the browser history, and in any referrer).
+            # 1.8: given to everyone who had to SHOW the token to get here. A
+            # visitor through a tunnel on this machine arrives from 127.0.0.1
+            # and must show it, so keying this on the socket address left
+            # them with a page whose every poll was refused.
             headers = None
-            if self._auth_token and not self._client_is_loopback():
+            trusted_local = (self._client_is_loopback()
+                             and self._addressed_to_this_machine())
+            if self._auth_token and not trusted_local:
                 headers = [("Set-Cookie",
                             f"{AUTH_COOKIE}={self._auth_token}; Path=/; "
                             f"HttpOnly; SameSite=Strict; Max-Age=31536000")]

@@ -75,7 +75,7 @@ class ResilienceMixin:
             return hours_since < POWER_CUT_LOCKOUT_HOURS
         except (ValueError, TypeError, AttributeError) as exc:
             log(
-                f"[PowerCut] Bad powerRestoredTime in prefs ({exc!r}) — "
+                f"[PowerCut] Bad powerRestoredTime in prefs ({exc!r}) - "
                 f"clearing and resuming normal operation",
                 level="WARNING",
             )
@@ -149,14 +149,14 @@ class ResilienceMixin:
                 surplus = (float(getattr(balance, "remaining_solar_kwh", 0.0))
                            - float(getattr(balance, "remaining_home_to_dusk_kwh", 0.0)))
                 log(
-                    f"[PowerCut] SOC {soc_str} — today's solar refills the "
+                    f"[PowerCut] SOC {soc_str} - today's solar refills the "
                     f"{soc_floor:.0f}% reserve on its own ({surplus:.1f} kWh surplus "
                     f"to dusk), so export re-enabled during lockout to protect solar",
                 )
             else:
                 log(
-                    f"[PowerCut] SOC {soc_str} ≥ {soc_floor:.0f}% "
-                    f"floor — export re-enabled during lockout to protect solar",
+                    f"[PowerCut] SOC {soc_str} at or above the {soc_floor:.0f}% "
+                    f"floor - export re-enabled during lockout to protect solar",
                 )
         self.store["power_cut_export_suppressed"] = suppressed
 
@@ -164,7 +164,7 @@ class ResilienceMixin:
         # Tied to the WINDOW (not the SOC override) so it fires once on expiry.
         prev_lockout = bool(self.store.get("power_cut_lockout_active", False))
         if prev_lockout and not within_window:
-            log("[PowerCut] Export lockout cleared — normal operation resumed")
+            log("[PowerCut] Export lockout cleared - normal operation resumed")
             self.store["power_cut_lockout_active"] = False
             self._trigger_event("powerCutLockoutCleared")
         else:
@@ -229,7 +229,7 @@ class ResilienceMixin:
             self.store["storm_override_logged_level"] = storm_level
         elif prev_suppressed and not suppress:
             log(
-                f"[Storm] SOC {soc_val:.0f}% >= {release_pct:.0f}% release point — "
+                f"[Storm] SOC {soc_val:.0f}% >= {release_pct:.0f}% release point - "
                 f"export re-enabled during storm to protect solar (reserve already banked)"
             )
         self.store["storm_export_suppressed"] = suppress
@@ -372,13 +372,40 @@ class ResilienceMixin:
             except Exception as exc:
                 log(f"[PowerCut] Email to {recipient} failed: {exc}", level="WARNING")
         else:
-            log("[PowerCut] No email recipient configured — email step skipped")
+            log("[PowerCut] No email recipient configured - email step skipped")
+
+    def _start_storm_watch(self):
+        """Run one storm check on a worker. False while one is still running,
+        so the tick tries again at its next pass and checks never stack up.
+
+        Each feed is given up on after storm_watch.FEED_DEADLINE_S, so a worker
+        cannot stay alive for ever and stop every later check from starting.
+        """
+        worker = getattr(self, "_storm_worker", None)
+        if worker is not None and worker.is_alive():
+            return False
+        worker = threading.Thread(target=self._storm_watch_worker,
+                                  name="SigenStormWatch", daemon=True)
+        self._storm_worker = worker
+        worker.start()
+        return True
+
+    def _storm_watch_worker(self):
+        try:
+            self._check_storm_watch()
+        except Exception as exc:                        # noqa: BLE001
+            log(f"[Storm] The storm check stopped on a fault, so the storm level "
+                f"is as it was. It runs again at the next check. The fault was "
+                f"{exc!r}.", level="ERROR")
 
     def _check_storm_watch(self):
         """
         Poll the MeteoAlarm CAP feed for incoming wind/storm risk covering the
         configured site.  Updates self.store['storm_level'] and sends a Pushover
         alert when the level escalates.  Sends an all-clear when it drops to 'none'.
+
+        Reads the feeds with no lock held and merges under _state_lock. The tick
+        runs it on a worker (_start_storm_watch); the menu calls it directly.
         """
         loc_name = self.pluginPrefs.get("siteLocationName") or "your area"
         site_lat = (SITE_LATITUDE if SITE_LATITUDE is not None
@@ -391,8 +418,8 @@ class ResilienceMixin:
             # none set got warnings for somebody else's area. One line per run.
             if not self.store.get("storm_no_position_logged"):
                 self.store["storm_no_position_logged"] = True
-                log("[Storm] Storm check skipped — it needs your site latitude and "
-                    "longitude in Plugins → Sigenergy Manager → Configure")
+                log("[Storm] Storm check skipped - it needs your site latitude and "
+                    "longitude in Plugins > Sigenergy Manager > Configure")
             return
         self.store["storm_no_position_logged"] = False
         try:
@@ -458,9 +485,22 @@ class ResilienceMixin:
             # permanently-changed feed would be its own failure mode.
             fails = self.store.get("storm_poll_failures", 0) + 1
             self.store["storm_poll_failures"] = fails
+            owed = self.store.get("storm_feed_lost_owed") or ""
+            if prev_level == "none" and owed and alerted_level != "none":
+                # THE "FEED LOST" MESSAGE THAT DID NOT GO (audit of batch D). It was
+                # tried once, at the poll that released the reserve; by the next
+                # poll the level read "none", so the branch below was never
+                # entered again and nobody was told until the feed came back. It
+                # is now tried at every failed poll until it goes, the rule every
+                # other storm message follows.
+                log(f"[Storm] The feeds are still not answering ({reason}). The message "
+                    f"about the released {owed} reserve did not go before, so it is "
+                    f"tried again.", level="WARNING")
+                _storm_feed_lost_message(self, owed)
+                return
             if prev_level != "none" and fails >= STORM_POLL_FAIL_LIMIT:
                 log(
-                    f"[Storm] Feed unavailable for {fails} consecutive polls — "
+                    f"[Storm] Feed unavailable for {fails} consecutive polls - "
                     f"releasing the held '{prev_level}' storm reserve (any real "
                     f"warning has likely expired). Last error: {reason}",
                     level="WARNING",
@@ -468,19 +508,11 @@ class ResilienceMixin:
                 self.store["storm_level"] = "none"
                 if alerted_level != "none":
                     # The mark moves only when the message went (finding 40). Left
-                    # where it is, the all-clear below sends once the feed is back.
-                    if self._send_pushover(
-                        "Storm feed lost: the battery reserve is released",
-                        f"The storm warning feeds have not answered for about a day, "
-                        f"so the battery reserve kept for the {prev_level} warning has "
-                        f"been released. Check the Met Office yourself if storms are "
-                        f"still forecast.",
-                        priority="0",
-                    ):
-                        self.store["storm_alerted_level"] = "none"
-                        self._save_accumulators()
+                    # where it is, the message is tried again at each failed poll
+                    # (above), or the all-clear below sends once the feed is back.
+                    _storm_feed_lost_message(self, prev_level)
             else:
-                held = (f" — holding level '{prev_level}'"
+                held = (f" - holding level '{prev_level}'"
                         if prev_level != "none" else "")
                 log(f"[Storm] Poll failed ({fails} consecutive): {reason}{held}",
                     level="WARNING")
@@ -488,6 +520,9 @@ class ResilienceMixin:
 
         self.store["storm_poll_failures"] = 0
         self.store["storm_level"] = new_level
+        # The feed answers again, so a "feed lost" message still owed is no longer
+        # the news: the all-clear or the new warning below is.
+        self.store["storm_feed_lost_owed"] = ""
 
         # Log-on-change only — the 2-hourly no-change poll was producing ~24
         # heartbeat lines/day.  The reason line goes through log() (not raw

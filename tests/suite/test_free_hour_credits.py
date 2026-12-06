@@ -211,10 +211,10 @@ class TestNotifications(unittest.TestCase):
         led = paid_claim([779])
         first = fh.notifications(led, day_after(4))
         self.assertEqual(len(first), 1)
-        self.assertEqual(first[0][0], "Octopus has paid for the free hours")
-        self.assertIn("£7.79", first[0][1])
-        self.assertIn("32 kWh at 24.4p", first[0][1])
-        self.assertIn("Sunday 27 September", first[0][1])
+        self.assertEqual(first[0]["title"], "Octopus has paid for the free hours")
+        self.assertIn("£7.79", first[0]["body"])
+        self.assertIn("32 kWh at 24.4p", first[0]["body"])
+        self.assertIn("Sunday 27 September", first[0]["body"])
         self.assertEqual(fh.notifications(led, day_after(5)), [])
 
     def test_late_is_said_once_and_nothing_before_it(self):
@@ -223,7 +223,7 @@ class TestNotifications(unittest.TestCase):
         fh.set_meter_kwh(led, 6541, 16.0)
         self.assertEqual(fh.notifications(led, day_after(13)), [])
         late = fh.notifications(led, day_after(14))
-        self.assertEqual(late[0][0], "Still waiting for the free-hour credit")
+        self.assertEqual(late[0]["title"], "Still waiting for the free-hour credit")
         self.assertEqual(fh.notifications(led, day_after(15)), [])
 
     def test_short_is_said_again_only_when_the_amount_changes(self):
@@ -233,7 +233,7 @@ class TestNotifications(unittest.TestCase):
         fh.assign_credits(led, [credit("more", "2026-10-03", 100)])
         again = fh.notifications(led, day_after(6))
         self.assertEqual(len(again), 1)
-        self.assertIn("short", again[0][0])
+        self.assertIn("short", again[0]["title"])
 
     def test_every_message_is_plain_english(self):
         msgs = (fh.notifications(paid_claim([779]), day_after(4))
@@ -243,7 +243,8 @@ class TestNotifications(unittest.TestCase):
         fh.set_meter_kwh(led, 6541, 16.0)
         msgs += fh.notifications(led, day_after(15))
         self.assertEqual(len(msgs), 3)
-        for title, body in msgs:
+        for note in msgs:
+            title, body = note["title"], note["body"]
             text = title + body
             self.assertTrue(body.endswith("."), body)
             self.assertNotIn("|", text)

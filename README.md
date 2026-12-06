@@ -2,7 +2,7 @@
 
 **Runs a Sigenergy solar battery from Indigo, so the house buys as little from the grid as it can.**
 
-**Version:** 5.150.23 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
+**Version:** 5.150.24 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
 
 **[Read the full guide](https://highsteads.github.io/SigenEnergyManager/)** — setting up, how it decides what the battery does, and what to do when something goes wrong.
 
@@ -54,6 +54,8 @@ The [full guide](https://highsteads.github.io/SigenEnergyManager/) goes through 
 
 ## What's new
 
+**5.150.24 (6 December 2026)** - Deep review, sixth batch: settings, the dashboard, time zones and tidying. A phone message that could not be sent is now sent late with the day it was written, or dropped once it is out of date, and two free-hour notes no longer replace each other. A storm feed that hangs can no longer hold the manager up, and a restart keeps what the devices already knew. The status page says when it has failed where it used to send an empty answer, and never waits on Octopus. Every day and half hour is worked out on London time whatever zone the Mac is set to, on clock-change nights too. A blank or broken export limit falls back to 4 kW and says so. The menu item for the charge target comparison is now **Show Charge Target / Agile Shadow Comparison**, and **Open Dashboards** opens the hub with no key in the address. Once a day the log says how long the manager's passes took.
+
 **5.150.23 (6 December 2026)** - Deep review, fifth batch: Octopus, Axle and money. A day whose price is not known is now left out of a total and shown as unknown, where it used to count as costing nothing. A past moment is priced on the tariff the house was on that day, and the export price is read at the minute. An Axle window nobody will start is stood down, the next window is picked up on the same poll, and only a sign-in link for this house's own Axle site is used. Days away from home are marked and left out of the usage profile. The overnight fallback charge now carries what the house will use before sunrise, so it reaches its level in one go and no longer creeps up tick by tick. A raised charge limit left on the inverter after a pause is now always put back.
 
 **5.150.22 (6 December 2026)** - Deep review, fourth batch: messages, events and menus. A Pushover that could not be sent is now kept and tried again every half hour for a day, where a once-only message such as a Happy Hour note used to be lost. The power cut, storm and Axle shortfall alerts are rewritten as plain sentences that say what happened and what it means. A Saving Session that was full is no longer refused for good, and is announced once it is joined. The Export Stopped event now fires whatever stopped the export. A force action from the menu that fails says so and lets the Flux controller back in. A part of the main loop that mends itself now says so, with how many more times it failed.
@@ -67,8 +69,6 @@ The [full guide](https://highsteads.github.io/SigenEnergyManager/) goes through 
 **5.150.18 (4 December 2026)** - Nothing changes in what the plugin does. The last few VPP, ledger and Flux helpers move into the files that use them, word for word. This finishes splitting the plugin's largest file, which has gone from about 19,200 lines to about 4,200.
 
 **5.150.17 (4 December 2026)** - Nothing changes in what the plugin does. The code that decides what the battery does each tick moves into a file of its own, plugin_manager.py, word for word. This is the twelfth of these moves.
-
-**5.150.16 (4 December 2026)** - Nothing changes in what the plugin does. The code that updates the plugin's Indigo devices and variables moves into a file of its own, plugin_devices.py, word for word. This is the eleventh of several such moves.
 
 Every version is listed in the [version history](https://highsteads.github.io/SigenEnergyManager/changelog.html).
 

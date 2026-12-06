@@ -359,10 +359,14 @@ def span_words(slots, tz):
 
 
 def day_words(day, today):
-    if day == today:
-        return "today"
-    if day == today + timedelta(days=1):
-        return "tomorrow"
+    """today, tomorrow, or the day named. `today` None means there is no day to
+    count from (a note that may be read on a later day than it was written), so
+    the day is always named."""
+    if today is not None:
+        if day == today:
+            return "today"
+        if day == today + timedelta(days=1):
+            return "tomorrow"
     return f"{day:%A} {day.day} {day:%B}"
 
 

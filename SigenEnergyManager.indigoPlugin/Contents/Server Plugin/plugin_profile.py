@@ -49,7 +49,7 @@ class ProfileMixin:
             batt_w   = float(data.get("batteryPowerWatts", 0) or 0)
         except (TypeError, ValueError):
             return True
-        max_export_w = _as_float(self.pluginPrefs.get("maxExportKw"), 4.0) * 1000.0
+        max_export_w = _max_export_kw(self) * 1000.0
         if max_export_w > 0 and export_w >= PV_TRACKING_EXPORT_CAP_FRACTION * max_export_w:
             return False
         if soc >= 99.0 and batt_w <= 100.0:
@@ -249,13 +249,13 @@ class ProfileMixin:
         if list(self.store.get("day_uplifts") or []) != [mon_u, sat_u, sun_u]:
             if base and (mon or sat or sun):
                 m_base = sum(base) / len(base)
-                log(f"[Profile] Day uplifts measured over {DAY_UPLIFT_WINDOW_DAYS} days — "
+                log(f"[Profile] Day uplifts measured over {DAY_UPLIFT_WINDOW_DAYS} days - "
                     f"Tue-Fri mean {m_base:.1f} kWh from {len(base)} days, "
                     f"Monday x{mon_u:.2f} ({len(mon)} days), "
                     f"Saturday x{sat_u:.2f} ({len(sat)} days), "
                     f"Sunday x{sun_u:.2f} ({len(sun)} days)")
             else:
-                log(f"[Profile] Day uplifts are the defaults — Monday x{mon_u:.2f}, "
+                log(f"[Profile] Day uplifts are the defaults - Monday x{mon_u:.2f}, "
                     f"Saturday x{sat_u:.2f}, Sunday x{sun_u:.2f} (not enough history yet)")
         self.store["day_uplifts"]     = [mon_u, sat_u, sun_u]
         self.store["day_uplift_date"] = today
@@ -455,9 +455,9 @@ class ProfileMixin:
         tmrw_kwh = data.get("correctedTomorrowKwh", 0.0)
 
         if "No data" in status:
-            log(f"[Solar] WARNING: forecast unavailable ({status}) — night export condition 3 will block", level="WARNING")
+            log(f"[Solar] WARNING: forecast unavailable ({status}) - night export condition 3 will block", level="WARNING")
         elif tmrw_kwh == 0.0:
-            log(f"[Solar] WARNING: tomorrow forecast is 0.0 kWh (status: {status!r}) — night export condition 3 will block", level="WARNING")
+            log(f"[Solar] WARNING: tomorrow forecast is 0.0 kWh (status: {status!r}) - night export condition 3 will block", level="WARNING")
         elif self.debug:
             log(
                 f"[Solar] Today: {data.get('correctedTodayKwh', 0):.1f} kWh "
@@ -488,7 +488,7 @@ class ProfileMixin:
                 # warning would be ~1400 identical lines a day.
                 if not self.store.get("away_warned"):
                     self.store["away_warned"] = True
-                    log(f"[Away] Variable '{name}' does not exist — treating the "
+                    log(f"[Away] Variable '{name}' does not exist - treating the "
                         f"house as occupied. Set the correct name in Configure, "
                         f"or untick Away mode.", level="WARNING")
                 return False
@@ -498,7 +498,7 @@ class ProfileMixin:
             if not self.store.get("away_warned"):
                 self.store["away_warned"] = True
                 log(f"[Away] Could not read variable '{name}' "
-                    f"({type(exc).__name__}: {exc}) — treating the house as occupied.",
+                    f"({type(exc).__name__}: {exc}) - treating the house as occupied.",
                     level="WARNING")
             return False
 
@@ -518,7 +518,7 @@ class ProfileMixin:
             counts   = self.store["away_profile_count" if now_away else "home_profile_count"]
             real     = sum(1 for c in counts if c >= (AWAY_PROFILE_MIN_READINGS
                                                       if now_away else HOME_PROFILE_MIN_READINGS))
-            log(f"[Away] House is now {'EMPTY' if now_away else 'OCCUPIED'} — "
+            log(f"[Away] House is now {'EMPTY' if now_away else 'OCCUPIED'} - "
                 f"switching to the {'away' if now_away else 'occupied'} consumption "
                 f"profile ({real}/48 slots from real data)")
             # Rebuild immediately: the manager may evaluate before the next
@@ -535,7 +535,9 @@ class ProfileMixin:
         rather than the Octopus import meter (which shows only ~0.7 kWh/day on a
         near self-sufficient system instead of the real ~12-15 kWh/day load).
         """
-        now  = datetime.now()
+        # The London clock (06-12-2026): the profile's half-hours and day
+        # buckets are read back against London days, whatever zone the host is in.
+        now  = _london_wall_clock()
         slot = now.hour * 2 + (1 if now.minute >= 30 else 0)
         slot = max(0, min(47, slot))
         # v5.78.0: file the reading against whichever house this is. The away
@@ -580,7 +582,8 @@ class ProfileMixin:
         days = self.store.setdefault("home_profile_days", {})
         if not days:
             return
-        cutoff = (datetime.now() - timedelta(days=PROFILE_WINDOW_DAYS)).strftime("%Y-%m-%d")
+        cutoff = (_london_wall_clock()
+                  - timedelta(days=PROFILE_WINDOW_DAYS)).strftime("%Y-%m-%d")
         stale  = [d for d in days if d < cutoff]
         for d in stale:
             del days[d]
@@ -633,7 +636,7 @@ class ProfileMixin:
         pattern, not on every refresh.
         """
         try:
-            today  = datetime.now().date()
+            today  = _london_wall_clock().date()        # London's, as the records are
             cutoff = today - timedelta(days=DAY_UPLIFT_WINDOW_DAYS)
             with open(os.path.join(self.data_dir, "daily_history.json"),
                       "r", encoding="utf-8") as fh:
@@ -713,7 +716,7 @@ class ProfileMixin:
         habits belong to people at home, as the day shapes do). A setting that
         cannot be read is left out with one warning per value, not once a tick.
         """
-        if self.store.get("away_active"):
+        if self.store.get("away_active") or _flux_strategy is None:
             return ()
         warned = self.store.setdefault("routine_warned", [])
         out = []
@@ -723,7 +726,7 @@ class ProfileMixin:
             try:
                 habit = _flux_strategy.routine_from_settings(
                     WEEKLY_ROUTINE_WEEKDAY, span, kwh, name)
-            except ValueError as exc:
+            except (ValueError, TypeError, AttributeError) as exc:
                 key = f"{hours_key}={span}|{kwh_key}={kwh}"
                 if key not in warned:
                     warned.append(key)
@@ -831,20 +834,20 @@ class ProfileMixin:
             daily_kwh    = sum(profile)
             retained_days = len(self.store.get("home_profile_days", {}))
             if away:
-                source = "the away accumulator (no window — an empty house has no drift to track)"
+                source = "the away accumulator (no window - an empty house has no drift to track)"
             elif window_slots == 48:
                 source = f"the rolling {PROFILE_WINDOW_DAYS}-day window ({retained_days} days held)"
             elif window_slots:
                 source = (f"{window_slots}/48 slots from the rolling window "
                           f"({retained_days} days held), the rest from the lifetime mean")
             else:
-                source = (f"the lifetime mean — the window has {retained_days} day(s), "
+                source = (f"the lifetime mean - the window has {retained_days} day(s), "
                           f"and needs {PROFILE_MIN_WINDOW_DAYS} before it is trusted")
             log(
                 f"[Profile] {'Away' if away else 'Occupied'} consumption profile "
-                f"updated from inverter data — daily: {daily_kwh:.1f} kWh  "
+                f"updated from inverter data - daily: {daily_kwh:.1f} kWh  "
                 f"({real_slots}/48 slots from real data, "
-                f"{48 - real_slots} using default) — {source}"
+                f"{48 - real_slots} using default) - {source}"
             )
             # v5.15: republish sigen_site_config.json so the optimiser
             # script picks up the freshly-calibrated profile on its next run.
@@ -935,7 +938,7 @@ class ProfileMixin:
                 real_slots = sum(1 for c in counts if c >= HOME_PROFILE_MIN_READINGS)
                 away_real  = sum(1 for c in away_cnt if c >= AWAY_PROFILE_MIN_READINGS)
                 self.logger.info(
-                    f"Home load profile restored — {real_slots}/48 slots from real "
+                    f"Home load profile restored - {real_slots}/48 slots from real "
                     f"data ({away_real}/48 away), rolling window holds "
                     f"{len(self.store['home_profile_days'])}/{PROFILE_WINDOW_DAYS} days"
                     + ("  [house is currently EMPTY]" if self.store["away_active"] else "")

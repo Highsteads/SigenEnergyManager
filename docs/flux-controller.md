@@ -69,7 +69,7 @@ Shortfall reporting uses the actual reserve and later commitments.
 
 The full repository suite passed **1,772 tests, zero failures, errors or skips**.
 Ruff and `git diff --check` passed; PluginConfig XML parses. Default enable,
-commissioning and site-limit verification switches are false; reserve defaults to 20%.
+commissioning and site-limit verification switches are false; reserve defaulted to 20% at the time (15% since).
 
 The independent cases include back-to-back Axle 18:00–19:00 and Octopus
 19:00–20:00, overlaps, late events, cancellation, actual pre-charge ordering,

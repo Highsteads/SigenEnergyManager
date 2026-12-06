@@ -22,7 +22,7 @@
     </MenuItem>
 
     <MenuItem id="menuShowSolarOverflowShadow">
-        <Name>Show 90% vs 95% / Agile Shadow Comparison</Name>
+        <Name>Show Charge Target / Agile Shadow Comparison</Name>
         <CallbackMethod>menuShowSolarOverflowShadow</CallbackMethod>
     </MenuItem>
 

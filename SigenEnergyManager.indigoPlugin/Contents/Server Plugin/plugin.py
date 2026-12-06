@@ -131,8 +131,9 @@
 #              Claude Fable 5.2 (5.150.21 - deep review batch C: an unknown reading is not zero)
 #              Claude Fable 5.2 (5.150.22 - deep review batch D: messages kept and retried, plain alert text, export-stopped event)
 #              Claude Fable 5.2 (5.150.23 - deep review batch E: Octopus, Axle and money)
+#              Claude Fable 5.2 (5.150.24 - deep review batch F: settings, dashboard, London time, tidy)
 # Date:        06-12-2026 UK
-# Version:     5.150.23
+# Version:     5.150.24
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of
@@ -161,7 +162,11 @@ from zoneinfo import ZoneInfo  # noqa: F401  (used by the methods in plugin_devi
 # ============================================================
 
 sys.path.insert(0, os.getcwd())
-sys.path.insert(0, "/Library/Application Support/Perceptive Automation")
+# Review 06-12-2026: the shared folder goes at the END of the path. At the front it
+# won every import, so its own plugin_utils.py was the one that ran here and the
+# copy in this bundle, which is the one the tests exercise, never did. Nothing in
+# the bundle is called IndigoSecrets, so the credentials are still found.
+sys.path.append("/Library/Application Support/Perceptive Automation")
 # Master credentials file: IndigoSecrets.py at
 # /Library/Application Support/Perceptive Automation/IndigoSecrets.py
 # (renamed from `IndigoSecrets.py` on 10-May-2026 — see feedback_secrets_module_shadowing.md
@@ -276,14 +281,9 @@ try:
     from IndigoSecrets import INDIGO_URL
 except ImportError:
     INDIGO_URL = ""
-try:
-    from IndigoSecrets import INDIGO_API_KEY
-except ImportError:
-    INDIGO_API_KEY = ""
-try:
-    from IndigoSecrets import CLAUDEBRIDGE_BEARER_TOKEN
-except ImportError:
-    CLAUDEBRIDGE_BEARER_TOKEN = ""
+# INDIGO_API_KEY and CLAUDEBRIDGE_BEARER_TOKEN are no longer read (06-12-2026):
+# their one use was to put a full-control key in the address menuOpenDashboard
+# opened. The hub's public address needs none.
 
 try:
     from plugin_utils import log_startup_banner
@@ -339,6 +339,7 @@ from octopus_api      import SAVING_SESSION_TURN_DOWN, SAVING_SESSION_HAPPY_HOUR
 from octopus_api      import octopoints_to_pence as _points_to_pence  # noqa: F401  (used by the methods in plugin_menus.py)
 from octopus_api      import fixed_tou_window  # noqa: F401  (used by the methods in plugin_manager.py)
 from octopus_api      import carry_slots_forward_one_day  # noqa: F401  (used by the methods in plugin_tariffs.py)
+from octopus_api      import memory_only as _octopus_memory_only  # noqa: F401  (used by the methods in plugin_dashboard.py)
 
 # ── Weekend Happy Hour scheme (v5.107.0) ─────────────────────────────────────
 # All three are VENDOR FACTS read off Octopus's own pages on 15-09-2026 and all
@@ -403,6 +404,7 @@ from battery_manager  import (
 )
 from axle_api      import AxleAPI
 from storm_watch   import check_storm_level, check_met_office_level  # noqa: F401  (used by the methods in plugin_resilience.py)
+from storm_watch   import hazard_word as _storm_hazard_word
 from economics     import Economics  # noqa: F401  (used by the methods in plugin_accounting.py)
 # One lock for daily_history.json, shared by every writer (review 06-12-2026).
 # Used by the methods in plugin_accounting.py and plugin_tariffs.py.
@@ -585,6 +587,16 @@ FLUX_RECLAIM_TICKS         = 3
 # after the claim made Flux claim and hand back on every 10 s tick. Flux now
 # waits this long after a fault before it claims again. Handing back never waits.
 FLUX_FAULT_BACKOFF_S       = 60
+# The supervisor counts its own caught faults under this name. It must differ
+# from "Flux supervisor", the name of the tick stage that wraps it: sharing one
+# made that stage say "working again" on every tick of a lasting fault.
+FLUX_STEP_FAULT_NAME       = "Flux supervisor step"
+# The cheap window stays Flux's through that short wait (audit of batch D): one
+# fault between 2am and 4:58am handed the window to the manager's own import,
+# which then stood as another owner and kept Flux out of it. Not for ever: once
+# faults have gone on this long with no clear minute between them, the window
+# goes to the fallback, because a window nobody buys is the worse failure.
+FLUX_FAULT_GIVE_UP_S       = 180
 # 5.144.0: an Axle window wholly inside the peak stays with a sale already at the
 # cap. The sale must stay within this fraction of the export limit, and a shortfall
 # has this long to clear before the driver takes the paid window over.
@@ -1025,6 +1037,102 @@ def _atomic_write_json(path, data, indent=2):
     os.replace(tmp, path)
 
 
+def _flux_reserve_pct(owner):
+    """The Flux reserve from the settings, as a percentage of the battery.
+
+    A box left blank, or holding something that is not a number, gives the
+    house's own reserve (flux_strategy.DEFAULT_RESERVE_PCT, 15) and says so
+    once, and again only if the setting is put right and then goes wrong again.
+    A setting that has never been saved gives the same figure without comment:
+    it is what the dialog would save.
+    """
+    fallback = _flux_strategy.DEFAULT_RESERVE_PCT
+    raw = owner.pluginPrefs.get("fluxReservePct")
+    if raw is None:
+        return fallback
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        value = None
+    if value is not None and math.isfinite(value):
+        owner._flux_reserve_fallback_said = False
+        return value
+    if not getattr(owner, "_flux_reserve_fallback_said", False):
+        owner._flux_reserve_fallback_said = True
+        log(f"[Flux] The battery reserve in the plugin's settings is blank or is "
+            f"not a number, so the Flux controller is keeping back {fallback:.0f}% "
+            f"of the battery, the usual reserve for this house. Enter the reserve "
+            f"in the settings to choose another.", level="WARNING")
+    return fallback
+
+
+DEFAULT_MAX_EXPORT_KW = 4.0     # what the Configure dialog starts with
+
+
+def _max_export_kw(owner):
+    """The export limit from the settings, in kW, safe to do sums with.
+
+    Every reader comes through here: the Flux sale, the VPP, the planner and the
+    start-up reset read the limit whether "Enable grid export" is ticked or not,
+    and the Configure dialog does not check the box while it is hidden (export
+    off). So a limit that is blank, not a number, not finite, or outside the
+    0.5 kW to 100 kW the dialog allows reads as DEFAULT_MAX_EXPORT_KW (4 kW,
+    the figure the dialog starts with), and that is said once, and again only if
+    the setting is put right and then goes wrong again. A limit that has never
+    been saved gives the same figure without comment.
+    """
+    raw = owner.pluginPrefs.get("maxExportKw")
+    if raw is None:
+        return DEFAULT_MAX_EXPORT_KW
+    value = None
+    if not isinstance(raw, bool):
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            value = None
+    if value is not None and math.isfinite(value) and 0.5 <= value <= 100.0:
+        owner._max_export_fallback_said = False
+        return value
+    if not getattr(owner, "_max_export_fallback_said", False):
+        owner._max_export_fallback_said = True
+        log(f"[Export] The export limit in the plugin's settings is blank or is not "
+            f"a figure between 0.5 kW and 100 kW, so {DEFAULT_MAX_EXPORT_KW:g} kW is "
+            f"used, the limit the settings start with. Enter the limit your network "
+            f"operator allows in the settings to choose another.", level="WARNING")
+    return DEFAULT_MAX_EXPORT_KW
+
+
+def _write_private_text(path, text):
+    """Write a small secret so that nobody else can ever read it.
+
+    The file is made owner-only as it is created (mode 0600 in the open call,
+    then set again in case the umask or an old file said otherwise), under a
+    name of its own, and moved into place whole. open() followed by chmod left
+    it readable by every account on the Mac for a moment, and writing over a
+    file that already existed kept that file's wider mode. Raises OSError.
+    """
+    tmp = f"{path}.{os.getpid()}.new"
+    try:
+        os.unlink(tmp)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, str(text).encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def analyse_pack_balance(avg_c, max_c, min_c, packs=4, outlier_c=2.0):
     """Infer how the battery packs differ, from the three aggregates the
     inverter actually publishes. Pure — the test seam.
@@ -1435,7 +1543,8 @@ BATTERY_CAPACITY_KWH      = 35.04
 # Fallback export rate, pence per kWh, used only when no live or per-day rate is
 # known (Octopus Outgoing flat 12p, live here since 26-Mar-2026). It was written
 # out as a bare 12.0 in nine places, so a tariff change meant finding all nine.
-DEFAULT_EXPORT_RATE_P = 12.0
+# Defined once, in economics.py; battery_manager.py reads the same one.
+from economics import DEFAULT_EXPORT_RATE_P  # noqa: E402
 
 
 def _serialise_vpp_event(event):
@@ -1677,7 +1786,7 @@ def _warn_no_tzdb():
     if _TZ_WARN_STATE["warned"]:
         return
     _TZ_WARN_STATE["warned"] = True
-    log("No Europe/London time zone available (neither zoneinfo nor pytz) — "
+    log("No Europe/London time zone available (neither zoneinfo nor pytz) - "
         "local times are falling back to UTC and will be an hour out during "
         "BST. Tariff windows, midnight rollover and VPP daytime/dark detection "
         "are all affected.", level="ERROR")
@@ -1693,6 +1802,22 @@ def _london_now():
         _warn_no_tzdb()
         return datetime.now(timezone.utc)
     return datetime.now(timezone.utc).astimezone(tz)
+
+
+def _london_wall_clock():
+    """The time on a London clock now, as a NAIVE datetime, for labels.
+
+    The half-hourly rows and the peak-solar time are labelled in local time and
+    read back beside day boundaries that are London's (review 06-12-2026). They
+    used datetime.now(), which is the host's zone: the same thing on this Mac,
+    an hour or more out on a host set to anything else. With no time zone data
+    the host's clock is all there is, so it is used and said (once).
+    """
+    tz = _london_tz()
+    if tz is None:
+        _warn_no_tzdb()
+        return datetime.now()
+    return datetime.now(timezone.utc).astimezone(tz).replace(tzinfo=None)
 
 
 def _london_today():
@@ -1859,8 +1984,10 @@ def _duration_words(seconds):
         return ""
     if not math.isfinite(s) or s < 0:
         return ""
-    if s < 120:
-        n = int(round(s))
+    # Rounded first, then sorted into seconds or minutes: 119.6 read
+    # "120 seconds" when the test was made on the unrounded figure.
+    n = int(round(s))
+    if n < 120:
         return f"{n} second{'' if n == 1 else 's'}"
     minutes = int(round(s / 60.0))
     if minutes < 60:
@@ -1925,7 +2052,31 @@ def _log_session_once(owner, kind, event_id, message, level="INFO"):
     return True
 
 
-def _push_or_keep(owner, key, title, body, priority="0"):
+def _no_pushover_key(owner):
+    """True only when it is KNOWN that no Pushover user key is set anywhere.
+
+    An object with no preferences to read (a part-built plugin) cannot tell, and
+    that is not the same as "no key": False.
+    """
+    prefs = getattr(owner, "pluginPrefs", None)
+    if prefs is None:
+        return False
+    try:
+        return not (PUSHOVER_USER_TOKEN or prefs.get("pushoverUserToken", ""))
+    except Exception:                                   # noqa: BLE001
+        return False
+
+
+def _say_no_pushover_key_once(owner):
+    """One INFO line per run of the plugin: with no key, nothing is kept."""
+    if owner.store.get("no_pushover_key_said"):
+        return
+    owner.store["no_pushover_key_said"] = True
+    log("[Pushover] No Pushover user key is set, so messages that are written "
+        "once only are not kept to be sent later. Their words are in this log.")
+
+
+def _push_or_keep(owner, key, title, body, priority="0", **keep):
     """Send one Pushover; if it does not go, keep it to be tried again. True when sent.
 
     Review 06-12-2026, finding 77. For a message that can be written only once
@@ -1933,12 +2084,21 @@ def _push_or_keep(owner, key, title, body, priority="0"):
     sender's own "already told" mark stops a duplicate; this stops the loss. See
     unsent_pushes.py. A function and not a method, so that every sender uses the
     same code whatever object it runs on.
+
+    Audit of batch D. `keep` carries what lets a late message still be true
+    when it is read: kind, day, until, late_title and late_body (see
+    unsent_pushes.py). And with no Pushover user key set the message can never
+    go, so it is not kept: it was retried every half hour for a day and then
+    warned about.
     """
     if owner._send_pushover(title, body, priority=priority):
         return True
+    if _no_pushover_key(owner):
+        _say_no_pushover_key_once(owner)
+        return False
     now = time.time()
     owner.store["unsent_pushes"] = _unsent_pushes.add(
-        owner.store.get("unsent_pushes"), key, title, body, priority, now)
+        owner.store.get("unsent_pushes"), key, title, body, priority, now, **keep)
     # The first retry is a whole interval away, not on the next tick.
     owner.store["last_unsent_push_try"] = now
     log(f"[Pushover] \"{title}\" did not go, so it is kept and tried again every "
@@ -1949,6 +2109,44 @@ def _push_or_keep(owner, key, title, body, priority="0"):
         log(f"[Pushover] The kept message could not be saved ({exc!r}); it is "
             f"still held in memory.", level="WARNING")
     return False
+
+
+def _drop_kept_pushes(owner, matches, why):
+    """Take kept messages out of the list because they are no longer true.
+
+    `matches(entry)` picks them and `why` finishes the sentence "... is not sent
+    late: <why>." One INFO line each. Returns how many were dropped. The caller
+    saves: every caller is about to keep or send something and saves anyway.
+    """
+    kept, removed = _unsent_pushes.without(owner.store.get("unsent_pushes"), matches)
+    if not removed:
+        return 0
+    owner.store["unsent_pushes"] = kept
+    for item in removed:
+        log(f"[Pushover] The kept message \"{item['title']}\" is not sent late: {why}.")
+    return len(removed)
+
+
+# Why a kept message whose moment has passed is not sent, by its kind. Each
+# finishes the sentence "... is not sent late: <words>."
+_STALE_PUSH_WORDS = {
+    "booked":   "the free hours it is about are over",
+    "reminder": "the free hours it is about are over",
+    "hold":     "the day it is about has begun",
+}
+_STALE_PUSH_DEFAULT = "what it says has passed"
+
+
+def _counted(n, noun):
+    """one kept message, three kept messages: a count with its noun."""
+    return f"{_count_words(n)} {noun}{'' if n == 1 else 's'}"
+
+
+def _local_midnight_epoch(day):
+    """The moment the London day `day` begins, as epoch seconds, or None when
+    no time zone data can be read (the caller then sets no limit)."""
+    start = _london_localise(datetime(day.year, day.month, day.day))
+    return None if start is None else start.timestamp()
 
 
 def _save_prefs_now(owner, what):
@@ -1970,6 +2168,196 @@ def _save_prefs_now(owner, what):
             f"({exc!r}). It is kept in memory and saved when the plugin next "
             f"stops cleanly.", level="WARNING")
         return False
+
+
+def _write_var(owner, name, folder_id, value, only_if_changed=False):
+    """Write one of the plugin's Indigo variables by name. True when written.
+
+    False when the variable could not be found or made (_ensure_var has said
+    why). Review 06-12-2026: the id _ensure_var remembers was never checked
+    again, so a variable deleted in the Variables window, or deleted and made
+    again under the same name, was never written until the plugin restarted.
+    A write that fails now forgets the remembered id and tries once more, which
+    finds the variable under its name or creates it. A second failure is raised
+    for the caller to report in its own words.
+    """
+    for attempt in (1, 2):
+        var_id = owner._ensure_var(name, folder_id)
+        if not var_id:
+            return False
+        try:
+            if only_if_changed and indigo.variables[var_id].value == value:
+                return True
+            indigo.variable.updateValue(var_id, value)
+            return True
+        except Exception:                                       # noqa: BLE001
+            cache = getattr(owner, "_energy_var_ids", None)
+            if isinstance(cache, dict):
+                cache.pop(name, None)
+            if attempt == 2:
+                raise
+    return False
+
+
+def _who_holds_the_inverter(owner):
+    """The words for whatever is driving the inverter now, "" when nothing is."""
+    try:
+        if owner._flux_owns_control():
+            return "the Flux controller"
+        if (owner.store.get("vpp_state", VPP_IDLE) or VPP_IDLE) not in (VPP_IDLE, VPP_ANNOUNCED):
+            return "an Axle window"
+    except Exception:                                           # noqa: BLE001
+        pass
+    return ""
+
+
+def _note_tick_health(owner, seconds, now):
+    """Hand one finished pass of the loop to the tick-health record. Never raises."""
+    try:
+        _tick_stages.for_plugin(owner).note_tick(
+            seconds, now, _local_today_str(), _who_holds_the_inverter(owner))
+    except Exception:                                           # noqa: BLE001
+        pass
+
+
+# The two stretches of the day when the Flux controller trades, as an outage
+# report names them. London wall-clock times; the controller's own bounds live
+# in flux_strategy and are not read here, so this still works without it.
+MODBUS_OUTAGE_WINDOWS = ((dtime(2, 0), dtime(5, 0), "the 2am to 5am cheap window"),
+                         (dtime(16, 0), dtime(19, 0), "the 4pm to 7pm peak"))
+
+
+def _outage_windows_touched(start_epoch, end_epoch):
+    """Which of MODBUS_OUTAGE_WINDOWS a stretch of time overlapped, as words.
+
+    [] when it touched neither, and when London time cannot be worked out.
+    """
+    tz = _london_tz()
+    if tz is None:
+        return []
+    try:
+        start = datetime.fromtimestamp(float(start_epoch), tz)
+        end   = datetime.fromtimestamp(float(end_epoch), tz)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return []
+    touched = []
+    day = start.date()
+    for _ in range(8):          # a week of days is every window there is
+        for w_start, w_end, words in MODBUS_OUTAGE_WINDOWS:
+            begins = _london_localise(datetime.combine(day, w_start))
+            ends   = _london_localise(datetime.combine(day, w_end))
+            if (begins is not None and ends is not None and start < ends
+                    and end > begins and words not in touched):
+                touched.append(words)
+        if day >= end.date():
+            break
+        day += timedelta(days=1)
+    return touched
+
+
+def _modbus_recovery_line(fails, first_failure_at, now_epoch):
+    """The log line for the first good inverter read after one or more failed.
+
+    Review 06-12-2026 (finding 142): the line used to give only a count of
+    failed attempts, and because the attempts back off to one a minute and then
+    one every five, the count says little about how long the inverter was
+    silent. It now gives the length, the two clock times, and whether the
+    silence fell inside the cheap window or the peak, which is when it costs.
+    """
+    try:
+        fails = int(fails)
+    except (TypeError, ValueError):
+        fails = 0
+    attempts = _counted(fails, "failed attempt")
+    length   = ""
+    first    = _finite_or_none(first_failure_at, 3)
+    if first is not None and now_epoch >= first:
+        length = _duration_words(now_epoch - first)
+    if not length:
+        return (f"[Modbus] The inverter is answering again after {attempts}. "
+                f"How long it was silent is not known.")
+    line = (f"[Modbus] The inverter is answering again after {length} without a "
+            f"reading ({attempts}).")
+    tz = _london_tz()
+    if tz is None:
+        return line
+    start = datetime.fromtimestamp(first, tz)
+    end   = datetime.fromtimestamp(now_epoch, tz)
+    if start.date() == end.date():
+        span = f"from {_clock_words(start)} to {_clock_words(end)}"
+    else:
+        span = (f"from {_clock_words(start)} on {start.strftime('%A')} to "
+                f"{_clock_words(end)} on {end.strftime('%A')}")
+    touched = _outage_windows_touched(first, now_epoch)
+    if touched:
+        return f"{line} It was silent {span}, which overlapped {_join_and(touched)}."
+    return (f"{line} It was silent {span}, outside both the 2am to 5am cheap window "
+            f"and the 4pm to 7pm peak.")
+
+
+UPDATE_CHECK_URL = ("https://api.github.com/repos/Highsteads/SigenEnergyManager/"
+                    "releases/latest")
+
+
+def _version_tuple(text):
+    """(5, 150, 23) from "v5.150.23", () when it is not a version."""
+    clean = str(text or "").strip().lstrip("vV").split(" ", 1)[0]
+    try:
+        return tuple(int(x) for x in clean.split(".")[:3])
+    except (ValueError, AttributeError):
+        return ()
+
+
+def _update_check_worker(running_version, logger):
+    """Ask GitHub for the newest release and say so when it is newer. Never raises.
+
+    Runs on its own daemon thread (review 06-12-2026): the request used to run
+    inside startup(), where a GitHub or DNS fault held the first tick back by ten
+    seconds or more on every restart, the 2am and 4pm ones included. It touches
+    no plugin state: it reads the version it was given and writes log lines.
+    """
+    import urllib.request
+    try:
+        req = urllib.request.Request(
+            UPDATE_CHECK_URL,
+            headers={"User-Agent": f"SigenEnergyManager/{running_version}"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+        if not isinstance(payload, dict):
+            return
+        latest_raw = str(payload.get("tag_name") or payload.get("name") or "").strip()
+        latest, running = _version_tuple(latest_raw), _version_tuple(running_version)
+        if not latest or not running:
+            return
+        if latest > running:
+            page = payload.get("html_url") or "https://github.com/Highsteads/SigenEnergyManager/releases"
+            log(f"[Update] A newer version of this plugin is on GitHub: {latest_raw}. "
+                f"This one is {running_version}. See {page}")
+        else:
+            logger.debug(f"[Update] This plugin is up to date at {running_version}.")
+    except Exception as exc:                                    # noqa: BLE001
+        try:
+            logger.debug(f"[Update] The check for a newer version did not finish: {exc!r}")
+        except Exception:                                       # noqa: BLE001
+            pass
+
+
+def _note_export_started(owner, was_exporting):
+    """Fire the exportStarted event when an export starts that was not running.
+
+    The partner of _note_export_stopped (audit of batch D). The two manual
+    actions, Force Grid Export and Force Daytime Export, set export_active and
+    fired nothing, so the export they started was later stopped with an
+    exportStopped that had no exportStarted before it. Called with the flag's
+    value from BEFORE it was set, so forcing an export while one already runs
+    fires nothing more.
+    """
+    if was_exporting:
+        return
+    try:
+        owner._trigger_event("exportStarted")
+    except AttributeError:
+        pass
 
 
 def _note_export_stopped(owner, was_exporting):
@@ -2035,6 +2423,31 @@ def _vpp_shortfall_alert_text(event, current_soc, current_kwh, required_kwh,
 _STORM_ARTICLE = {"yellow": "a yellow", "amber": "an amber", "red": "a red"}
 
 
+def _storm_feed_lost_message(owner, level):
+    """Say that the reserve kept for `level` was released because the feeds went quiet.
+
+    The mark moves only when the message went. Until then the level is kept in
+    `storm_feed_lost_owed` (saved, so a restart does not lose it) and the next
+    failed poll tries again, as every other storm message is. The caller holds
+    the state lock.
+    """
+    if owner._send_pushover(
+        "Storm feed lost: the battery reserve is released",
+        f"The storm warning feeds have not answered for about a day, "
+        f"so the battery reserve kept for the {level} warning has "
+        f"been released. Check the Met Office yourself if storms are "
+        f"still forecast.",
+        priority="0",
+    ):
+        owner.store["storm_alerted_level"]  = "none"
+        owner.store["storm_feed_lost_owed"] = ""
+    elif owner.store.get("storm_feed_lost_owed") == str(level):
+        return                                  # still owed: nothing new to save
+    else:
+        owner.store["storm_feed_lost_owed"] = str(level)
+    owner._save_accumulators()
+
+
 def _storm_alert_text(level, reason, loc_name, now_utc, reserve_pct):
     """(title, body) of a storm escalation alert, built from the warning records.
 
@@ -2051,8 +2464,11 @@ def _storm_alert_text(level, reason, loc_name, now_utc, reserve_pct):
     hazards = []
     for w in at_level:
         for word in (w.get("hazards") or ()):
+            # One word per hazard: "wind" from one feed and "winds" from the other
+            # read "a warning for wind and winds".
+            word = _storm_hazard_word(word)
             if word not in hazards:
-                hazards.append(str(word))
+                hazards.append(word)
     starts = [w.get("start") for w in at_level
               if isinstance(w.get("start"), datetime) and w.get("start").tzinfo is not None]
     hazard = _join_and(hazards) if hazards else ""
@@ -2168,6 +2584,18 @@ def _finite_or_none(value, places):
     except (TypeError, ValueError):
         return None
     return round(number, places) if math.isfinite(number) else None
+
+
+def _pv_tracking_pct(ratio):
+    """Solar so far against the forecast, as a whole percent for the device state.
+
+    100 when there is no ratio yet (too early in the day to judge). A real 0.0
+    is 0: the panels made nothing against a forecast that expected something,
+    which is the one reading this state exists to show (review 06-12-2026, when
+    `ratio or 1.0` turned it into a healthy 100).
+    """
+    number = _finite_or_none(ratio, 4)
+    return 100 if number is None else int(round(100.0 * number))
 
 
 def _whole_or_none(value):
@@ -2605,11 +3033,13 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
         # 5.119.0: WHEN the anchor was taken, so a row is labelled with the period
         # its energy really covers rather than "the thirty minutes before now".
         self.store["hh_anchor_at"]         = None
+        self.store["hh_anchor_epoch"]      = None  # time.time() when that anchor was taken
         self.store["storm_level"]         = "none" # current storm level
         # Defaults; _load_accumulators() restores the persisted values (accumulators.json
         # is the plugin's reliable cross-restart store — written every poll) so an
         # already-active warning does not re-send its Pushover on every plugin restart.
         self.store["storm_alerted_level"] = "none" # level at which alert was last sent
+        self.store["storm_feed_lost_owed"] = ""    # level whose "feed lost" message has not gone yet
         self.store["storm_export_suppressed"] = False  # is export held off right now?
 
         # Power cut detection
@@ -2807,7 +3237,7 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
                 _wd = self.pluginPrefs.get("weekdayKwh")
                 if _wd not in (None, "") and abs(_as_float(_wd, 22.0) - 22.0) > 1.0:
                     self.pluginPrefs["mondayKwh"] = str(_wd)
-                    log(f"[Migration] weekdayKwh {_wd} carried over to mondayKwh — Monday is "
+                    log(f"[Migration] weekdayKwh {_wd} carried over to mondayKwh - Monday is "
                         f"its own figure now, so set it apart in Configure if your Monday differs")
 
             if not self.pluginPrefs.get("saturdayKwh") and not self.pluginPrefs.get("sundayKwh"):
@@ -2820,7 +3250,7 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
                     self.pluginPrefs["saturdayKwh"] = str(_legacy)
                     self.pluginPrefs["sundayKwh"]   = str(_legacy)
                     log(f"[Migration] weekendKwh {_legacy} carried over to both "
-                        f"saturdayKwh and sundayKwh — set them apart in Configure if "
+                        f"saturdayKwh and sundayKwh - set them apart in Configure if "
                         f"your Saturday and Sunday differ (they usually do)")
 
         # (The v5.9 pollInterval 60/120 -> 10s migration was DELETED in v5.43:
@@ -2875,7 +3305,7 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
                         self.store["raised_floor_unconfirmed"] = True
                         log(
                             f"[Manager] Flood prevention rehydrated from prefs: "
-                            f"target {_flood_prev_val:.0f}% — pre-drain still in progress"
+                            f"target {_flood_prev_val:.0f}% - pre-drain still in progress"
                         )
                 except (ValueError, TypeError):
                     pass
@@ -2886,12 +3316,12 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
         with step(self, "Axle window resume"):
             self._rehydrate_vpp_state()
 
-        # Set initial state images for all devices that already exist
-        # (deviceStartComm handles newly created devices; this handles existing ones on reload)
-        with step(self, "device states"):
-            for dev in indigo.devices.iter("self"):
-                with step(self, "one device's state"):
-                    self._set_device_initial_state(dev)
+        # Review 06-12-2026: the devices are no longer seeded here. Indigo calls
+        # deviceStartComm for every enabled device once startup() returns, on a
+        # reload as well as for a new device, and that is where the state list
+        # is refreshed first. A second pass here wrote every device twice and,
+        # on the first start after a state was added, wrote keys the server had
+        # not been told about yet.
         log(f"{PLUGIN_NAME} ready")
 
         try:
@@ -2965,10 +3395,7 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
             inv_kw     = _as_float(prefs.get("inverterMaxKw"), "10.0")
         except (TypeError, ValueError):
             inv_kw     = 10.0
-        try:
-            export_kw  = _as_float(prefs.get("maxExportKw"), "4.0")
-        except (TypeError, ValueError):
-            export_kw  = 4.0
+        export_kw = _max_export_kw(self)
         try:
             dawn_pct   = self._dawn_target_pct()
         except (TypeError, ValueError):
@@ -3283,7 +3710,7 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
         if not self.modbus.connected:
             log("[Shutdown] Could not reach the inverter to hand it back. It may still be "
                 "in a forced charge or export, or holding a raised charge or discharge "
-                "limit — check the Sigen app.", level="WARNING")
+                "limit - check the Sigen app.", level="WARNING")
             return
         not_done = []
         try:
@@ -3316,7 +3743,7 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
                             "limit and discharge floor were left in place as backstops)")
         if not_done:
             log("[Shutdown] The inverter was NOT fully handed back: "
-                + "; ".join(not_done) + " — check the Sigen app.", level="WARNING")
+                + "; ".join(not_done) + " - check the Sigen app.", level="WARNING")
         else:
             log("[Shutdown] Inverter handed back: Self Consumption, discharge floor at "
                 "the health cutoff, charge limit 100%")
@@ -3340,7 +3767,7 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
     SLEEP_LATCH_MAX_S = 300.0
 
     def prepare_to_sleep(self):
-        log("Mac going to sleep — returning inverter to self-consumption and stopping dashboard")
+        log("Mac going to sleep - returning inverter to self-consumption and stopping dashboard")
         # Latch FIRST, so no tick can start driving the inverter while we hand it
         # back (see _tick).
         self.store["mac_asleep_at"] = time.time()
@@ -3376,7 +3803,7 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
     prepareToSleep = prepare_to_sleep
 
     def wake_up(self):
-        log("Mac woke — restarting dashboard; modbus reconnects on next poll, manager re-evaluates within 60s")
+        log("Mac woke - restarting dashboard; modbus reconnects on next poll, manager re-evaluates within 60s")
         self.store["mac_asleep_at"] = None
         super().wake_up()
         # Stop any dashboard still held before making a new one (review
@@ -3470,6 +3897,10 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
                 # the first traceback at once, then one every ten minutes.
                 with _tick_stages.for_plugin(self).guard("tick", now):
                     self._tick(now)
+                # How long the pass took, kept for the once-a-day line and for a
+                # warning when a slow one held the controller back (finding 143).
+                tick_took = time.time() - now
+                _note_tick_health(self, tick_took, now)
                 # Sleep the REMAINDER of the interval, not the interval on TOP of
                 # the work. The tick was doing its work and then sleeping the full
                 # interval, so the real period was always (work + interval) and the
@@ -3481,7 +3912,7 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
                 # the sleep is still nearly the whole interval.
                 self.sleep(self._tick_sleep_seconds(
                     getattr(self, "modbus_poll_s", MODBUS_POLL_INTERVAL),
-                    time.time() - now))
+                    tick_took))
         except self.StopThread:
             pass
 
@@ -3544,7 +3975,7 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
             if now - asleep_at < self.SLEEP_LATCH_MAX_S:
                 return
             self.store["mac_asleep_at"] = None
-            log("[Sleep] The Mac did not go to sleep after all — resuming control")
+            log("[Sleep] The Mac did not go to sleep after all - resuming control")
         # EACH STAGE RUNS BY ITSELF (review 06-12-2026, tick_stages.py). One try
         # used to cover the whole tick, so a stage that raised skipped every stage
         # after it, on this tick and on each one that followed. `stage(...)`
@@ -3663,10 +4094,14 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
         with stage("scheduled import", now):
             self._check_scheduled_import()
 
-        # 10. Storm watch (every 2 hours)
+        # 10. Storm watch (every 2 hours) - on a worker, as the Octopus rates
+        #     are (06-12-2026). It reads two web feeds one after the other, and
+        #     inline a slow one held the whole tick: no Modbus poll and no Flux
+        #     supervision for half a minute or more, at a time set by when the
+        #     plugin started, so it could land in the 4pm sale or an Axle window.
         with stage("storm watch", now, "last_storm_watch", STORM_WATCH_INTERVAL):
-            if now - self.store["last_storm_watch"] >= STORM_WATCH_INTERVAL:
-                self._check_storm_watch()
+            if (now - self.store["last_storm_watch"] >= STORM_WATCH_INTERVAL
+                    and self._start_storm_watch()):
                 self.store["last_storm_watch"] = now
 
         # 10b. Saving Sessions — notify on newly-announced events, and refresh the
@@ -3802,7 +4237,7 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
                 # the back-off (22-09-2026 21:54); the new driver polls on the
                 # next tick.
                 self.logger.debug("[Modbus] Discarded a read from the replaced "
-                                  "driver — preferences were saved mid-cycle")
+                                  "driver - preferences were saved mid-cycle")
                 return
             self._apply_modbus_result(data)
 
@@ -3816,8 +4251,12 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
             fails = self.store.get("modbus_consecutive_failures", 0) + 1
             self.store["modbus_consecutive_failures"] = fails
             if fails == 1:
-                log("[Modbus] Inverter poll failed — holding last-known-good "
-                    "snapshot, backing off while offline", level="WARNING")
+                # When the silence began, so the recovery line can say how long
+                # it lasted (finding 142).
+                self.store["modbus_first_failure_at"] = time.time()
+                log("[Modbus] The inverter did not answer. The last good reading is "
+                    "kept, and it is asked again less often while it stays silent.",
+                    level="WARNING")
             if fails >= 10:
                 backoff = 300
             elif fails >= 3:
@@ -3832,9 +4271,11 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
             return
 
         if self.store.get("modbus_consecutive_failures", 0) > 0:
-            log(f"[Modbus] Inverter poll recovered after "
-                f"{self.store['modbus_consecutive_failures']} failed attempt(s)")
+            log(_modbus_recovery_line(self.store["modbus_consecutive_failures"],
+                                      self.store.get("modbus_first_failure_at"),
+                                      time.time()))
         self.store["modbus_consecutive_failures"] = 0
+        self.store["modbus_first_failure_at"]     = None
         data["_read_at"] = time.time()   # staleness stamp for _evaluate_manager
         self.latest_inverter_data = data
         self._house_cost_step(data)
@@ -3853,14 +4294,14 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
             # Outage started
             self.store["power_cut_started_at"] = now_utc
             event_str = (
-                f"{now_utc.strftime('%Y-%m-%d %H:%M')} UTC — grid LOST "
+                f"{now_utc.strftime('%Y-%m-%d %H:%M')} UTC - grid LOST "
                 f"({new_grid_status})"
             )
             self.store["power_cut_events"].append(event_str)
             # Cap log at 100 entries to bound memory
             if len(self.store["power_cut_events"]) > 100:
                 self.store["power_cut_events"] = self.store["power_cut_events"][-100:]
-            log(f"[PowerCut] Grid lost — entering {new_grid_status} mode",
+            log(f"[PowerCut] Grid lost - entering {new_grid_status} mode",
                 level="WARNING")
             self._save_accumulators()   # crash-safe copy — a restart mid-outage must not re-alert
             self._send_power_cut_notification("lost", detail=new_grid_status)
@@ -3878,7 +4319,7 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
                 else:
                     duration_str = f" (duration {seconds/3600:.1f} h)"
             event_str = (
-                f"{now_utc.strftime('%Y-%m-%d %H:%M')} UTC — grid RESTORED"
+                f"{now_utc.strftime('%Y-%m-%d %H:%M')} UTC - grid RESTORED"
                 f"{duration_str}"
             )
             self.store["power_cut_events"].append(event_str)
@@ -3899,7 +4340,7 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
                 # message quoting only the SOC floor makes an early resume look
                 # like a fault (live: 26-Jul-2026, export resumed at 74%).
                 log(
-                    f"[PowerCut] Grid restored after outage — export locked for "
+                    f"[PowerCut] Grid restored after outage - export locked for "
                     f"{POWER_CUT_LOCKOUT_HOURS:.0f} hours as precaution (export resumes "
                     f"early if SOC reaches {self._power_cut_lockout_soc_floor():.0f}%, or "
                     f"if today's solar can refill that reserve on its own)",
@@ -3914,13 +4355,13 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
                     _as_float(data.get("batterySoc"), None))
                 if outlook:
                     log(f"[PowerCut] Solar-refill outlook at restore: "
-                        f"{'RELEASES' if outlook['releases'] else 'holds'} — "
+                        f"{'RELEASES' if outlook['releases'] else 'holds'} - "
                         f"{outlook['surplus_kwh']:.1f} kWh spare vs "
                         f"{outlook['needed_kwh']:.1f} kWh needed, "
                         f"daytime={outlook['is_daytime']}")
                 self._trigger_event("powerCutLockoutStarted")
             else:
-                log("[PowerCut] Grid restored after outage (export disabled — "
+                log("[PowerCut] Grid restored after outage (export disabled - "
                     "no export lockout needed)", level="WARNING")
                 self._save_accumulators()   # clear the persisted outage marker (export branch saved above)
             self._send_power_cut_notification("restored", detail=duration_str,
@@ -4097,67 +4538,31 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
     # ================================================================
 
     def _check_for_update(self):
-        """Hit the GitHub releases API once per day and log if a newer plugin
-        version is available.  Best-effort — silent if offline or rate-limited.
+        """Ask GitHub, at most once a day, whether a newer version is out.
 
-        Stores the last-check timestamp in pluginPrefs so a plugin restart
-        doesn't re-query within 24h.  Compares the GitHub tag's leading
-        version digits (so 'v5.2' / 'v5.2.0' / '5.2' all parse equivalently).
+        Returns at once: the request runs on a daemon thread, which is returned
+        (None when a check was made in the last 24 hours). The time of the check
+        is kept in pluginPrefs so a restart does not ask again within the day,
+        whether or not GitHub answered.
         """
         last_check_str = self.pluginPrefs.get("lastUpdateCheck", "")
         try:
             last_check = datetime.fromisoformat(last_check_str)
         except (ValueError, TypeError):
             last_check = datetime.min
-        if (datetime.now() - last_check).total_seconds() < 86400:
+        if 0 <= (datetime.now() - last_check).total_seconds() < 86400:
             return   # already checked within the last 24 hours
 
-        import urllib.request
-        import urllib.error
-
-        url = ("https://api.github.com/repos/Highsteads/SigenEnergyManager/"
-               "releases/latest")
-        try:
-            req = urllib.request.Request(
-                url,
-                headers={"User-Agent": f"SigenEnergyManager/{self.pluginVersion}"},
-            )
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                payload = json.loads(resp.read().decode("utf-8", errors="replace"))
-        except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError) as exc:
-            self.logger.debug(f"[Update] Check failed (silent): {exc}")
-            return
-
-        latest_raw = (payload.get("tag_name") or payload.get("name") or "").strip()
-        if not latest_raw:
-            return
-
-        # Strip a leading 'v' / 'V' and any non-version suffix
-        clean = latest_raw.lstrip("vV").split(" ", 1)[0]
-
-        def _parse(s):
-            try:
-                return tuple(int(x) for x in s.split(".")[:3])
-            except (ValueError, AttributeError):
-                return ()
-
-        latest_tuple  = _parse(clean)
-        current_tuple = _parse(self.pluginVersion)
-        if not latest_tuple or not current_tuple:
-            return
-
-        if latest_tuple > current_tuple:
-            log(
-                f"[Update] New plugin version available: {latest_raw} "
-                f"(running {self.pluginVersion}). "
-                f"See {payload.get('html_url', 'https://github.com/Highsteads/SigenEnergyManager/releases')}"
-            )
-        else:
-            self.logger.debug(
-                f"[Update] Plugin is up to date ({self.pluginVersion})"
-            )
-
+        # Review 06-12-2026: stamped BEFORE the request, and the request made on
+        # a thread of its own. The stamp used to be written only after a good
+        # answer, so while GitHub could not be reached every restart waited out
+        # the ten-second timeout again before its first tick.
         self.pluginPrefs["lastUpdateCheck"] = datetime.now().isoformat()
+        worker = threading.Thread(target=_update_check_worker,
+                                  args=(str(self.pluginVersion), self.logger),
+                                  name="SigenUpdateCheck", daemon=True)
+        worker.start()
+        return worker
 
     # ================================================================
     # Trigger Events
@@ -4316,17 +4721,18 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
     # ================================================================
 
     def validatePrefsConfigUi(self, values_dict):
-        """Enforce the dawnSocTarget >= 15% floor AT SAVE TIME so the user sees
-        the constraint in the dialog — previously a saved 10-14% was silently
-        bumped back to 15 by a startup migration on the next restart, with the
-        XML default (10) contradicting the enforced minimum the whole time."""
+        """Refuse, at save time, the numbers the planner cannot work with.
+
+        The dawn target is held to 15-100% here so the owner sees the rule in the
+        dialog: a saved 10-14% used to be raised to 15 by a start-up migration on
+        the next restart, with nothing said. The field's own default is 15."""
         errors = indigo.Dict()
         raw = str(values_dict.get("dawnSocTarget", "")).strip()
         if raw:
             try:
                 if float(raw) < 15.0:
                     errors["dawnSocTarget"] = (
-                        "Minimum 15% — keeps a real buffer above the battery "
+                        "Minimum 15% - keeps a real buffer above the battery "
                         "health floor on poor solar days.")
                 elif not (float(raw) <= 100.0):     # written so that "nan" fails
                     errors["dawnSocTarget"] = "Enter a number (percent, 15-100)."
@@ -4395,7 +4801,12 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
             except ValueError:
                 errors["maxExportKw"] = "Enter a number (kW, e.g. 4.0)."
         # 5.150.0: the Sunday routine. Blank hours, blank energy or 0 switch one off.
+        # Review 06-12-2026: not when the Flux modules failed to import. That
+        # import is guarded so a broken half can never stop the plugin, and a
+        # check that needs it must not then stop every save of this dialog.
         for _name, hours_key, kwh_key, _dh, _dk in WEEKLY_ROUTINE_PREFS:
+            if _flux_strategy is None:
+                break
             try:
                 _flux_strategy.routine_from_settings(
                     WEEKLY_ROUTINE_WEEKDAY, values_dict.get(hours_key, ""),
@@ -4404,6 +4815,8 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
                 text = str(exc)
                 field_id = kwh_key if text.startswith("the energy") else hours_key
                 errors[field_id] = text[0].upper() + text[1:] + "."
+            except (TypeError, AttributeError):
+                errors[hours_key] = "Enter the hours as 9:00-12:00, or leave it blank."
         if errors:
             return (False, values_dict, errors)
         return (True, values_dict)
@@ -4509,7 +4922,7 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
                     f"siteArraysJson override.")
             except (ValueError, TypeError) as exc:
                 log(
-                    f"[Config] siteArraysJson parse failed ({exc}) — falling back "
+                    f"[Config] siteArraysJson parse failed ({exc}) - falling back "
                     f"to built-in default ARRAYS. Fix the JSON in PluginConfig.",
                     level="ERROR",
                 )
@@ -4517,7 +4930,7 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
             log(
                 "[Config] No site coordinates configured. Set LATITUDE / "
                 "LONGITUDE in IndigoSecrets.py OR fill in siteLatitude / "
-                "siteLongitude under Plugins → Sigenergy Manager → Configure. "
+                "siteLongitude under Plugins > Sigenergy Manager > Configure. "
                 "Solar forecast feature is disabled until both are set.",
                 level="ERROR",
             )
@@ -4647,7 +5060,7 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
                     "re-checks the inverter on its first tick.")
             else:
                 log("[Flux] A claim journal is outstanding, so the usual startup reset "
-                    "of the charge and discharge limits has been SKIPPED — lifting the "
+                    "of the charge and discharge limits has been SKIPPED - lifting the "
                     "charge cutoff now would remove the backstop from a mode that may "
                     "still be running. The supervisor reconciles on the first tick.",
                     level="WARNING")
@@ -4658,7 +5071,7 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
             # anything stale" pass: it dropped a bank-window charge cap, lifted an
             # import backstop and un-pinned a free hour's zero discharge, for the
             # minute until the verify pass put them back. Nothing is stale here.
-            log("[Init] Settings saved while the inverter is in use — the start-up "
+            log("[Init] Settings saved while the inverter is in use - the start-up "
                 "reset of its limits is skipped")
             self.modbus.connect()
         elif self.modbus.connect():
@@ -4667,7 +5080,7 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
             self.modbus.set_charge_limit(inverter_max_w)      # clear any stale charge cap
             self.modbus.set_charge_cutoff(100.0)              # ensure unrestricted charging
             if prefs.get("exportEnabled", False):
-                dno_startup_w = int(_as_float(prefs.get("maxExportKw"), 4.0) * 1000)
+                dno_startup_w = int(_max_export_kw(self) * 1000)
                 self.modbus.set_export_limit(dno_startup_w)
 
         log(

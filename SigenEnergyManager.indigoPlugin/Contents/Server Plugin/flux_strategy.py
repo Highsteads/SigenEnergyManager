@@ -242,7 +242,7 @@ MODE_SOLAR        = "solar"          # hand back to the existing manager
 # The resting state, about 19 hours a day. Still the decision's reason (the
 # status state and the dashboard show it); the plugin does not log it.
 OUTSIDE_WINDOWS_REASON = (
-    "outside the Flux windows — the battery runs the house, and self "
+    "outside the Flux windows - the battery runs the house, and self "
     "consumption and solar overflow are the existing manager's job, "
     "so Flux is not holding the inverter")
 MODE_DEFER        = "defer"          # something is missing — touch nothing
@@ -250,7 +250,7 @@ MODE_DEFER        = "defer"          # something is missing — touch nothing
 MAX_DECISION_MINUTES   = 25          # executor allows 30
 MIN_ARBITRAGE_MARGIN_P = 1.0
 DEFAULT_WEAR_P_PER_KWH = 5.0
-DEFAULT_RESERVE_PCT    = 20.0
+DEFAULT_RESERVE_PCT    = 15.0        # this house's reserve; the dialog's default is the same
 
 # 36 hours, not 3 (5.132.3). The prices are published as long-lived spans that carry
 # their own valid_from / valid_to, so an old fetch is not an old price. CliveS,
@@ -1519,7 +1519,7 @@ def _validate(inputs):
     if not inputs.enabled:
         raise FluxDeferred("the Flux strategy is switched off")
     if not inputs.commissioned:
-        raise FluxDeferred("commissioning has not been signed off — the physical "
+        raise FluxDeferred("commissioning has not been signed off - the physical "
                            "limits and the hand-back behaviour have not been proven "
                            "on this inverter")
     if not inputs.tariff_verified:
@@ -2050,7 +2050,7 @@ def _plan(inputs):
         _validate(inputs)
     except FluxDeferred as exc:
         return FluxDecision(mode=MODE_DEFER, owns=False, decision_at=inputs.now,
-                            reason=f"no Flux decision — {exc}",
+                            reason=f"no Flux decision - {exc}",
                             protect_soc_pct=floor_guess,
                             household_floor_pct=floor_guess)
 
@@ -2121,7 +2121,7 @@ def _plan(inputs):
                             + min_note + free_note))
             kept_kwh = min(buffer_kwh, max(0.0, buy_kwh - household_kwh - fill_kwh))
             arb_kwh  = max(0.0, buy_kwh - household_kwh - kept_kwh - fill_kwh)
-            reason  = (f"cheap window — buying about {buy_kwh:.1f} kWh at "
+            reason  = (f"cheap window - buying about {buy_kwh:.1f} kWh at "
                        f"{bands.import_cheap_p:.1f}p to {target_pct:.0f}%, of which "
                        f"{household_kwh:.1f} kWh is what the house and its "
                        f"commitments need")
@@ -2258,7 +2258,7 @@ def _plan(inputs):
                 sell_floor = min(100.0, float(math.ceil(
                     sell_floor + _pct(hold_kwh / site.one_way_efficiency,
                                       site.capacity_kwh))))
-            reason = (f"peak window — about {sell_now:.1f} kWh is spare above what "
+            reason = (f"peak window - about {sell_now:.1f} kWh is spare above what "
                       f"the house needs before 2am, selling at "
                       f"{bands.export_peak_p:.1f}p for a {margin_p:.1f}p margin after "
                       f"losses and wear, holding {sell_floor:.0f}% back")
@@ -2291,7 +2291,7 @@ def _plan(inputs):
     except FluxDeferred as exc:
         return FluxDecision(mode=MODE_DEFER, owns=False, decision_at=inputs.now,
                             protect_soc_pct=floor, household_floor_pct=floor,
-                            reason=f"no Flux decision — {exc}")
+                            reason=f"no Flux decision - {exc}")
 
 
 def commitment_signature(commitments):

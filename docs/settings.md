@@ -192,7 +192,7 @@ Messages go through the Pushover plugin for Indigo, which must be installed and 
 |---|---|
 | **Use the Flux strategy** | Off to start with. |
 | **Commissioning is signed off** | Off to start with. Both this and the box above must be ticked before the strategy does anything. |
-| **Keep this much battery back at all times** | 20% to start with. |
+| **Keep this much battery back at all times** | 15% to start with, which is also what is used if the box is left blank. |
 | **Battery wear to charge each traded kWh** | 5p to start with. |
 | **Most the site can safely import** | 10 kW to start with. |
 | **That import limit has been verified** | Off to start with. Until it is ticked, the strategy will not plan a grid charge. |

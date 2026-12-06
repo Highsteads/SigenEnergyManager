@@ -7,6 +7,10 @@ nav_order: 9
 
 The newest version is at the top. A fuller, technical record of the recent versions is in the [developer changelog](plugin-changelog.md).
 
+## 5.150.24 - 6 December 2026
+
+Deep review, sixth batch: settings, the dashboard, time zones and tidying. A phone message that could not be sent is now sent late with the day it was written, or dropped once it is out of date, and two free-hour notes no longer replace each other. A storm feed that hangs can no longer hold the manager up, and a restart keeps what the devices already knew. The status page says when it has failed where it used to send an empty answer, and never waits on Octopus. Every day and half hour is worked out on London time whatever zone the Mac is set to, on clock-change nights too. A blank or broken export limit falls back to 4 kW and says so. The menu item for the charge target comparison is now **Show Charge Target / Agile Shadow Comparison**, and **Open Dashboards** opens the hub with no key in the address. Once a day the log says how long the manager's passes took.
+
 ## 5.150.23 - 6 December 2026
 
 Deep review, fifth batch: Octopus, Axle and money. A day whose price is not known is now left out of a total and shown as unknown, where it used to count as costing nothing. A past moment is priced on the tariff the house was on that day, and the export price is read at the minute. An Axle window nobody will start is stood down, the next window is picked up on the same poll, and only a sign-in link for this house's own Axle site is used. Days away from home are marked and left out of the usage profile. The overnight fallback charge now carries what the house will use before sunrise, so it reaches its level in one go and no longer creeps up tick by tick. A raised charge limit left on the inverter after a pause is now always put back.

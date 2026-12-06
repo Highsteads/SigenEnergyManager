@@ -489,7 +489,7 @@ class TestAPauseThatDidNotLandIsRetried(unittest.TestCase):
                    "_start_octopus_refresh", "_refresh_consumption_profile",
                    "_settle_whole_house_costs", "_poll_vpp", "_save_accumulators",
                    "_publish_house_cost", "_save_house_cost", "_check_midnight",
-                   "_check_scheduled_import", "_check_storm_watch",
+                   "_check_scheduled_import", "_start_storm_watch",
                    "_check_saving_sessions", "_check_free_hour_credits",
                    "_log_halfhourly_to_db", "_write_energy_summary_variables",
                    "_scan_axle_mail", "_poll_axle_account",

@@ -328,13 +328,13 @@ class TestCreditNotesCountTheHours(unittest.TestCase):
         now = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
         notes = fhc.notifications(self._ledger(1), now)
         self.assertEqual(len(notes), 1)
-        title, body = notes[0]
+        title, body = notes[0]["title"], notes[0]["body"]
         self.assertIn("since the free hour on Sunday 1 November", body)
         self.assertNotIn("free hours", title + body)
 
     def test_two_hours_keep_the_plural(self):
         now = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
-        _title, body = fhc.notifications(self._ledger(2), now)[0]
+        body = fhc.notifications(self._ledger(2), now)[0]["body"]
         self.assertIn("since the free hours on", body)
 
 

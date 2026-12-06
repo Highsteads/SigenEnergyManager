@@ -225,7 +225,7 @@ class TariffsMixin:
                     _tail  = f"today {_now}, tomorrow {_tmrw}"
                 log(
                     f"[Octopus] Tariff: {tariff_info.get('display_name', tariff_key)} "
-                    f"({tariff_info.get('product_code', '?')}) — {_tail}"
+                    f"({tariff_info.get('product_code', '?')}) - {_tail}"
                 )
 
         except Exception as e:
@@ -320,10 +320,20 @@ class TariffsMixin:
                     if exp_today:
                         writes.append(("export_rates_today_json", json.dumps(exp_today)))
 
+            # Each variable by itself (review 06-12-2026): one that could not
+            # be written used to end the pass, so every variable after it in the
+            # list went stale with it.
+            not_written, last_error = [], None
             for name, value in writes:
-                var_id = self._ensure_var(name, folder)
-                if var_id:
-                    indigo.variable.updateValue(var_id, value)
+                try:
+                    _write_var(self, name, folder, value)
+                except Exception as exc:                        # noqa: BLE001
+                    not_written.append(name)
+                    last_error = exc
+            if not_written:
+                log(f"[Octopus] Could not write {_counted(len(not_written), 'tariff variable')} "
+                    f"this time: {_join_and(not_written)}. The others were written. "
+                    f"The last error was {last_error!r}.", level="WARNING")
             self.logger.debug(
                 f"[Octopus] Tariff vars written: today {len(today_slots)} slot(s), "
                 f"tomorrow {len(tomorrow_slots)} slot(s)"
@@ -1052,7 +1062,7 @@ class TariffsMixin:
             forced = (self.pluginPrefs.get("tariffOverride") or "").strip().lower()
             if forced in ("", "auto", "none"):
                 return
-            log(f"[Octopus] TARIFF OVERRIDE IS ON — the plugin is planning as though the "
+            log(f"[Octopus] TARIFF OVERRIDE IS ON - the plugin is planning as though the "
                 f"house were on '{forced}'. This is a rehearsal setting: it does not "
                 f"change what Octopus bills, and it should be set back to Automatic once "
                 f"the real tariff matches. Plugins -> Sigenergy Manager -> Configure.",

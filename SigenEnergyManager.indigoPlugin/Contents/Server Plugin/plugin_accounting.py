@@ -167,7 +167,7 @@ class AccountingMixin:
         if not self.export_mpan or not self.export_serial:
             result["available"] = False
             result["reason"]    = (
-                "Export MPAN/serial not configured — set OCTOPUS_EXPORT_MPAN "
+                "Export MPAN/serial not configured - set OCTOPUS_EXPORT_MPAN "
                 "and OCTOPUS_EXPORT_SERIAL in IndigoSecrets.py, or fill in "
                 "PluginConfig"
             )
@@ -379,7 +379,7 @@ class AccountingMixin:
         de.observe(readings, read_at, today, soc_pct=soc, recovery=recovery, fresh=fresh)
         if de.last_backwards:
             log(f"[Energy] Lifetime counter went BACKWARDS for {', '.join(de.last_backwards)} "
-                f"— the plant re-based it; re-anchored from here, so today's figure for it "
+                f"- the plant re-based it; re-anchored from here, so today's figure for it "
                 f"restarts at zero", level="WARNING")
         # Review 06-12-2026: and the two ways a figure can be too large to be a
         # day's energy. Each is said once, in words: a number that size in the
@@ -427,8 +427,17 @@ class AccountingMixin:
             return None
         return [day, list(keys)] if as_json else (day, tuple(keys))
 
-    def _project_daily_energy(self, data=None):
-        """Write DailyEnergy's figures into the legacy store keys (read-only projection)."""
+    def _project_daily_energy(self, data=None, new_day=False):
+        """Write DailyEnergy's figures into the legacy store keys (read-only projection).
+
+        `new_day` is passed by the midnight task. A figure that cannot be worked
+        out yet keeps the last one projected, which is right within a day and
+        wrong across midnight: there it is YESTERDAY'S total under today's name
+        (review 06-12-2026, a restart or outage spanning midnight). On a new
+        day such a key starts again from nothing and the day is marked partial
+        until the key has been read, so the planner and the solar-tracking
+        check treat today's totals as unfinished and do not plan on them.
+        """
         de = getattr(self, "daily_energy", None)
         if de is None:
             return
@@ -451,6 +460,8 @@ class AccountingMixin:
             chg = float(data["batteryDailyChargeKwh"])
         if dis is None and data.get("batteryDailyDischargeKwh") is not None:
             dis = float(data["batteryDailyDischargeKwh"])
+        # The keys today has no figure for yet (see the docstring).
+        awaited = set() if new_day else set(self.store.get("energy_keys_awaited") or ())
         for store_key, value in (
             ("pv_daily_kwh",                v["pv"]),
             ("grid_import_daily_kwh",       v["gridImport"]),
@@ -461,7 +472,12 @@ class AccountingMixin:
         ):
             if value is not None:                 # absent keeps the last projection
                 self.store[store_key] = float(value)
-        self.store["energy_day_partial"] = bool(t["partial"])
+                awaited.discard(store_key)
+            elif new_day:
+                self.store[store_key] = 0.0
+                awaited.add(store_key)
+        self.store["energy_keys_awaited"] = sorted(awaited)
+        self.store["energy_day_partial"] = bool(t["partial"]) or bool(awaited)
         residual = de.residual()
         if residual is not None:
             self.store["energy_balance_kwh"] = residual
@@ -606,7 +622,7 @@ class AccountingMixin:
                 "house", abs(gap),
                 max(ENERGY_BALANCE_ABS_KWH, ENERGY_HOUSE_FRACTION * float(device_home)),
                 f"derived house use {float(derived):.2f} kWh disagrees with the inverter's "
-                f"own daily counter {float(device_home):.2f} kWh by {gap:+.2f} kWh — the "
+                f"own daily counter {float(device_home):.2f} kWh by {gap:+.2f} kWh - the "
                 f"house anchor is wrong"))
         # 5.144.1: a check re-arms only once the gap is well inside its bound. On
         # 3-Nov-2026 the battery-charge counter ran about 0.5 kWh ahead of the import
@@ -638,7 +654,7 @@ class AccountingMixin:
             pv_w = 0
         if pv_w > self.store.get("peak_pv_w", 0):
             self.store["peak_pv_w"]    = pv_w
-            self.store["peak_pv_time"] = datetime.now().strftime("%H:%M")
+            self.store["peak_pv_time"] = _london_wall_clock().strftime("%H:%M")
 
     # ================================================================
     # Midnight Tasks
@@ -741,14 +757,14 @@ class AccountingMixin:
                 _acc_pv = self._energy_day_totals(yesterday).get("pv")
             except Exception as exc:
                 self.logger.warning(
-                    f"[Forecast] Settled PV for {yesterday} unavailable ({exc}) — "
+                    f"[Forecast] Settled PV for {yesterday} unavailable ({exc}) - "
                     "skipping the accuracy record rather than writing a wrong one")
             # A missing or zero total is not evidence of a dark day. Skipping keeps
             # the bands on real samples; recording a zero is what broke this.
             if _acc_pv is not None and float(_acc_pv) > 0.0:
                 self.forecast.record_accuracy(float(_acc_pv), date_str=yesterday)
             else:
-                log(f"[Forecast] No settled PV total for {yesterday} — accuracy "
+                log(f"[Forecast] No settled PV total for {yesterday} - accuracy "
                     "record skipped (the bias bands keep their existing samples)",
                     level="WARNING")
 
@@ -826,7 +842,7 @@ class AccountingMixin:
             _old_start = self.store.get("vpp_export_start_kwh", 0.0)
             self.store["vpp_export_start_kwh"] = _vpp_export_anchor_after_midnight(
                 _old_start, _pre_total)
-            vpp_log(f"[VPP] Window spans midnight — export anchor re-based "
+            vpp_log(f"[VPP] Window spans midnight - export anchor re-based "
                 f"({max(0.0, _pre_total - _old_start):.2f} kWh banked before the rollover)")
 
         # New day. v5.89.0: the daily figures derive from lifetime counters anchored
@@ -855,7 +871,7 @@ class AccountingMixin:
                         mb.mark_slow_read_due(*ENERGY_BLOCK_KEYS)
                     except Exception as exc:
                         self.logger.debug(f"[Energy] could not mark the energy blocks due: {exc}")
-            self._project_daily_energy()
+            self._project_daily_energy(new_day=True)
         else:
             for _k in ("pv_daily_kwh", "grid_import_daily_kwh", "grid_export_daily_kwh",
                        "home_daily_kwh", "battery_charge_daily_kwh", "battery_discharge_daily_kwh",
@@ -1240,18 +1256,39 @@ class AccountingMixin:
         worth investigating (cell imbalance, BMS calibration drift, etc.).
         """
         inv = self.latest_inverter_data or {}
-        soh = float(inv.get("batterySoh", 0.0) or 0.0)
-        if soh <= 0.0:
-            self.logger.debug("[SoH] No batterySoh reading yet — snapshot skipped")
+        soh = _finite_or_none(inv.get("batterySoh"), 4)
+        if soh is None or soh <= 0.0:
+            self.logger.debug("[SoH] No battery health reading yet, so no weekly entry was made.")
             return
 
         path = os.path.join(self.data_dir, "soh_history.json")
-        records = []
+        records, unreadable = [], None
         try:
             if os.path.exists(path):
                 with open(path, "r", encoding="utf-8") as f:
                     records = json.load(f)
-        except (OSError, ValueError):
+                if not isinstance(records, list):
+                    unreadable = "it does not hold a list of weekly readings"
+        except (OSError, ValueError) as exc:
+            unreadable = str(exc)
+
+        if unreadable is not None:
+            # Never write over a history that could not be read (review
+            # 06-12-2026, as daily_history.json has done since 02-10-2026). This
+            # used to start again from an empty list, so one damaged file cost
+            # every weekly reading the 52-week check compares against. The bad
+            # file is moved aside whole and this week starts a new one.
+            aside = f"{path}.unreadable-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+            try:
+                os.replace(path, aside)
+            except OSError as exc:
+                log(f"[SoH] The battery health history could not be read ({unreadable}) "
+                    f"and could not be moved aside ({exc}). This week's reading was not "
+                    f"written, so the file is left exactly as it is.", level="ERROR")
+                return
+            log(f"[SoH] The battery health history could not be read ({unreadable}). It "
+                f"was moved to {os.path.basename(aside)} untouched and a new file "
+                f"started. Nothing has been deleted.", level="ERROR")
             records = []
 
         records.append({"date": date_str, "soh": round(soh, 2)})
@@ -1259,16 +1296,18 @@ class AccountingMixin:
         if len(records) > 260:
             records = records[-260:]
         try:
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(records, f)
-        except OSError as exc:
-            self.logger.warning(f"[SoH] Cannot persist soh_history.json: {exc}")
+            # Written to a temporary file and moved into place, so a stop part
+            # way through cannot leave half a file behind.
+            _atomic_write_json(path, records, indent=None)
+        except (OSError, TypeError, ValueError) as exc:
+            self.logger.warning(f"[SoH] The battery health history could not be saved: {exc}")
 
         # Degradation checks — compare against 4-weeks and 52-weeks ago.
         def _lookup(n_weeks_ago):
             if len(records) < n_weeks_ago + 1:
                 return None
-            return records[-(n_weeks_ago + 1)].get("soh")
+            entry = records[-(n_weeks_ago + 1)]
+            return _finite_or_none(entry.get("soh"), 4) if isinstance(entry, dict) else None
 
         prev_month = _lookup(4)
         prev_year  = _lookup(52)
@@ -1278,13 +1317,13 @@ class AccountingMixin:
         if prev_month is not None and (prev_month - soh) > 1.0:
             log(
                 f"[SoH] WARNING: capacity dropped {prev_month - soh:.1f}% in 4 weeks. "
-                f"LFP norm is < 0.1%/4 weeks — investigate BMS / cell balance.",
+                f"LFP norm is < 0.1%/4 weeks - investigate BMS / cell balance.",
                 level="WARNING",
             )
         if prev_year is not None and (prev_year - soh) > 2.0:
             log(
                 f"[SoH] WARNING: capacity dropped {prev_year - soh:.1f}% in 52 weeks. "
-                f"Expected LFP degradation is ~0.3%/year — consider raising with installer.",
+                f"Expected LFP degradation is ~0.3%/year - consider raising with installer.",
                 level="WARNING",
             )
 
@@ -1362,8 +1401,11 @@ class AccountingMixin:
         if not os.path.exists(db_path):
             return
 
-        now_dt   = datetime.now()
-        slot_end = now_dt.strftime("%Y-%m-%dT%H:%M:%S")
+        # Labels in London time (review 06-12-2026): the day filters that read
+        # these rows back use London's date and London's 4pm.
+        now_dt    = _london_wall_clock()
+        now_epoch = time.time()
+        slot_end  = now_dt.strftime("%Y-%m-%dT%H:%M:%S")
         # 5.119.0: the row's energy is everything since the anchor, so its start
         # is the anchor's time. It used to be labelled "the thirty minutes before
         # now" whatever the gap, and at midnight (see _check_midnight_impl) the
@@ -1374,11 +1416,21 @@ class AccountingMixin:
         gap = None                                   # time since the anchor, when known
         try:
             anchor_at = datetime.fromisoformat(str(self.store.get("hh_anchor_at") or ""))
-            gap = now_dt - anchor_at
+            # THE GAP IS REAL ELAPSED TIME (review 06-12-2026). Taken from the
+            # two labels it was wrong on both clock-change nights: an hour long
+            # in March, so 2 hours 5 minutes read as 3 hours 5 and a good row
+            # was thrown away, and an hour short in October, so 3 and a half
+            # hours went into one row. The anchor now carries the moment it was
+            # taken; one saved before that has only its label, which is used.
+            anchor_epoch = _finite_or_none(self.store.get("hh_anchor_epoch"), 3)
+            if anchor_epoch is not None:
+                gap = timedelta(seconds=now_epoch - anchor_epoch)
+            else:
+                gap = now_dt - anchor_at
             if timedelta(0) < gap <= timedelta(hours=3):
                 slot_start_dt = anchor_at
-        except (TypeError, ValueError):
-            pass
+        except (TypeError, ValueError, OverflowError):
+            gap = None
         slot_start = slot_start_dt.strftime("%Y-%m-%dT%H:%M:%S")
 
         # v5.89.0: deltas of the LIFETIME counters between two writes. The old
@@ -1408,6 +1460,7 @@ class AccountingMixin:
             self.store["hh_anchor_lifetime"] = dict(snap)
             self.store["hh_anchor_soc_pct"]  = cur_soc
             self.store["hh_anchor_at"]       = slot_end
+            self.store["hh_anchor_epoch"]    = now_epoch
             self.store.pop("hh_anchor_restored", None)
             return True
 
@@ -1575,6 +1628,7 @@ class AccountingMixin:
         self.store["hh_anchor_lifetime"] = dict(snap)
         self.store["hh_anchor_soc_pct"]  = cur_soc
         self.store["hh_anchor_at"]       = slot_end
+        self.store["hh_anchor_epoch"]    = now_epoch
         return True
 
     # ------------------------------------------------------------------
@@ -1655,12 +1709,8 @@ class AccountingMixin:
             log(f"[HouseCost] No Sigenergy variable folder: {exc!r}", level="WARNING")
             return
         for name, value in zip(HOUSE_COST_VARIABLES, values):
-            var_id = self._ensure_var(name, folder_id)
-            if not var_id:
-                continue
             try:
-                if indigo.variables[var_id].value != value:
-                    indigo.variable.updateValue(var_id, value)
+                _write_var(self, name, folder_id, value, only_if_changed=True)
             except Exception as exc:
                 log(f"[HouseCost] Update failed '{name}': {exc!r}", level="WARNING")
 
@@ -1702,13 +1752,11 @@ class AccountingMixin:
                 ("sigen_decision_reason",    reason),
             ]
             for var_name, value in updates:
-                var_id = self._ensure_var(var_name, folder_id)
-                if var_id:
-                    try:
-                        indigo.variable.updateValue(var_id, value)
-                    except Exception as exc:
-                        log(f"[Energy Vars] Update failed '{var_name}': {exc}",
-                            level="WARNING")
+                try:
+                    _write_var(self, var_name, folder_id, value)
+                except Exception as exc:
+                    log(f"[Energy Vars] Update failed '{var_name}': {exc}",
+                        level="WARNING")
             # v5.41: republish the Octopus cost/rate variables from the bill-exact
             # ledger + economics (they had no active writer and went stale).
             self._write_cost_variables(folder_id)
@@ -1902,13 +1950,11 @@ class AccountingMixin:
         if not updates:
             return
         for name, value in updates:
-            vid = self._ensure_var(name, folder_id)
-            if vid:
-                try:
-                    indigo.variable.updateValue(vid, value)
-                except Exception as exc:
-                    log(f"[Cost Vars] update '{name}': {exc}", level="WARNING")
-        elec_rate = next((v for n, v in updates if n == "elec_unit_rate_p"), "—")
+            try:
+                _write_var(self, name, folder_id, value)
+            except Exception as exc:
+                log(f"[Cost Vars] update '{name}': {exc}", level="WARNING")
+        elec_rate = next((v for n, v in updates if n == "elec_unit_rate_p"), "-")
         # Log-on-change only: on Tracker the rate changes once a day, so the
         # ~48 identical heartbeat lines this produced were pure noise. The
         # routine confirmation drops to debug (Indigo's toggle, not log()).
@@ -2067,6 +2113,7 @@ class AccountingMixin:
             # so a restart during an active warning doesn't re-send the Pushover.
             "storm_alerted_level":       self.store.get("storm_alerted_level", "none"),
             "storm_level":               self.store.get("storm_level", "none"),
+            "storm_feed_lost_owed":      str(self.store.get("storm_feed_lost_owed") or ""),
             # Review 06-12-2026 (finding 9): the half-hourly record's anchors. They
             # lived in memory only, so every restart seeded them afresh and the
             # energy since the last row, plus the downtime, never reached
@@ -2077,6 +2124,7 @@ class AccountingMixin:
                                           else None),
             "hh_anchor_soc_pct":         self.store.get("hh_anchor_soc_pct"),
             "hh_anchor_at":              self.store.get("hh_anchor_at"),
+            "hh_anchor_epoch":           self.store.get("hh_anchor_epoch"),
             # Saving Sessions notified-event ids — not day-specific, persisted so a
             # restart between the announcement and the session can't re-send the push.
             "saving_sessions_notified":  list(self.store.get("saving_sessions_notified") or [])[-200:],
@@ -2193,6 +2241,8 @@ class AccountingMixin:
                 self.store["storm_alerted_level"] = data.get("storm_alerted_level")
             if data.get("storm_level"):
                 self.store["storm_level"] = data.get("storm_level")
+            if isinstance(data.get("storm_feed_lost_owed"), str):
+                self.store["storm_feed_lost_owed"] = data["storm_feed_lost_owed"]
             if data.get("saving_sessions_notified"):
                 self.store["saving_sessions_notified"] = list(data["saving_sessions_notified"])[-200:]
             if data.get("saving_sessions_join_refused"):
@@ -2341,6 +2391,10 @@ class AccountingMixin:
                 self.store["hh_anchor_lifetime"] = dict(_hh)
                 self.store["hh_anchor_soc_pct"]  = float(_hhsoc)
                 self.store["hh_anchor_at"]       = _hhat
+                # The moment the anchor was taken (absent in a file saved
+                # before it was kept; the recorder then uses the label).
+                self.store["hh_anchor_epoch"]    = _finite_or_none(
+                    data.get("hh_anchor_epoch"), 3)
                 self.store["hh_anchor_restored"] = True
             if isinstance(data.get("energy_yesterday_projection"), dict):
                 self.store["energy_yesterday_projection"] = data["energy_yesterday_projection"]

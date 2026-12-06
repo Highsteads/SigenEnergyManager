@@ -5,7 +5,7 @@
 #              stage that raises cannot stop the stages after it. Indigo-free.
 # Author:      CliveS & Claude Fable 5.2
 # Date:        06-12-2026
-# Version:     1.1
+# Version:     1.2
 #
 # WHY THIS MODULE EXISTS (review 06-12-2026, findings 1, 25, 92, 93 and 136)
 # ---------------------------------------------------------------------------
@@ -44,15 +44,50 @@
 # The same count-and-limit is offered to callers that catch their own
 # exceptions (note_failure / recovered), so the Flux supervisor's own error
 # line is limited in the same way.
+#
+# HOW LONG THE TICK TAKES (1.2, review 06-12-2026, finding 143). The Flux
+# supervisor and the Modbus poll share one thread with every other stage, so a
+# slow stage holds both back, and until now the only record of that was the gap
+# between two log timestamps. Each guard now times its stage, the loop reports
+# the length of each pass (note_tick), and two things are said:
+#   * once a day, one line: how many passes, the longest, the figure 95 in every
+#     100 came in under, and the slowest stage;
+#   * a WARNING when one pass takes longer than SLOW_TICK_S while the Flux
+#     controller or an Axle window holds the inverter, at most one every
+#     SLOW_TICK_WARN_EVERY_S, naming the stage that took the time.
+
+import math
+import time
+from datetime import datetime
 
 TRACEBACK_EVERY_S = 600.0   # at most one traceback per stage in this long
 MAX_BACKOFF_S     = 60.0    # a failed stage waits this long, or its own interval if shorter
+SLOW_TICK_S            = 30.0    # a pass longer than this is slow
+SLOW_TICK_WARN_EVERY_S = 600.0   # at most one slow-pass warning in this long
+MAX_TICK_SAMPLES       = 50000   # a day at a 5 s poll is about 17,000
+LOOP_GUARD_NAME        = "tick"  # the guard around the whole pass: not a stage
+
+
+def _seconds_words(seconds):
+    """0.4 seconds, 1 second, 12.5 seconds."""
+    text = f"{seconds:.1f}".rstrip("0").rstrip(".")
+    return f"{text} second{'' if text == '1' else 's'}"
+
+
+def _day_words(day):
+    """6 December from "2026-12-06"; the text itself when it is not a date."""
+    try:
+        d = datetime.strptime(str(day), "%Y-%m-%d")
+    except (TypeError, ValueError):
+        return str(day)
+    return f"{d.day} {d.strftime('%B')}"
 
 
 class _Guard:
     """One `with` block around one stage. Built by TickStages.guard()."""
 
-    __slots__ = ("_stages", "_name", "_now", "_stamp", "_interval", "_stamp_was")
+    __slots__ = ("_stages", "_name", "_now", "_stamp", "_interval", "_stamp_was",
+                 "_started")
 
     def __init__(self, stages, name, now, stamp, interval):
         self._stages    = stages
@@ -61,14 +96,18 @@ class _Guard:
         self._stamp     = stamp
         self._interval  = interval
         self._stamp_was = None
+        self._started   = None
 
     def __enter__(self):
         # Only a stage with unreported failures needs to know whether it ran.
         if self._stamp and self._stages.has_unreported(self._name):
             self._stamp_was = self._stages.stamp_value(self._stamp)
+        self._started = time.monotonic()
         return self
 
     def __exit__(self, exc_type, exc, tb):
+        if self._started is not None:
+            self._stages.note_stage_time(self._name, time.monotonic() - self._started)
         if exc_type is None:
             if self._stages.has_unreported(self._name) and self._ran():
                 self._stages.recovered(self._name)
@@ -106,6 +145,116 @@ class TickStages:
     def __init__(self, owner):
         self._owner  = owner
         self._faults = {}       # stage name -> {"last_log": epoch or None, "unreported": int, "total": int}
+        # Tick health (1.2). All of it is for the log only: nothing reads it to
+        # decide anything.
+        self._pass_stages  = {}     # stage name -> seconds, in the pass now running
+        self._day          = None   # the London date the figures below belong to
+        self._day_whole    = False  # False for the day the plugin started in
+        self._tick_times   = []     # seconds, one for each pass of the day
+        self._day_slowest  = None   # (seconds, stage name) over the day
+        self._slow_ticks   = 0      # passes over SLOW_TICK_S today
+        self._slow_held    = 0      # ... of which while something held the inverter
+        self._slow_last_warn  = None
+        self._slow_unreported = 0
+
+    # ---- tick health -------------------------------------------------------
+
+    def note_stage_time(self, name, seconds):
+        """Remember how long one stage took in the pass now running."""
+        if name == LOOP_GUARD_NAME:
+            return
+        try:
+            seconds = float(seconds)
+        except (TypeError, ValueError):
+            return
+        if not math.isfinite(seconds) or seconds < 0:
+            return
+        # A stage name is used once a pass; if it ever is not, keep the total.
+        self._pass_stages[name] = self._pass_stages.get(name, 0.0) + seconds
+
+    def note_tick(self, seconds, now, day, holding=""):
+        """Record one finished pass of the loop. Never raises.
+
+        `seconds` is how long the pass took, `now` the epoch time it started,
+        `day` the London date it belongs to ("2026-12-06") and `holding` the
+        words for whatever holds the inverter ("the Flux controller"), "" when
+        nothing does. Says the day's summary when the day changes and warns
+        about a slow pass while the inverter is held.
+        """
+        try:
+            self._note_tick(seconds, now, day, holding)
+        except Exception:                               # noqa: BLE001
+            pass                                        # a health line must never fail the loop
+        finally:
+            self._pass_stages = {}
+
+    def _note_tick(self, seconds, now, day, holding):
+        seconds = float(seconds)
+        if not math.isfinite(seconds) or seconds < 0:
+            return
+        if day != self._day:
+            if self._day is not None:
+                self._say_day_summary()
+                self._day_whole = True
+            self._day         = day
+            self._tick_times  = []
+            self._day_slowest = None
+            self._slow_ticks  = 0
+            self._slow_held   = 0
+        if len(self._tick_times) < MAX_TICK_SAMPLES:
+            self._tick_times.append(seconds)
+        slowest = max(self._pass_stages.items(), key=lambda kv: kv[1], default=None)
+        if slowest is not None and (self._day_slowest is None
+                                    or slowest[1] > self._day_slowest[0]):
+            self._day_slowest = (slowest[1], slowest[0])
+        if seconds <= SLOW_TICK_S:
+            return
+        self._slow_ticks += 1
+        if not holding:
+            return
+        self._slow_held += 1
+        last = self._slow_last_warn
+        if last is not None and 0 <= now - last < SLOW_TICK_WARN_EVERY_S:
+            self._slow_unreported += 1
+            return
+        more = ""
+        if self._slow_unreported:
+            n = self._slow_unreported
+            more = (f" {n} more slow {'pass' if n == 1 else 'passes'} went unreported "
+                    f"since the last warning.")
+        self._slow_last_warn, self._slow_unreported = now, 0
+        where = ""
+        if slowest is not None:
+            where = (f" Most of it went on the {slowest[0]} stage, which took "
+                     f"{_seconds_words(slowest[1])}.")
+        self._owner.logger.warning(
+            f"[Tick] One pass of the main loop took {_seconds_words(seconds)} while "
+            f"{holding} held the inverter. Nothing was read from the inverter or "
+            f"decided in that time, where a pass normally takes under ten seconds."
+            f"{where}{more}")
+
+    def _say_day_summary(self):
+        """One line for the day just ended: how the loop kept time."""
+        times = sorted(self._tick_times)
+        if not times:
+            return
+        count = len(times)
+        p95   = times[max(0, math.ceil(0.95 * count) - 1)]
+        part  = "" if self._day_whole else " after the plugin started"
+        line  = (f"[Tick] On {_day_words(self._day)} the main loop made {count:,} "
+                 f"{'pass' if count == 1 else 'passes'}{part}. The longest took "
+                 f"{_seconds_words(times[-1])}, and 95 in every 100 took "
+                 f"{_seconds_words(p95)} or less.")
+        if self._day_slowest is not None:
+            line += (f" The slowest single stage was the {self._day_slowest[1]}, at "
+                     f"{_seconds_words(self._day_slowest[0])}.")
+        if not self._slow_ticks:
+            line += f" None took longer than {SLOW_TICK_S:.0f} seconds."
+        else:
+            n, held = self._slow_ticks, self._slow_held
+            line += (f" {n} of them took longer than {SLOW_TICK_S:.0f} seconds, {held} "
+                     f"while the Flux controller or an Axle window held the inverter.")
+        self._owner.logger.info(line)
 
     def stop_exception(self):
         return getattr(self._owner, "StopThread", None)

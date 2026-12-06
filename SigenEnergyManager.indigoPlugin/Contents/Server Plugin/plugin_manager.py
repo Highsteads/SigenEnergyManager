@@ -87,11 +87,11 @@ class ManagerMixin:
             age     = time.time() - read_at
             if age > max_age:
                 dev = self._find_device("batteryManager")
-                if dev and dev.states.get("managerStatus") != "Modbus offline — holding":
-                    log(f"[Manager] Inverter data {age:.0f}s stale — holding "
+                if dev and dev.states.get("managerStatus") != "Modbus offline - holding":
+                    log(f"[Manager] Inverter data {age:.0f}s stale - holding "
                         f"evaluation until Modbus recovers", level="WARNING")
                     dev.updateStateOnServer("managerStatus",
-                                            value="Modbus offline — holding")
+                                            value="Modbus offline - holding")
                 self._hold_dawn_forecast(dev)
                 return
 
@@ -130,9 +130,11 @@ class ManagerMixin:
         # 1. Power cut lockout (SOC- and forecast-aware — see _resolve_export_lockout).
         #    The solar-refill release needs the energy balance, which normally isn't
         #    built until step 3, so inside a lockout window we build a provisional
-        #    snapshot first purely to obtain it. Both calls are pure (no side
-        #    effects, no disk I/O) and safe to repeat, and a lockout window is a
-        #    rare state — outside one, normal ticks pay nothing for this.
+        #    snapshot first purely to obtain it. Neither call touches the
+        #    inverter or the disk; the build only keeps the event-cover entries
+        #    in the store up to date (and may log a [Cover] line once), so both
+        #    are safe to repeat. A lockout window is a rare state — outside one,
+        #    normal ticks pay nothing for this.
         lockout_balance = None
         if self._power_cut_window_active():
             try:
@@ -144,7 +146,7 @@ class ManagerMixin:
                 # Never let the release calculation break the lockout itself —
                 # balance=None simply falls back to the flat SOC floor.
                 log(f"[PowerCut] Could not build balance for the solar-refill "
-                    f"release ({exc!r}) — falling back to the SOC floor",
+                    f"release ({exc!r}) - falling back to the SOC floor",
                     level="WARNING")
         export_enabled = self._resolve_export_lockout(soc_pct, lockout_balance)
 
@@ -289,7 +291,7 @@ class ManagerMixin:
         if self.store.get("import_hold_noted_date") == today:
             return
         self.store["import_hold_noted_date"] = today
-        log(f"[Manager] Grid import HELD — {decision.reason}", level="WARNING")
+        log(f"[Manager] Grid import HELD - {decision.reason}", level="WARNING")
         kwh = float(getattr(decision, "import_kwh", 0.0) or 0.0)
         why = str(getattr(decision, "import_held_why", "") or "no price could be found")
         if str(getattr(decision, "import_purpose", "") or "") == "reserve":
@@ -448,7 +450,7 @@ class ManagerMixin:
                     still_small = raw_kwh < max_kwh
                 if was_small and not still_small:
                     store["bank_first_promoted_local"] = local_now.strftime("%H:%M")
-                    log(f"[BankFirst] Day reclassified as big — forecast {raw_kwh:.1f} kWh "
+                    log(f"[BankFirst] Day reclassified as big - forecast {raw_kwh:.1f} kWh "
                         f"clears the {max_kwh:.0f} kWh threshold by more than the "
                         f"{BANK_FIRST_PROMOTE_MARGIN_KWH:.0f} kWh the forecast normally "
                         f"wanders in a morning, so daytime export is released")
@@ -601,7 +603,7 @@ class ManagerMixin:
             # Not a fault, but it must not read as one. Without this the block is
             # indistinguishable from the bug above: zero samples, no explanation.
             self.store["shadow_skip_reason"] = (
-                f"shadow target {shadow_pct:.0f}% equals the live target — "
+                f"shadow target {shadow_pct:.0f}% equals the live target - "
                 "nothing to compare")
             return
         try:
@@ -667,8 +669,13 @@ class ManagerMixin:
             self.logger.warning(f"[FloodPreview] Cannot write {path}: {exc}")
 
     def _build_manager_snapshot(self, soc_pct, export_enabled, vpp_reserved_kwh):
+        """Construct the immutable snapshot passed to manager.evaluate().
+
+        Writes nothing to the inverter or to disk. It is not free of effects:
+        _event_cover keeps its own two entries in the store up to date and can
+        log a [Cover] line the first time a cover changes.
+        """
         _cover = self._event_cover(soc_pct)
-        """Construct the immutable snapshot passed to manager.evaluate()."""
         prefs = self.pluginPrefs
 
         # Auto-calibrated daily consumption — once the 48-slot profile has
@@ -761,7 +768,7 @@ class ManagerMixin:
             event_cover_target_pct = float(_cover.target_pct) if _cover else 0.0,
             event_cover_reason     = _cover.reason if _cover else "",
             export_enabled     = export_enabled,
-            max_export_kw      = _as_float(prefs.get("maxExportKw"), 4.0),
+            max_export_kw      = _max_export_kw(self),
             inverter_max_kw    = _as_float(prefs.get("inverterMaxKw"), 10.0),
             export_rate_p      = self._export_rate_live_p(),
             weekday_kwh        = weekday_pref,
@@ -848,7 +855,7 @@ class ManagerMixin:
                 log(f"[Seasonal] Winter buffer active (month {local_month}): "
                     f"resilience floor raised to {applied:.0f}%")
             elif self.store.get("seasonal_override_applied") is not None:
-                log("[Seasonal] Winter buffer no longer active — back to summer floor")
+                log("[Seasonal] Winter buffer no longer active - back to summer floor")
             self.store["seasonal_override_applied"] = applied
 
     def _log_bank_first(self, decision, snapshot, soc_pct):
@@ -890,10 +897,10 @@ class ManagerMixin:
                                  f"the day was classified small"
                                  f"{f' at {latched_local}' if latched_local else ''}, "
                                  f"below the")
-                log(f"[Manager] Banking first — daytime export held until SOC reaches "
+                log(f"[Manager] Banking first - daytime export held until SOC reaches "
                     f"{gate:.0f}%. SOC {soc_pct:.1f}%, {fc_clause} "
                     f"{max_kwh:.1f} kWh cap-saturation threshold, so nothing is gained "
-                    f"by selling early — the surplus is still there this afternoon.")
+                    f"by selling early - the surplus is still there this afternoon.")
 
             # v5.111.1: `not holding` is not evidence of a release — see the
             # BANK_FIRST_* constants in battery_manager.py for the 19-09-2026 line
@@ -908,7 +915,7 @@ class ManagerMixin:
                 held_min  = int(store.get("bank_first_blocked_samples", 0))
                 withheld  = float(store.get("bank_first_withheld_kwh", 0.0))
                 peak_kw   = float(store.get("bank_first_peak_surplus_kw", 0.0))
-                log(f"[Manager] Bank-first satisfied at {local_now.strftime('%H:%M')} — "
+                log(f"[Manager] Bank-first satisfied at {local_now.strftime('%H:%M')} - "
                     f"SOC {soc_pct:.1f}%, export handed back to the overflow gate. "
                     f"Held {held_min // 60}h{held_min % 60:02d}m, {withheld:.1f} kWh not "
                     f"exported, peak surplus {peak_kw:.1f} kW "
@@ -978,7 +985,13 @@ class ManagerMixin:
         The migration's own read is deliberately NOT routed through here — it has
         to see the raw pre-migration value to know whether to raise it.
         """
-        return _as_float(self.pluginPrefs.get("dawnSocTarget"), 15)
+        value = _as_float(self.pluginPrefs.get("dawnSocTarget"), 15)
+        # Review 06-12-2026: a value saved before the dialog refused it. "nan"
+        # and "inf" are numbers to float(), and a comparison with NaN is always
+        # False, so neither may reach the planner; 150 is held at 100.
+        if not isinstance(value, (int, float)) or not math.isfinite(value):
+            return 15.0
+        return min(100.0, max(15.0, float(value)))
 
     def _solar_refill_outlook(self, soc_pct):
         """Will today's solar refill the lockout reserve on its own? Answer it NOW.
@@ -990,8 +1003,10 @@ class ManagerMixin:
 
         Built the SAME way _evaluate_manager_impl builds it inside a lockout
         window — provisional snapshot, then the manager's own 24h balance — so
-        the alert and the decision cannot disagree. Both calls are pure and hold
-        no lock of their own; _state_lock is an RLock, so re-entering is safe.
+        the alert and the decision cannot disagree. Neither call touches the
+        inverter or the disk (the build only keeps the event-cover entries in
+        the store up to date), and neither holds a lock of its own; _state_lock
+        is an RLock, so re-entering is safe.
 
         The two figures are worth returning even when the answer is no: they are
         what makes "not yet" checkable rather than a bare refusal, and they are
@@ -1081,7 +1096,7 @@ class ManagerMixin:
         if (action != ACTION_SCHEDULE_IMPORT
                 and not prev_import
                 and self.store.get("import_scheduled_time") is not None):
-            log(f"[Manager] Scheduled import retracted — manager now wants "
+            log(f"[Manager] Scheduled import retracted - manager now wants "
                 f"'{action}' instead of the import it had queued for "
                 f"{_local_time(self.store['import_scheduled_time'])}")
             self.store["import_scheduled_time"]   = None
@@ -1189,7 +1204,7 @@ class ManagerMixin:
                         self._trigger_event("floodPreventionStarted")
                     else:
                         log(f"[Manager] Flood prevention floor ({target:.0f}%) could not "
-                            f"be set — export stopped, retrying next cycle", level="WARNING")
+                            f"be set - export stopped, retrying next cycle", level="WARNING")
                         if not self.modbus.set_self_consumption():
                             self.store["vpp_handback_pending"] = True
                         started = False
@@ -1208,7 +1223,7 @@ class ManagerMixin:
             # reserve) — leave it. Axle settle on the meter so this counts
             # identically; their own dispatch is ignored.
             if not prev_export:
-                log(f"[Manager] VPP export — {decision.reason}")
+                log(f"[Manager] VPP export - {decision.reason}")
             # A Saving Session that ENDS under a VPP window hands the export over
             # to it (v5.112.5). Only a SELF_CONSUMPTION decision used to clear the
             # session flag, and the manager decides VPP_EXPORT for as long as the
@@ -1221,7 +1236,7 @@ class ManagerMixin:
             if (self.store.get("saving_session_export_active")
                     and not self._saving_session_window()):
                 self.store["saving_session_export_active"] = False
-                log("[Manager] Saving Session ended during an Axle VPP window — "
+                log("[Manager] Saving Session ended during an Axle VPP window - "
                     "the VPP window carries the export and hands back when it ends")
             self._drive_vpp_export()
 
@@ -1232,7 +1247,7 @@ class ManagerMixin:
             # cycle, so if the dawn projection turns against us mid-window the very
             # next decision drops out of this branch and the export stands down.
             if not self.store.get("saving_session_export_active"):
-                log(f"[Manager] Saving Session export — {decision.reason}")
+                log(f"[Manager] Saving Session export - {decision.reason}")
                 self.store["saving_session_export_active"] = True
                 # Claim the driver's sub-mode state, exactly as _vpp_transition does
                 # on entry to VPP_ACTIVE. Without this a session inherits whatever
@@ -1286,7 +1301,7 @@ class ManagerMixin:
                     # as the free import runs and re-asserts it within a minute.
                     self.modbus.set_discharge_limit(0)
                     self._save_accumulators()   # persist the anchor immediately
-                    log(f"[Manager] Happy Hour import — {decision.reason}")
+                    log(f"[Manager] Happy Hour import - {decision.reason}")
                 else:
                     log("[Manager] Happy Hour import could not be started "
                         "(inverter unreachable or the charge command was refused)",
@@ -1299,7 +1314,7 @@ class ManagerMixin:
                         self.modbus.set_charge_cutoff(cutoff):
                     self.store["import_target_soc"] = target
                     self._set_import_cutoff(cutoff)
-                    log(f"[Manager] Happy Hour import — target now {target:.0f}%")
+                    log(f"[Manager] Happy Hour import - target now {target:.0f}%")
 
         elif action == ACTION_STOP_EXPORT:
             if prev_export:
@@ -1381,14 +1396,14 @@ class ManagerMixin:
             session_handed_back = False
             if self.store.get("saving_session_export_active"):
                 self.store["saving_session_export_active"] = False
-                log("[Manager] Saving Session export ended — returning to self-consumption")
+                log("[Manager] Saving Session export ended - returning to self-consumption")
                 if self.modbus and self.modbus.connected:
                     session_handed_back = True
                     if not self.modbus.set_self_consumption():
                         # Confirm, never assume: an unconfirmed hand-back is what left a
                         # VPP window exporting past its end (v5.64.0). Same lesson here.
                         log("[Manager] Saving Session hand-back to Self Consumption was "
-                            "NOT confirmed — retrying on the next tick", level="WARNING")
+                            "NOT confirmed - retrying on the next tick", level="WARNING")
                         self.store["vpp_handback_pending"] = True
 
             # A mode left stuck across a restart is corrected by _verify_ems_registers,
@@ -1423,9 +1438,9 @@ class ManagerMixin:
                 if flood_target:
                     log(f"[Manager] Flood prevention complete "
                         f"(SOC {current_soc:.1f}% reached {flood_target:.0f}% target) "
-                        f"— returning to self-consumption")
+                        f"- returning to self-consumption")
                 elif not session_handed_back:
-                    log("[Manager] Export disabled — returning to self-consumption")
+                    log("[Manager] Export disabled - returning to self-consumption")
                 # Still clear export_active below even when the session block has
                 # already handed back: the retry for an unconfirmed hand-back
                 # (vpp_handback_pending) refuses to run while it is True.
@@ -1442,7 +1457,7 @@ class ManagerMixin:
                 _note_export_stopped(self, prev_export)
             elif self.store.get("solar_overflow_active"):
                 # SOC dropped below release threshold — restore full charge rate
-                log("[Manager] Solar overflow released — restoring full charge limit")
+                log("[Manager] Solar overflow released - restoring full charge limit")
                 self._hand_back_confirmed("the solar overflow release")   # resets charge limit to inv_max_w
                 self.store["solar_overflow_active"]       = False
                 self.store["solar_overflow_charge_cap_w"] = 0
@@ -1573,11 +1588,8 @@ class ManagerMixin:
         # (and the variable disagreed with the device label throughout). The
         # variableUpdated value-compare guard makes this converge, not loop.
         try:
-            var_id = self._ensure_var("sigen_manager_paused",
-                                      self._sigenergy_folder_id())
-            if var_id:
-                indigo.variable.updateValue(var_id,
-                                            "true" if paused else "false")
+            _write_var(self, "sigen_manager_paused", self._sigenergy_folder_id(),
+                            "true" if paused else "false")
         except Exception as exc:
             log(f"[Pause] Could not mirror pause state to variable: {exc}",
                 level="WARNING")
@@ -1589,11 +1601,11 @@ class ManagerMixin:
             # locked above a raised SOC and silently force grid import for the whole
             # pause. import_active/export_active are cleared inside the helper.
             if self.modbus and self.modbus.connected:
-                log(f"[Pause] Manager paused ({source}) — inverter returned to "
+                log(f"[Pause] Manager paused ({source}) - inverter returned to "
                     f"self-consumption and raised floors released; holding hands-off "
                     f"until resumed.")
             else:
-                log(f"[Pause] Manager paused ({source}) — modbus offline, inverter "
+                log(f"[Pause] Manager paused ({source}) - modbus offline, inverter "
                     f"left as-is; raised-floor flags cleared.")
             self._disengage_to_safe_baseline("Pause")
         elif was_paused:
@@ -1603,7 +1615,7 @@ class ManagerMixin:
             # runs (see _flux_may_claim) — the person gets their hands back on the
             # inverter immediately, and Flux has to wait its turn.
             self._flux_clear_preempt()
-            log(f"[Pause] Manager resumed ({source}) — re-evaluating immediately.")
+            log(f"[Pause] Manager resumed ({source}) - re-evaluating immediately.")
 
     def _log_bank_first_setting(self, at_startup=False):
         """Say what the export hold is set to, on every prefs save.
@@ -1619,7 +1631,7 @@ class ManagerMixin:
                                 SOLAR_OVERFLOW_BANK_FIRST_MAX_KWH)
             if max_kwh <= 0.0:
                 if not at_startup:
-                    log("[Manager] Bank-first export hold: OFF (threshold 0) — daytime "
+                    log("[Manager] Bank-first export hold: OFF (threshold 0) - daytime "
                         "export follows the forecast gate alone.")
                 return
             gate = min(SOLAR_OVERFLOW_BANK_FIRST_SOC_MAX,
@@ -1627,7 +1639,7 @@ class ManagerMixin:
                                           SOLAR_OVERFLOW_BANK_FIRST_SOC_PCT)))
             clamped = min(max_kwh, SOLAR_OVERFLOW_BANK_FIRST_KWH_MAX)
             if not at_startup:
-                log(f"[Manager] Bank-first export hold: ON — daytime export waits for "
+                log(f"[Manager] Bank-first export hold: ON - daytime export waits for "
                     f"{gate:.0f}% SOC on days forecast below {clamped:.1f} kWh "
                     f"(set the threshold to 0 to disable).")
             if max_kwh > SOLAR_OVERFLOW_BANK_FIRST_KWH_MAX:

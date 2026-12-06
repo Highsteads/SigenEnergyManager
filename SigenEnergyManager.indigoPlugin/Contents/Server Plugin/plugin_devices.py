@@ -39,7 +39,7 @@ class DevicesMixin:
             )
             if self.store["manager_paused"]:
                 log("[Setup] Battery manager is PAUSED at startup "
-                    "(sigen_manager_paused=true) — not driving the inverter until resumed.")
+                    "(sigen_manager_paused=true) - not driving the inverter until resumed.")
             return
         folder_id = self._sigenergy_folder_id()
         try:
@@ -49,7 +49,7 @@ class DevicesMixin:
                 folder=folder_id,
             )
             self.store["manager_paused"] = False
-            log("[Setup] Created variable 'sigen_manager_paused' — set to 'true' "
+            log("[Setup] Created variable 'sigen_manager_paused' - set to 'true' "
                 "to pause the battery manager from anywhere in Indigo.")
         except Exception as exc:
             log(f"[Setup] Cannot create pause variable: {exc}", level="WARNING")
@@ -71,9 +71,18 @@ class DevicesMixin:
             dev.updateStateImageOnServer(indigo.kStateImageSel.SensorOff)
 
         elif type_id == "batteryManager":
-            dev.updateStatesOnServer([
+            seed = []
+            # Review 06-12-2026: only where there is nothing yet, and in the
+            # words _update_manager_device uses. This used to put the internal
+            # name "self_consumption" over the last real action on every start.
+            try:
+                has_action = bool(str(dev.states.get("currentAction", "") or "").strip())
+            except Exception:                                   # noqa: BLE001
+                has_action = False
+            if not has_action:
+                seed.append({"key": "currentAction", "value": "Self Consumption"})
+            dev.updateStatesOnServer(seed + [
                 {"key": "managerStatus", "value": "Initialising"},
-                {"key": "currentAction", "value": "self_consumption"},
                 # currentMode (List enum) is intentionally NOT seeded here:
                 # the state-list registration kicked off by
                 # stateListOrDisplayStateIdChanged() is async and hasn't
@@ -120,13 +129,13 @@ class DevicesMixin:
             dev.updateStateImageOnServer(indigo.kStateImageSel.SensorOn)
 
         elif type_id == "axleVppMonitor":
-            dev.updateStatesOnServer([
-                {"key": "vppStatus",        "value": "Standby"},
-                {"key": "vppState",         "value": "idle"},
-                {"key": "vppLastExportKwh", "value": "0.00"},
-                {"key": "lastUpdate",       "value": "Initialising..."},
-            ])
+            # Review 06-12-2026: what the plugin knows, not placeholders. A
+            # restart inside an Axle window used to show idle, Standby and a
+            # last export of 0.00 until the next poll, which is a false step in
+            # the device's history and fires any trigger on "becomes idle". The
+            # window was put back from disk before any device starts.
             dev.updateStateImageOnServer(indigo.kStateImageSel.SensorOn)
+            self._update_vpp_device(dev)
 
     def _trigger_event(self, event_id):
         """Fire all registered Indigo triggers whose pluginTypeId matches event_id.
@@ -136,7 +145,10 @@ class DevicesMixin:
         (populated by triggerStartProcessing) and fire every matching one.
         """
         fired = 0
-        for trigger in self.event_triggers.values():
+        # A copy (review 06-12-2026): Indigo adds and removes triggers on its own
+        # thread, and execute() below lets that thread run, so the live dict
+        # could change size mid-loop and raise out of whatever fired the event.
+        for trigger in list(self.event_triggers.values()):
             if trigger.pluginTypeId == event_id:
                 try:
                     indigo.trigger.execute(trigger)
@@ -325,7 +337,7 @@ class DevicesMixin:
                                       self.pluginPrefs.get("solarOverflowBankFirstSoc"),
                                       SOLAR_OVERFLOW_BANK_FIRST_SOC_PCT)))
         _reason_display     = (
-            f"Banking first to {_bank_first_gate:.0f}% — daytime export held | {decision.reason}"
+            f"Banking first to {_bank_first_gate:.0f}% - daytime export held | {decision.reason}"
             if _bank_first_holding else decision.reason
         )
 
@@ -358,11 +370,15 @@ class DevicesMixin:
             {"key": "rateTomorrow",        "value": str(snapshot.tariff.tomorrow_rate_p or "")},
             {"key": "tomorrowSolarKwh",    "value": round(_tomorrow_solar_kwh, 2)},
             {"key": "tomorrowNeedKwh",     "value": round(_tomorrow_need_kwh, 1)},
-            # v5.90.0
-            {"key": "needTodayKwh",        "value": round(float(self.store.get("need_today_kwh") or 0.0), 1)},
-            {"key": "pvTrackingPct",       "value": int(round(100.0 * float(self.store.get("pv_track_ratio") or 1.0)))},
+            {"key": "pvTrackingPct",       "value": _pv_tracking_pct(self.store.get("pv_track_ratio"))},
             {"key": "lastUpdate",          "value": datetime.now().strftime("%H:%M:%S")},
         ]
+        # v5.90.0. Review 06-12-2026: written only once it is known. It used to
+        # read 0.0 until the first plan, which says "the house needs nothing
+        # today"; now the state keeps its last real figure until there is one.
+        need_today = _finite_or_none(self.store.get("need_today_kwh"), 3)
+        if need_today is not None:
+            states.append({"key": "needTodayKwh", "value": round(need_today, 1)})
         # currentMode is a List-enum registered ASYNCHRONOUSLY after the
         # stateListOrDisplayStateIdChanged() call in deviceStartComm. On the
         # very first evaluate tick right after a plugin restart it may not be

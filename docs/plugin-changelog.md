@@ -21,6 +21,21 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.150.24 - 6 December 2026
+
+Deep review 06-Dec-2026, batch F (settings, dashboard, tidy, tests): findings 15, 16, 17, 18, 19, 20, 21, 23, 34, 70, 82, 83, 85, 86, 89, 91, 105, 106, 107, 109, 117, 118, 119, 128, 129, 130, 131, 132, 133, 134, 135, 138, 139, 140, 142, 143, and the points from the audit of batch D.
+
+- Batch D audit: the Flux supervisor counts its own faults as "Flux supervisor step", apart from its tick stage (D1). A kept message carries the moment it was written and a moment after which it is dropped: a booking note and a reminder go once the last free hour has ended, a hold note once its day has begun, and anything sent on a later day is led by "Written at ..." (D2, `unsent_pushes`, `_send_happy_hour_note`). Free-hour credit notes are keyed `freehour:<day>:<kind>` (D3). `_retry_unsent_pushes` stops at the first failure; with no Pushover user key nothing is kept; a storm "feed lost" message that did not go is tried again (`storm_feed_lost_owed`); the two force-export actions fire `exportStarted`; `_manual_force_failed` says what is known and hands back; `_flux_owns_cheap_window` ignores the fault back-off; `_duration_words` and the hazard words.
+- Start-up: the shared folder is appended to `sys.path`, so the bundle wins (15); the update check stamps first and runs in a daemon thread (17); the start-up device loop is gone and `deviceStartComm` owns it (18, 23); `_write_var` evicts a deleted variable and writes again, with one tariff WARNING (19); `_trigger_event` iterates a copy (21).
+- Settings: the dawn target is clamped at the reader and the dialog saves without the Flux modules (16, 106); `_max_export_kw(owner)` is the only reader of `maxExportKw`, 0.5 to 100 kW, else 4 kW with one warning; `DEFAULT_RESERVE_PCT` is 15 (140); the nightly charge cap is a constant (133); `PluginConfig.xml` and `MenuItems.xml` labels, and the menu item renamed "Show Charge Target / Agile Shadow Comparison" (89, 131, 132).
+- Storm: `storm_watch` reads with a deadline and a size cap, and `_start_storm_watch` runs the check on a worker thread (34).
+- Dashboard: a failed status is sent as a failure, fault detail goes to the log once in ten minutes (82, 129); a tunnel visitor keeps the token (83); `octopus_api.memory_only()` stops a status request going to Octopus (85); the token file is written to a temporary file then `os.replace` (86); the menu opens `/public/dashboards/index.html` with no key, and the two key imports are deleted (130); the flood preview's export rate (139).
+- Records: battery health history is written atomically and an unreadable file is kept aside (70); the half-hourly record keeps London time and measures a gap in elapsed real time from `hh_anchor_epoch` (117, both clock-change nights); `daily_energy` sets a new-day key with no figure yet to 0.0 with the day held as partial (118) and reads a damaged file (119); manager device day figures, `needTodayKwh` left out when unknown (20, 105).
+- London time on any host: Agile's "today" in `octopus_api`, the home-profile buckets and prune, the day shape's "today", the dashboard cut-offs and calendar year, the Happy Hour date checks, the forecast's month and record day. The suite passes under `TZ=Pacific/Auckland` and `TZ=America/Los_Angeles`.
+- Tidy: `flux_execution` imports the planner's constants (109); the snapshot builder is documented (107); the Modbus recovery line says how long the outage was (142); `tick_stages` logs a daily summary of pass times and a slow pass while the inverter is held (143); 312 string literals in 23 files are now ASCII, with a guard test; 138 is a comment only.
+- Tests: `tests/suite/test_review_2026_12_06_config.py`, more in `_notify.py` and `_tick.py`; the stranded-tests guard now scans `tests/suite` (91) and found one class below `__main__`; 134 and 135 are new tests over behaviour that was already right, proved by mutation. Suite 3647 to 3867.
+- Docs: `settings.md` reserve default (15%), `selling.md` and `plugin-menu.md` menu name, `flux-controller.md`.
+
 ## v5.150.23 - 6 December 2026
 
 Deep review 06-Dec-2026, batch E (Octopus, Axle and money): findings 38, 39, 48, 49, 50, 51, 52, 53, 55, 56, 57, 58, 59, 60, 62, 63, 64, 71, 74, 75, 110, 111, 112, 113, 114, 115, 116, 126, and the two points from the audit of batch C.

@@ -51,14 +51,14 @@ class OctopusEventsMixin:
 
         body = (f"Octopus Weekend Happy Hour: {when}"
                 + (f" ({duration_h:.1f}h)" if duration_h else "")
-                + " — free electricity for the hour."
+                + " - free electricity for the hour."
                 + self._happy_hour_expiry_note())
 
         if joined:
             enabled = _as_bool(self.pluginPrefs.get("happyHourImport"), False)
             return body + ("  BOOKED. The battery will grid-charge through it."
                            if enabled else
-                           "  BOOKED — but Happy Hour import is switched off, so the "
+                           "  BOOKED - but Happy Hour import is switched off, so the "
                            "battery will not charge for it. Tick it in the plugin config.")
 
         if capacity and capacity != "AVAILABLE":
@@ -78,9 +78,9 @@ class OctopusEventsMixin:
             return body + "  Book it in the Octopus app if you have the tokens."
         if need and tokens < need:
             return (body + f"  Octopus's API reports {tokens} of the {need} tokens a "
-                    "booking needs — check the app, which is the authority, and book it "
+                    "booking needs - check the app, which is the authority, and book it "
                     "there if it lets you. Each successful Power Down earns towards one.")
-        return (body + f"  Octopus's API reports {tokens} tokens — book it in the app "
+        return (body + f"  Octopus's API reports {tokens} tokens - book it in the app "
                 "and the battery will charge itself free for that hour.")
 
     @staticmethod
@@ -191,7 +191,7 @@ class OctopusEventsMixin:
         capped at the derived maximum either way: he cannot use more hours than
         exist, whatever he types.
         """
-        today  = now_local or date.today()
+        today  = now_local or _london_wall_clock().date()
         need   = self._happy_hour_tokens_required()
         tokens = self.store.get("happy_hour_tokens")
 
@@ -239,12 +239,12 @@ class OctopusEventsMixin:
         (the 1 November date above is the old one).
         """
         end = HAPPY_HOUR_SCHEME_END
-        now = today or date.today()
+        now = today or _london_wall_clock().date()
         if now >= end:
             return ""       # the scheme has ended, or been extended and nobody looked
         days = (end - now).days
         return (f"  Use it by {end.day} {end:%B} or it is lost"
-                + (f" — {days} day{'' if days == 1 else 's'} left." if days <= 45 else "."))
+                + (f" - {days} day{'' if days == 1 else 's'} left." if days <= 45 else "."))
 
     def _happy_hour_tokens_required(self):
         """How many tokens booking a Happy Hour costs.
@@ -341,7 +341,7 @@ class OctopusEventsMixin:
             if not _worth:
                 if self.store.get("saving_sessions_budget_logged") != str(code):
                     self.store["saving_sessions_budget_logged"] = str(code)
-                    log(f"[SavingSessions] Not joining {code} — {_why}.")
+                    log(f"[SavingSessions] Not joining {code} - {_why}.")
                 continue
 
             try:
@@ -371,7 +371,7 @@ class OctopusEventsMixin:
                     if str(code) not in not_ours:
                         self.store["saving_sessions_not_our_region"] = (not_ours + [str(code)])[-200:]
                     log(f"[SavingSessions] {code} is not open to this account's region, "
-                        f"although its region list suggested it was — check the Octopus "
+                        f"although its region list suggested it was - check the Octopus "
                         f"region setting: {result.get('reason')}", level="WARNING")
                 else:
                     log(f"[SavingSessions] Could not opt in to {code} and will not try "
@@ -564,7 +564,15 @@ class OctopusEventsMixin:
                     title, body = _hh_booking.booked_message(
                         booked_plan, tz, today, HAPPY_HOUR_SCHEME_END)
                     key = f"booked:{day}:{','.join(sorted(s.code for s in done))}"
-                    self._send_happy_hour_note(key, title, body)
+                    # Kept if it cannot go now (audit of batch D): worth sending
+                    # until the last booked hour ends, and on a later day than
+                    # it was written it names the day, never "tomorrow".
+                    self._send_happy_hour_note(
+                        key, title, body, kind="booked", day=day,
+                        until=max(s.end for s in
+                                  tuple(booked_plan.booked) + tuple(done)).timestamp(),
+                        late=_hh_booking.booked_message(
+                            booked_plan, tz, None, HAPPY_HOUR_SCHEME_END))
                     if day == today:
                         # The booking message already says it is today; a morning
                         # reminder on top would repeat it.
@@ -582,7 +590,12 @@ class OctopusEventsMixin:
                     if self._mark_happy_hour_note_sent(f"hold:{day}:{plan.outcome}:booked"):
                         log(f"[HappyHour] {title}. {_ascii_plain(body)}")
                 else:
-                    self._send_happy_hour_note(f"hold:{day}:{plan.outcome}", title, body)
+                    # A hold note is news only until the day itself begins.
+                    self._send_happy_hour_note(
+                        f"hold:{day}:{plan.outcome}", title, body, kind="hold", day=day,
+                        until=_local_midnight_epoch(day),
+                        late=_hh_booking.hold_message(plan, tz, None,
+                                                      HAPPY_HOUR_SCHEME_END))
             elif plan.outcome == _hh_booking.NOTHING_BOOKABLE and plan.hours_held > \
                     2 * plan.sundays_after:
                 # Tokens that cannot wait for a later Sunday and nowhere to put
@@ -623,19 +636,40 @@ class OctopusEventsMixin:
         self._save_accumulators()
         return True
 
-    def _send_happy_hour_note(self, key, title, body):
+    def _send_happy_hour_note(self, key, title, body, kind="", day=None,
+                              until=None, late=None):
         """One Pushover per key, ever. The log carries the same words.
 
         Review 06-12-2026 (finding 77): the key is still marked first, which is
         what stops a restart sending the note twice, but a push that does not
         go (quiet hours, Pushover switched off) is now kept and tried again.
         It was lost for good: most of these notes are written once only.
+
+        Audit of batch D: a kept note was resent word for word, so "booked for
+        tomorrow" could arrive on the day itself. `kind` and `day` say what the
+        note is and which day it is about, `until` is the moment after which it
+        is not worth sending, and `late` is (title, body) with the day named,
+        for a note that goes on a later day than it was written. A booking or a
+        new hold note also takes any older hold note for that day out of the
+        list: what it said is no longer the plan.
         """
         if not self._mark_happy_hour_note_sent(key):
             return
         body = _ascii_plain(body)
         log(f"[HappyHour] {title}. {body}")
-        _push_or_keep(self, f"happyhour:{key}", _ascii_plain(title), body, priority="0")
+        full_key = f"happyhour:{key}"
+        day_text = "" if day is None else str(day)
+        if kind in ("booked", "hold") and day_text:
+            _drop_kept_pushes(
+                self, lambda item: (item.get("kind") == "hold"
+                                    and item.get("day") == day_text
+                                    and item["key"] != full_key),
+                "the plan for that day has changed since it was written")
+        keep = {"kind": kind, "day": day_text, "until": until}
+        if late:
+            keep["late_title"] = _ascii_plain(late[0])
+            keep["late_body"]  = _ascii_plain(late[1])
+        _push_or_keep(self, full_key, _ascii_plain(title), body, priority="0", **keep)
 
     def _retry_unsent_pushes(self, now=None):
         """Try again every Pushover that did not go the first time (finding 77).
@@ -644,6 +678,16 @@ class OctopusEventsMixin:
         normal-priority message is left alone in quiet hours, with no log line:
         it goes on the first pass after they end. A message a day old is
         dropped, once, with a WARNING that carries its words.
+
+        Audit of batch D. A message whose moment has passed (a reminder for
+        free hours that are over, a hold note for a day that has begun) is
+        dropped with one INFO line and never sent as though it were current. A
+        message that goes on a later day than it was written goes in its late
+        wording and says when it was written. With no Pushover user key the
+        whole list is let go: nothing in it can ever be sent. And the pass
+        stops at the first message that fails outside quiet hours, because the
+        cause (the Pushover plugin switched off) is the same for the rest: it
+        was one ERROR for each of up to twenty messages every half hour.
         """
         queue = _unsent_pushes.clean(self.store.get("unsent_pushes"))
         if not queue:
@@ -651,20 +695,40 @@ class OctopusEventsMixin:
                 self.store["unsent_pushes"] = []
             return
         now = time.time() if now is None else now
+        if _no_pushover_key(self):
+            self.store["unsent_pushes"] = []
+            log(f"[Pushover] No Pushover user key is set, so "
+                f"{_counted(len(queue), 'kept message')} cannot be sent and "
+                f"{'has' if len(queue) == 1 else 'have'} been let go. "
+                f"{'Its' if len(queue) == 1 else 'Their'} words are in this log "
+                f"from when {'it was' if len(queue) == 1 else 'they were'} written.")
+            self._save_accumulators()
+            return
         live, expired = _unsent_pushes.split(queue, now)
         for item in expired:
             log(f"[Pushover] \"{item['title']}\" could not be sent in a day of "
                 f"trying and has been dropped. It said: "
                 f"{' '.join(item['body'].split())}", level="WARNING")
         quiet = self._is_in_quiet_hours()
+        tz    = _london_tz()
         still = []
-        for item in live:
+        for index, item in enumerate(live):
+            if _unsent_pushes.stale(item, now):
+                log(f"[Pushover] The kept message \"{item['title']}\" is not sent "
+                    f"late: {_STALE_PUSH_WORDS.get(item.get('kind'), _STALE_PUSH_DEFAULT)}.")
+                continue
             if quiet and not _unsent_pushes.is_high_priority(item):
                 still.append(item)
                 continue
-            if not self._send_pushover(item["title"], item["body"],
-                                       priority=item["priority"]):
-                still.append(item)
+            title, body = _unsent_pushes.words_for(item, now, tz, _clock_words)
+            if not self._send_pushover(title, body, priority=item["priority"]):
+                # The rest would fail for the same reason: leave them untried.
+                still.extend(live[index:])
+                log(f"[Pushover] A kept message still cannot be sent, so "
+                    f"{_counted(len(still), 'message')} "
+                    f"{'waits' if len(still) == 1 else 'wait'} for the next try in "
+                    f"half an hour.")
+                break
         if still != queue:
             self.store["unsent_pushes"] = still
             self._save_accumulators()
@@ -693,7 +757,10 @@ class OctopusEventsMixin:
         if f"morning:{today}" in (self.store.get("happy_hour_notes_sent") or []):
             return
         title, body = _hh_booking.reminder_message(slots, tz)
-        self._send_happy_hour_note(f"morning:{today}", title, body)
+        # A reminder is worth sending only until the last of the hours ends.
+        self._send_happy_hour_note(f"morning:{today}", title, body, kind="reminder",
+                                   day=today,
+                                   until=max(s.end for s in slots).timestamp())
 
     def _happy_hour_credit_rate_p(self, slots):
         """The import price published for the day's free hours, for the result
@@ -766,7 +833,8 @@ class OctopusEventsMixin:
             used.get("kwh") if banked_kwh is not None else None,
             slots, tz, self._happy_hour_credit_rate_p(slots),
             battery_kwh=used.get("battery_kwh") if banked_kwh is not None else None)
-        self._send_happy_hour_note(f"result:{today}", title, body)
+        self._send_happy_hour_note(f"result:{today}", title, body, kind="result",
+                                   day=today)
 
     def _saving_session_for_us(self, event):
         """False only when we KNOW this session is not open to this account's region.
@@ -963,11 +1031,25 @@ class OctopusEventsMixin:
             _fh_credits.prune(ledger, now)
             self._save_free_hour_ledger(ledger)
         self.store["free_hour_credits"] = display
-        for title, body in messages:
+        for note in messages:
+            title, body = note["title"], note["body"]
             log(f"[FreeHour] {title}. {body}")
             # The ledger has already marked these as told, so one that does not
             # go is kept and tried again (review 06-12-2026, finding 77).
-            _push_or_keep(self, f"freehour:{title}", title, body, priority="0")
+            # KEYED ON THE CLAIM'S DAY AND THE KIND OF NEWS, never the wording
+            # (audit of batch D). The key was the title, and titles repeat: two
+            # credits for different days in one check replaced each other in
+            # the list while the ledger had marked both as told.
+            key = f"freehour:{note['day']}:{note['kind']}"
+            # Newer news about the same day's credit makes a kept note untrue:
+            # "still waiting" once it is paid, "paid short" once the rest came.
+            _drop_kept_pushes(
+                self, lambda item, _day=note["day"], _key=key: (
+                    item["key"].startswith("freehour:")
+                    and item.get("day") == _day and item["key"] != _key),
+                "newer news about that day's credit has been written since")
+            _push_or_keep(self, key, title, body, priority="0",
+                          kind=f"credit_{note['kind']}", day=note["day"])
 
     def _check_saving_sessions(self):
         """Notify on newly-announced Octopus Saving Sessions events.
@@ -1044,7 +1126,7 @@ class OctopusEventsMixin:
             self._auto_book_happy_hours(data, now_utc)
             self._happy_hour_morning_note(data, now_utc)
         except Exception:                                           # noqa: BLE001
-            self.logger.exception("[HappyHour] The booking check raised — skipped "
+            self.logger.exception("[HappyHour] The booking check raised - skipped "
                                   "this poll")
         # Normalised to str on BOTH sides. GraphQL's ID type is specified to
         # serialise as a STRING, and this payload happens to return an int — so
@@ -1229,7 +1311,7 @@ class OctopusEventsMixin:
                 f"[SavingSessions] New event {event.get('code') or event_id}: {when}, "
                 f"{direction}, {points} pts/kWh (~{_points_to_pence(points):.1f}p/kWh), "
                 f"opted in: {'YES' if joined else 'NO'}"
-                + ("" if turn_down else " — battery NOT driven (not a turn-down)"),
+                + ("" if turn_down else " - battery NOT driven (not a turn-down)"),
                 level="WARNING" if title.endswith("join it in the Octopus app") else "INFO")
             if sent:
                 new_ids.append(event_id)
@@ -1356,10 +1438,10 @@ class OctopusEventsMixin:
         if self.modbus and self.modbus.connected:
             if not self.modbus.set_self_consumption():
                 log("[Manager] Happy Hour hand-back to Self Consumption was NOT "
-                    "confirmed — retrying on the next tick", level="WARNING")
+                    "confirmed - retrying on the next tick", level="WARNING")
                 self.store["vpp_handback_pending"] = True
         else:
-            log("[Manager] Happy Hour ended with the inverter unreachable — the "
+            log("[Manager] Happy Hour ended with the inverter unreachable - the "
                 "hand-back will be re-asserted when it returns", level="WARNING")
             self.store["vpp_handback_pending"] = True
         # After the mode, whether or not the inverter answered (review 02-10-2026)
@@ -1369,7 +1451,7 @@ class OctopusEventsMixin:
         banked_str = f"{banked:.2f} kWh banked free" if banked is not None else "amount unknown"
         if battery is not None:
             banked_str += f", {battery:.2f} kWh of it into the battery"
-        log(f"[Manager] Happy Hour import ended ({why}) — {banked_str}")
+        log(f"[Manager] Happy Hour import ended ({why}) - {banked_str}")
         try:
             self._happy_hour_result_note(banked, battery_kwh=battery)
         except Exception:                                           # noqa: BLE001
@@ -1422,10 +1504,10 @@ class OctopusEventsMixin:
             # It only warns once the primary path has had its full minute.
             since = self._seconds_since_happy_hour_end()
             if since is not None and 0 <= since <= 90:
-                log("[Manager] The free Happy Hour window has closed — ending the import")
+                log("[Manager] The free Happy Hour window has closed - ending the import")
                 self._end_happy_hour_import("the free hour ended")
             else:
-                log("[Manager] Happy Hour import still running with no live window — "
+                log("[Manager] Happy Hour import still running with no live window - "
                     "force-ending it", level="WARNING")
                 self._end_happy_hour_import("overrun backstop: no live window")
         except self.StopThread:
@@ -1559,14 +1641,14 @@ class OctopusEventsMixin:
         try:
             if (not at_startup
                     and _as_bool(self.pluginPrefs.get("savingSessionAutoJoin"), False)):
-                log("[SavingSessions] Automatic opt-in is ON — announced Power Down "
+                log("[SavingSessions] Automatic opt-in is ON - announced Power Down "
                     "sessions will be joined for you. Power Ups are never joined "
                     "automatically.")
             # v5.112.0: booking spends tokens, so it announces itself the same way.
             if _as_bool(self.pluginPrefs.get("happyHourAutoBook"), False):
                 if _as_bool(self.pluginPrefs.get("happyHourImport"), False):
                     if not at_startup:
-                        log("[HappyHour] Automatic booking is ON — Weekend Happy Hour "
+                        log("[HappyHour] Automatic booking is ON - Weekend Happy Hour "
                             "slots will be booked for you when the battery can use "
                             "them, and every token spent before the offer ends.")
                 else:

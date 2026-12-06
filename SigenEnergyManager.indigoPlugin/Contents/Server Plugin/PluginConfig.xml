@@ -80,7 +80,7 @@
     <Field id="label_octopus" type="label">
         <Label>OCTOPUS ENERGY (credentials in IndigoSecrets.py take priority)</Label>
     </Field>
-    <Field id="octopusApiKey" type="textfield" defaultValue="">
+    <Field id="octopusApiKey" type="textfield" defaultValue="" secure="true">
         <Label>Octopus API key (sk_live_...):</Label>
     </Field>
     <Field id="octopusAccount" type="textfield" defaultValue="">
@@ -248,27 +248,27 @@
     <Field id="axleEnabled" type="checkbox" defaultValue="false">
         <Label>Enable Axle VPP monitoring:</Label>
     </Field>
-    <Field id="axleApiKey" type="textfield" defaultValue="" visibleBindingId="axleEnabled" visibleBindingValue="true">
+    <Field id="axleApiKey" type="textfield" defaultValue="" secure="true" visibleBindingId="axleEnabled" visibleBindingValue="true">
         <Label>Axle API token (Bearer):</Label>
     </Field>
     <Field id="axleVppRatePerKwh" type="textfield" defaultValue="1.00" visibleBindingId="axleEnabled" visibleBindingValue="true">
         <Label>Axle VPP payment rate (GBP per kWh, default 1.00):</Label>
     </Field>
-    <Field id="label_axleVppRatePerKwh_info" type="label">
+    <Field id="label_axleVppRatePerKwh_info" type="label" visibleBindingId="axleEnabled" visibleBindingValue="true">
         <Label>What Axle pay for each kWh exported during an event. Used for the earnings estimate on the Axle VPP Monitor, and it stacks on top of your ordinary Octopus export rate.</Label>
     </Field>
 
     <Field id="axleScanMail" type="checkbox" defaultValue="false" visibleBindingId="axleEnabled" visibleBindingValue="true">
         <Label>Read Axle's settlement emails from Apple Mail on this Mac:</Label>
     </Field>
-    <Field id="label_axleScanMail_info" type="label">
+    <Field id="label_axleScanMail_info" type="label" visibleBindingId="axleEnabled" visibleBindingValue="true">
         <Label>Axle email what each event paid, a few days after it runs. With this on, the plugin reads those emails straight out of Apple Mail's own files and files the figures in the earnings ledger by itself. It only ever opens messages from noreply@axle.energy with Axle's settlement subject, it never signs in to anything, and no password is stored. Leave it off if you would rather type the figures in yourself.</Label>
     </Field>
 
     <Field id="axleReadAccount" type="checkbox" defaultValue="false" visibleBindingId="axleEnabled" visibleBindingValue="true">
         <Label>Read your Axle account page directly:</Label>
     </Field>
-    <Field id="label_axleReadAccount_info" type="label">
+    <Field id="label_axleReadAccount_info" type="label" visibleBindingId="axleEnabled" visibleBindingValue="true">
         <Label>Axle's emails used to carry a sign-in link that works for seven days, but those sent since late October 2026 do not. With this on, the plugin borrows any live link it finds in Apple Mail and reads your account the same way your browser does. Until their emails carry one again this finds nothing, and earnings come from the settlement emails above.
 
 You never sign in and nothing is stored: the link is read fresh each time and expires on its own. It matters because Axle changed how they settle this site in September 2026 and simply stopped emailing the figures — two events were paid and invisible here for a week. Their account page also says plainly which events have been settled, so the plugin can now tell you money is owed even when it cannot read the amount.</Label>
@@ -277,7 +277,7 @@ You never sign in and nothing is stored: the link is read fresh each time and ex
     <Field id="ledgerStaleDays" type="textfield" defaultValue="7" visibleBindingId="axleEnabled" visibleBindingValue="true">
         <Label>Warn if the earnings figures are this many days stale (0 = off):</Label>
     </Field>
-    <Field id="label_ledgerStaleDays_info" type="label">
+    <Field id="label_ledgerStaleDays_info" type="label" visibleBindingId="axleEnabled" visibleBindingValue="true">
         <Label>Axle settle a few days behind an event, so seven days catches a feed that has genuinely stopped without complaining about a quiet week. Measured on this account, settlement lands between 2.8 and 5.8 days after the event.</Label>
     </Field>
 
@@ -344,7 +344,7 @@ Guards, all automatic: it only ever runs for a session you are actually opted in
             <Option value="all">Whole network (token required)</Option>
         </List>
     </Field>
-    <Field id="dashboardToken" type="textfield" defaultValue="">
+    <Field id="dashboardToken" type="textfield" defaultValue="" secure="true">
         <Label>Access token (blank = auto-generated):</Label>
     </Field>
     <Field id="dashboardTokenInfo" type="label">
@@ -364,7 +364,7 @@ Guards, all automatic: it only ever runs for a session you are actually opted in
     <Field id="label_pushover_info" type="label">
         <Label>Pushover alerts are sent for storm warnings and VPP release failures. The Pushover Indigo plugin must be installed and enabled. Provide the recipient user/group key here OR in IndigoSecrets.py as PUSHOVER_USER_TOKEN. If neither is set, alerts will be skipped and a warning will be logged.</Label>
     </Field>
-    <Field id="pushoverUserToken" type="textfield" defaultValue="">
+    <Field id="pushoverUserToken" type="textfield" defaultValue="" secure="true">
         <Label>Pushover user/group key:</Label>
     </Field>
     <Field id="pushoverSound" type="menu" defaultValue="vibrate">
@@ -471,7 +471,7 @@ Guards, all automatic: it only ever runs for a session you are actually opted in
         <Label>Compare the charge target against (%):</Label>
     </Field>
     <Field id="solarOverflowShadowInfo" type="label">
-        <Label>No inverter setting is changed. Each day the record estimates how much export your live charge target held back compared with this one, and notes the end SOC, the export and the evening imports that actually happened. It also prices those same imports at Tracker and at published Agile half-hourly rates. Set it to whatever target you are thinking of moving to — the two figures must differ, because comparing a target with itself measures nothing and the day is then recorded as having run no comparison. Default 90, which asks what a 95 target is costing you in export.</Label>
+        <Label>No inverter setting is changed. Each day the record estimates how much export your live charge target held back compared with this one, and notes the end SOC, the export and the evening imports that actually happened. It also prices those same imports at Tracker and at published Agile half-hourly rates. Set it to whatever target you are thinking of moving to. It must differ from the Daytime charge target above, because comparing a target with itself measures nothing and the day is then recorded as having run no comparison. Both start at 90, so nothing is compared until one of them is changed.</Label>
     </Field>
     <Field id="stormExportReleasePct" type="textfield" defaultValue="85">
         <Label>Storm export release SOC (%):</Label>
@@ -517,11 +517,11 @@ Guards, all automatic: it only ever runs for a session you are actually opted in
     <Field id="fluxCommissionedInfo" type="label">
         <Label>Tick this only when you have worked through the activation checklist in docs/flux-controller.md and watched the inverter do each of those things yourself. It is a separate box from the one above because the first says what you want and this one says what has been proven on your own hardware. Until BOTH boxes are ticked the strategy does nothing at all: it makes no plans, logs no decisions and never touches the inverter. The one thing it still does is tidy up after itself, by handing the inverter back if a previous run left it holding the controls.</Label>
     </Field>
-    <Field id="fluxReservePct" type="textfield" defaultValue="20">
+    <Field id="fluxReservePct" type="textfield" defaultValue="15">
         <Label>Keep this much battery back at all times (%):</Label>
     </Field>
     <Field id="fluxReservePctInfo" type="label">
-        <Label>A flat floor no Flux decision may sell through, whatever the price. The battery the house needs before the cheap rate comes back is worked out separately from the forecast and added on top of this, so the floor is the last line rather than the whole reserve. Storm, power-cut and flood-prevention floors override it upwards and never downwards. Default 20.</Label>
+        <Label>A flat floor no Flux decision may sell through, whatever the price. The battery the house needs before the cheap rate comes back is worked out separately from the forecast and added on top of this, so the floor is the last line rather than the whole reserve. Storm, power-cut and flood-prevention floors override it upwards and never downwards. Default 15, which is also what is used if this box is left blank.</Label>
     </Field>
     <Field id="fluxWearPencePerKwh" type="textfield" defaultValue="5">
         <Label>Battery wear to charge each traded kWh (pence):</Label>

@@ -249,7 +249,7 @@ class AxleAPI:
                 self.last_error = f"Event rejected - implausible window ({duration_hrs:.1f}h)"
                 self.logger.warning(
                     f"Axle API: implausible event window {start_time} -> {end_time} "
-                    f"({duration_hrs:.1f}h) — ignoring event"
+                    f"({duration_hrs:.1f}h) - ignoring event"
                 )
                 return None
 

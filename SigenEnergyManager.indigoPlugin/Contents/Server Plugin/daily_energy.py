@@ -110,6 +110,23 @@ RESET_CONFIRM_READS = 2
 MAX_PLAUSIBLE_DAILY_KWH = 200.0
 
 
+def _number_or(value, fallback):
+    """`value` as a finite float, or `fallback` when it is absent or is not one.
+
+    For the two anchor fields from_dict copies without a guard of their own
+    (review 06-12-2026): a hand-edited or damaged accumulators.json with text
+    or a list there raised out of from_dict, against its promise never to, and
+    the whole same-day restore was lost with it.
+    """
+    if value is None or isinstance(value, bool):
+        return fallback
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    return number if number == number and abs(number) != float("inf") else fallback
+
+
 def _max_forward_step_kwh(prev_read_at, read_at):
     """The most a lifetime counter can honestly rise between two reads.
 
@@ -613,8 +630,8 @@ class DailyEnergy:
                 "sources":     {k: str((a.get("sources") or {}).get(k, "midnight"))
                                 if isinstance(a.get("sources"), dict) else "midnight"
                                 for k in values},
-                "soc_pct":     a.get("soc_pct"),
-                "captured_at": float(a.get("captured_at") or 0.0),
+                "soc_pct":     _number_or(a.get("soc_pct"), None),
+                "captured_at": _number_or(a.get("captured_at"), 0.0),
                 "provisional": bool(a.get("provisional")),
             }
         for key, v in latest.items():

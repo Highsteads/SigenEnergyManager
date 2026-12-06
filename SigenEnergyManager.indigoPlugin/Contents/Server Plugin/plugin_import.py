@@ -34,7 +34,7 @@ class ImportControlMixin:
                   and self.modbus.set_self_consumption())
         if not ok:
             log(f"[Manager] Hand-back to Self Consumption at {what} was NOT confirmed "
-                f"— retrying on the next tick", level="WARNING")
+                f"- retrying on the next tick", level="WARNING")
             self.store["vpp_handback_pending"] = True
         return ok
 
@@ -350,7 +350,7 @@ class ImportControlMixin:
         if self.modbus and self.modbus.connected:
             if not self.modbus.set_self_consumption():
                 log("[Manager] Cheap-window hand-back to Self Consumption was NOT "
-                    "confirmed — retrying on the next tick", level="WARNING")
+                    "confirmed - retrying on the next tick", level="WARNING")
                 self.store["vpp_handback_pending"] = True
         else:
             self.store["vpp_handback_pending"] = True
@@ -425,7 +425,7 @@ class ImportControlMixin:
         short = round(max(0.0, minimum - soc), 1)
         if minimum <= 0:
             msg = (f"[Overnight] Overnight charging ended with the battery at {soc:.0f}% "
-                   f"({who}; no minimum tonight — a free hour is booked)")
+                   f"({who}; no minimum tonight - a free hour is booked)")
             level = "INFO"
         elif short < 0.05:
             msg = (f"[Overnight] Overnight charging ended with the battery at {soc:.1f}%, "
@@ -615,7 +615,7 @@ class ImportControlMixin:
             enabled = self.modbus.read_remote_ems_enabled()
             if enabled is False:
                 log("[Verify] Remote EMS was found switched OFF while the plugin is "
-                    "driving the inverter — switching it back on", level="WARNING")
+                    "driving the inverter - switching it back on", level="WARNING")
                 self.modbus.enable_remote_ems()
 
         inv_max_w = int(_as_float(self.pluginPrefs.get("inverterMaxKw"), 10.0) * 1000)
@@ -698,7 +698,7 @@ class ImportControlMixin:
             if actual_mode is not None and actual_mode != expected_mode:
                 log(
                     f"[Verify] EMS mode mismatch: inverter={mode_names.get(actual_mode, actual_mode)} "
-                    f"expected={mode_names.get(expected_mode, expected_mode)} — correcting",
+                    f"expected={mode_names.get(expected_mode, expected_mode)} - correcting",
                     level="WARNING",
                 )
                 self.modbus.set_remote_ems_mode(expected_mode)
@@ -725,7 +725,7 @@ class ImportControlMixin:
                 if abs(actual_discharge_w - expected_discharge_w) > 200:
                     log(
                         f"[Verify] Discharge limit mismatch: inverter={actual_discharge_w}W "
-                        f"expected={expected_discharge_w}W — correcting",
+                        f"expected={expected_discharge_w}W - correcting",
                         level="WARNING",
                     )
                     self.modbus.set_discharge_limit(expected_discharge_w)
@@ -735,7 +735,7 @@ class ImportControlMixin:
                 if abs(actual_charge_w - expected_charge_w) > 200:
                     log(
                         f"[Verify] Charge limit mismatch: inverter={actual_charge_w}W "
-                        f"expected={expected_charge_w}W — correcting",
+                        f"expected={expected_charge_w}W - correcting",
                         level="WARNING",
                     )
                     self.modbus.set_charge_limit(expected_charge_w)
@@ -758,7 +758,7 @@ class ImportControlMixin:
                 if abs(actual_cutoff_pct - expected_cutoff_pct) > 0.5:
                     log(
                         f"[Verify] Discharge cutoff mismatch: inverter={actual_cutoff_pct:.1f}% "
-                        f"expected={expected_cutoff_pct:.1f}% — correcting",
+                        f"expected={expected_cutoff_pct:.1f}% - correcting",
                         level="WARNING",
                     )
                     self.modbus.set_discharge_cutoff(expected_cutoff_pct)
@@ -787,7 +787,7 @@ class ImportControlMixin:
                         f"events has changed.")
                 else:
                     log(f"[Verify] Backup reserve mismatch: inverter={actual_backup:.1f}% "
-                        f"expected={expected_backup:.1f}% — correcting", level="WARNING")
+                        f"expected={expected_backup:.1f}% - correcting", level="WARNING")
                 self._set_backup_reserve(expected_backup)
 
         # --- Whole-site grid import cap (registers 40040-41) ---
@@ -800,7 +800,7 @@ class ImportControlMixin:
                 actual_w = self.modbus.read_grid_import_limit()
                 if actual_w is not None and abs(actual_w - limit_w) > 100:
                     log(f"[Verify] Grid import cap mismatch: inverter={actual_w} W "
-                        f"expected={limit_w} W — correcting", level="WARNING")
+                        f"expected={limit_w} W - correcting", level="WARNING")
                     self.modbus.set_grid_import_limit(limit_w)
 
         # --- Charge cutoff (import backstop, register 40047) ---
@@ -813,7 +813,7 @@ class ImportControlMixin:
             if abs(actual_charge_cutoff - expected_charge_cutoff) > 0.5:
                 log(
                     f"[Verify] Charge cutoff mismatch: inverter={actual_charge_cutoff:.1f}% "
-                    f"expected={expected_charge_cutoff:.1f}% — correcting",
+                    f"expected={expected_charge_cutoff:.1f}% - correcting",
                     level="WARNING",
                 )
                 self.modbus.set_charge_cutoff(expected_charge_cutoff)
@@ -900,7 +900,7 @@ class ImportControlMixin:
                            and self.modbus.set_self_consumption())
         if not handed_back:
             log("[Manager] Hand-back to Self Consumption at the end of the cheap window "
-                "was NOT confirmed — retrying on the next tick", level="WARNING")
+                "was NOT confirmed - retrying on the next tick", level="WARNING")
             self.store["vpp_handback_pending"] = True
         self._restore_import_cutoff()
         log(f"[Manager] Grid import stopped: its cheap window closed at "
@@ -923,7 +923,7 @@ class ImportControlMixin:
         if self.store.get("manager_paused", False):
             if not self.store.get("import_scheduled_paused_logged"):
                 self.store["import_scheduled_paused_logged"] = True
-                log("[Manager] Scheduled import held — manager is paused")
+                log("[Manager] Scheduled import held - manager is paused")
             return
         self.store["import_scheduled_paused_logged"] = False
 
@@ -948,7 +948,7 @@ class ImportControlMixin:
         if _vpp_state in (VPP_PRE_CHARGING, VPP_ACTIVE):
             if not self.store.get("import_scheduled_vpp_logged"):
                 self.store["import_scheduled_vpp_logged"] = True
-                log(f"[Manager] Scheduled import held — VPP window {_vpp_state} "
+                log(f"[Manager] Scheduled import held - VPP window {_vpp_state} "
                     f"(importing now would forfeit the export premium). It will "
                     f"fire once the window closes.")
             return
@@ -973,7 +973,7 @@ class ImportControlMixin:
             # the peak), so a schedule queued earlier would otherwise still fire here
             # and push Flux aside, as it did at 02:01 on 26-Sep-2026.
             if self._flux_owns_cheap_window():
-                log("[Manager] Scheduled import dropped — the Flux controller is "
+                log("[Manager] Scheduled import dropped - the Flux controller is "
                     "doing the cheap-window charge")
                 self.store["import_scheduled_time"]   = None
                 self.store["import_scheduled_logged"] = False
@@ -983,7 +983,7 @@ class ImportControlMixin:
             # the window no longer fires in the day. CliveS, 27-Sep-2026: the day
             # buys nothing but free hours and Axle cover.
             if self._scheduled_import_missed_its_window(now_utc):
-                log("[Manager] Scheduled import dropped — its cheap window has closed, "
+                log("[Manager] Scheduled import dropped - its cheap window has closed, "
                     "and the house does not buy at the day rate")
                 self.store["import_scheduled_time"]   = None
                 self.store["import_scheduled_logged"] = False

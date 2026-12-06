@@ -10,7 +10,8 @@ leave a mode active beyond its software expiry. Commissioning must resolve that
 limitation before live activation. No IO writes occur in the constructor.
 """
 from dataclasses import dataclass
-from flux_strategy import FLUX_CHEAP_START, FLUX_CHARGE_END
+from flux_strategy import (FLUX_CHEAP_START, FLUX_CHARGE_END,
+                           FLUX_PEAK_START, FLUX_PEAK_END)
 from datetime import datetime, timedelta, timezone
 import json
 import math
@@ -224,8 +225,13 @@ class FluxExecutor:
                     or expiry > boundary.astimezone(timezone.utc)):
                 raise ValueError('Grid charging outside Flux cheap window')
         if target.ems_mode == 5:
-            boundary = local.replace(hour=19, minute=0, second=0, microsecond=0)
-            if not 16 <= local.hour < 19 or expiry > boundary.astimezone(timezone.utc):
+            # The planner's own peak times, as the charge check above uses the
+            # planner's cheap window. They were written here as 16 and 19, so a
+            # change to the tariff's peak would have reached the planner only.
+            boundary = local.replace(hour=FLUX_PEAK_END.hour, minute=FLUX_PEAK_END.minute,
+                                     second=0, microsecond=0)
+            if (not FLUX_PEAK_START <= local.time().replace(tzinfo=None) < FLUX_PEAK_END
+                    or expiry > boundary.astimezone(timezone.utc)):
                 raise ValueError('Discretionary export outside Flux peak window')
         max_w = _number(self.raw.inverter_max_w)
         charge, discharge = target.charge_limit_w, target.discharge_limit_w
