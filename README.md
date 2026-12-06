@@ -2,7 +2,7 @@
 
 **Runs a Sigenergy solar battery from Indigo, so the house buys as little from the grid as it can.**
 
-**Version:** 5.150.25 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
+**Version:** 5.150.26 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
 
 **[Read the full guide](https://highsteads.github.io/SigenEnergyManager/)** — setting up, how it decides what the battery does, and what to do when something goes wrong.
 
@@ -54,6 +54,8 @@ The [full guide](https://highsteads.github.io/SigenEnergyManager/) goes through 
 
 ## What's new
 
+**5.150.26 (6 December 2026)** - Deep review, closing fixes from the last audit. A Happy Hour refusal from Octopus is now given up at once whatever code it comes under, and only a fault where Octopus never answered is retried without limit. After an Axle event whose export could not be measured, the device's "last event" figures stay on the last event that was measured, so the date and the figure always belong to the same event. The inverter device has a new state, **Daily Figures Date**, that says which day its six daily totals belong to, so a morning report can tell yesterday's totals from today's after a night when the inverter could not be read. A status page request no longer waits on the main loop to start its background refresh.
+
 **5.150.25 (6 December 2026)** - Deep review, last batch: the points the audits of the earlier batches raised. A day that cannot be priced no longer drops out of the week, month and year totals: its export income and standing charge are kept and only its import cost is shown as unknown, and where it can be, the day is priced on the tariff the house was on that date. A day figure with no reading yet, after a night when the inverter could not be read over midnight, now shows as "not known yet" and is no longer used as nought. A passing network fault no longer gives up a Happy Hour slot. An Axle window that Axle marks as opted out after it has started is stood down on the next poll. The export comparison on the status page is answered from memory and refreshed in the background. Dashboard faults now reach the event log, where they had been going nowhere.
 
 **5.150.24 (6 December 2026)** - Deep review, sixth batch: settings, the dashboard, time zones and tidying. A phone message that could not be sent is now sent late with the day it was written, or dropped once it is out of date, and two free-hour notes no longer replace each other. A storm feed that hangs can no longer hold the manager up, and a restart keeps what the devices already knew. The status page says when it has failed where it used to send an empty answer, and never waits on Octopus. Every day and half hour is worked out on London time whatever zone the Mac is set to, on clock-change nights too. A blank or broken export limit falls back to 4 kW and says so. The menu item for the charge target comparison is now **Show Charge Target / Agile Shadow Comparison**, and **Open Dashboards** opens the hub with no key in the address. Once a day the log says how long the manager's passes took.
@@ -67,8 +69,6 @@ The [full guide](https://highsteads.github.io/SigenEnergyManager/) goes through 
 **5.150.20 (6 December 2026)** - Deep review, second batch: the manager's main loop and its background work. One part of the loop failing no longer stops the rest, a failing part is retried after a short wait and logged sparingly, and a fault in the Flux supervisor is no longer treated as someone else taking control. The daily history file can no longer lose a day when two parts of the plugin write it at once, the midnight roll-over no longer waits on Octopus, and the half-hourly record keeps its place across a restart and never invents a row from a missing battery reading. Start-up and shutdown steps now fail one at a time, each with its own message.
 
 **5.150.19 (6 December 2026)** - Six fixes from a full review of the plugin. Between midnight and dawn the fallback charge is now sized against today's sun and today's need, where it used to look a day too far ahead. When the solar forecast is unavailable the plugin no longer treats that as a day with no sun: it uses the last week's average sun, or holds off buying for tomorrow when it has fewer than four days to go on. Pausing the manager now checks that the inverter really went back to Self Consumption, and keeps trying until it has. A Flux peak sale that has restarted stops at 0.5 kWh spare again, where it had been stopping at 1 kWh after the first stop of the evening. If the Octopus account lookup fails, the backup lookup now picks the import tariff for this meter and never the export one. And the settings dialog refuses numbers that cannot be right, such as an efficiency of 0.94 where 94 is meant.
-
-**5.150.18 (4 December 2026)** - Nothing changes in what the plugin does. The last few VPP, ledger and Flux helpers move into the files that use them, word for word. This finishes splitting the plugin's largest file, which has gone from about 19,200 lines to about 4,200.
 
 Every version is listed in the [version history](https://highsteads.github.io/SigenEnergyManager/changelog.html).
 

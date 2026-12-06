@@ -327,9 +327,20 @@ class AccountingMixin:
         return blank
 
     def _start_export_sync_refresh(self):
-        """Run one export comparison on a worker. False when one is running, or
-        one was started in the last EXPORT_SYNC_REFRESH_GAP_S seconds."""
-        with self._state_lock:
+        """Run one export comparison on a worker. False when one is running, when
+        one was started in the last EXPORT_SYNC_REFRESH_GAP_S seconds, or when the
+        state lock is busy.
+
+        Audit of batch H: this runs on the web server's thread, and the manager
+        holds the state lock across its Modbus writes (8 to 16 seconds). So it
+        waits DASHBOARD_LOCK_WAIT_S for the lock, as the status page does, and
+        then starts nothing: the request is answered from memory either way, and
+        the next request tries again. Nothing is recorded for a try that gave up,
+        so it does not count as a refresh started.
+        """
+        if not self._state_lock.acquire(timeout=DASHBOARD_LOCK_WAIT_S):
+            return False
+        try:
             worker = getattr(self, "_export_sync_worker", None)
             if worker is not None and worker.is_alive():
                 return False
@@ -343,6 +354,8 @@ class AccountingMixin:
             self._export_sync_worker_at = now
             worker.start()
             return True
+        finally:
+            self._state_lock.release()
 
     def _export_sync_refresh_worker(self):
         try:

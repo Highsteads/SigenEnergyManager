@@ -126,6 +126,18 @@
                 <TriggerLabel>Daily home changed</TriggerLabel>
                 <ControlPageLabel>Home Daily (kWh)</ControlPageLabel>
             </State>
+            <!-- Batch I (06-12-2026). The London date (YYYY-MM-DD) that the six
+                 daily kWh states above belong to. Those six are not written
+                 while a figure is awaited, so after an outage that spans
+                 midnight they still hold yesterday's totals; this says so. It is
+                 written in the same update as the six and only when all six
+                 were written. A reader that wants today's figures checks that
+                 this is today's date first. -->
+            <State id="dailyFiguresDate">
+                <ValueType>String</ValueType>
+                <TriggerLabel>Day of the daily figures changed</TriggerLabel>
+                <ControlPageLabel>Daily Figures Date</ControlPageLabel>
+            </State>
             <!-- v5.89.0. The energy identity residual for today: PV + import +
                  battery discharge - export - battery charge - home, every term
                  from the plant's LIFETIME counters anchored at local midnight.

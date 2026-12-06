@@ -21,6 +21,17 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.150.26 - 6 December 2026
+
+Deep review 06-Dec-2026, batch I: the points from the audit of batch H (3efad86). Nothing in `flux_strategy`, `battery_manager`, the Flux supervisor or any inverter write is touched.
+
+- H1 `octopus_api.book_happy_hour_event`: who wrote the error decides how it is read. A coded reply is a fault only when the fault words match and neither the refusal nor the limit pattern does; a reply with an error and no code is a refusal when a pattern matches and otherwise counts towards `BOOKING_UNKNOWN_REFUSAL_TRIES` (one count shared with coded unknowns); no reply at all (transport exception, HTTP 5xx, a body that is not JSON) is always retried and never counted. An error with no code is never read as "already booked". Only OE-1305 has been measured.
+- H2 `plugin_vpp._summarise_vpp_event`: with an unknown export figure none of the `lastVpp*` states is written (`lastVppExportKwh` is a Float and cannot hold "not known"), so the pair the optimiser script reads never describes two events. The unknown event still goes to the ledger, the Pushover and the log.
+- H3 `plugin_devices._update_inverter_device` and `Devices.xml`: new String state `dailyFiguresDate` on the inverter device, the day (`daily_energy.today_date`) the six daily kWh states belong to, written in the same update as the six and only when all six went out. An existing device gets it through `deviceStartComm`'s `stateListOrDisplayStateIdChanged()`.
+- H4 `plugin_accounting._start_export_sync_refresh`: a timed wait (`DASHBOARD_LOCK_WAIT_S`) for `_state_lock`; on a timeout nothing is recorded and the request still answers from memory.
+- Test gaps the audit's mutation run found, now pinned: the ACTIVE-only guard in `_stand_down_opted_out_window`; `or pv_now is None` in the tracking factor's partial flag; the free-hour entry anchor through `_day_kwh`; `or bool(still_unknown)` in the day projection (not equivalent: `completed()` marks a day partial only for a late source).
+- Tests: 39 more in `tests/suite/test_review_2026_12_06_followup.py`; four batch H tests in `TestPoint3AFaultOnTheWayIsNotARefusal` rewritten for the H1 rule. Suite 3995 to 4034.
+
 ## v5.150.25 - 6 December 2026
 
 Deep review 06-Dec-2026, batch H: the points from the audits of batch E (4311442) and batch F (5b80a72).

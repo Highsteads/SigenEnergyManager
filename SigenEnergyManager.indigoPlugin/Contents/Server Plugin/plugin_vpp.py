@@ -1707,9 +1707,24 @@ class VppMixin:
         ems_modes_str  = ", ".join(ems_modes_seen) if ems_modes_seen else "(unknown)"
 
         # ----- write summary to axleVppMonitor states --------------------
+        # The lastVpp* states are one event's record, written whole or not at all
+        # (audit of batch H, 06-12-2026). lastVppExportKwh is a number state and
+        # cannot hold "not known", so batch H left it alone for an event with no
+        # export figure, while lastVppDate moved on: the date of this event beside
+        # the kWh of the one before. openmeteo_battery_optimiser.py reads the two
+        # as a pair and takes that kWh off today's export when the date is today.
+        # So an event with no export figure changes none of these states: they
+        # stay, all of them, on the last event whose figures are known. This
+        # event is in the ledger, the log and the notice below, with no figure.
         try:
             dev = self._find_device("axleVppMonitor")
-            if dev:
+            if dev and export_kwh is None:
+                vpp_log("[VPP] The last-event summary on the Axle VPP device still shows "
+                        "the event before this one. This event's export is not known, "
+                        "and the device's export figure cannot say so, so none of the "
+                        "summary was changed. This event is in the ledger and in this "
+                        "log.")
+            elif dev:
                 event_date = ""
                 try:
                     st = event.get("start_time")
@@ -1721,9 +1736,7 @@ class VppMixin:
                     pass
                 dev.updateStatesOnServer([
                     {"key": "lastVppDate",                 "value": event_date},
-                    # A number state: written only when the figure is known.
-                    *([{"key": "lastVppExportKwh",         "value": round(export_kwh, 2)}]
-                      if export_kwh is not None else []),
+                    {"key": "lastVppExportKwh",            "value": round(export_kwh, 2)},
                     {"key": "lastVppPvKwh",                "value": round(pv_kwh,     2)},
                     {"key": "lastVppMinPvW",               "value": min_pv_w},
                     {"key": "lastVppMaxPvW",               "value": max_pv_w},

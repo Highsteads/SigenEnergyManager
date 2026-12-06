@@ -191,15 +191,35 @@ class DevicesMixin:
         # history read, and a 0 written here would be taken for a reading. The
         # state keeps its last value until the first real one, as the slower
         # registers below do.
-        for _state, _store_key in (("batteryDailyChargeKwh",    "battery_charge_daily_kwh"),
-                                   ("batteryDailyDischargeKwh", "battery_discharge_daily_kwh"),
-                                   ("pvDailyKwh",               "pv_daily_kwh"),
-                                   ("gridDailyImportKwh",       "grid_import_daily_kwh"),
-                                   ("gridDailyExportKwh",       "grid_export_daily_kwh"),
-                                   ("homeDailyKwh",             "home_daily_kwh")):
+        _day_figures = (("batteryDailyChargeKwh",    "battery_charge_daily_kwh"),
+                        ("batteryDailyDischargeKwh", "battery_discharge_daily_kwh"),
+                        ("pvDailyKwh",               "pv_daily_kwh"),
+                        ("gridDailyImportKwh",       "grid_import_daily_kwh"),
+                        ("gridDailyExportKwh",       "grid_export_daily_kwh"),
+                        ("homeDailyKwh",             "home_daily_kwh"))
+        _day_written = 0
+        for _state, _store_key in _day_figures:
             _kwh = self._day_kwh(_store_key)
             if _kwh is not None:
                 states.append(_num_state(_state, _kwh, 2))
+                _day_written += 1
+        # Batch I (audit of batch H): and the day those six belong to. A state
+        # that keeps its last value keeps YESTERDAY'S total after an outage that
+        # spans midnight, and a script reading it at 6am took it for today's.
+        # dailyFiguresDate goes out in this same write, and only when all six
+        # did, so a reader that finds today's date there knows all six are
+        # today's. The day is the one the projection is for (the daily-energy
+        # object's own day, which rolls over with the figures), not the clock's:
+        # figures worked out a moment before midnight must not be dated the new
+        # day. With no day to give, nothing is written and the old date stands.
+        # Same first-tick guard as the manager's newer states: a state added in
+        # this version is not on the device until deviceStartComm has refreshed
+        # its state list, and writing it early logs a red line for nothing.
+        if _day_written == len(_day_figures) and "dailyFiguresDate" in dev.states:
+            _de  = getattr(self, "daily_energy", None)
+            _day = (_de.today_date if _de is not None else None) or self.store.get("today_date")
+            if isinstance(_day, str) and len(_day) == 10:
+                states.append({"key": "dailyFiguresDate", "value": _day})
         # The slower registers, each written ONLY when this snapshot carries it
         # (review 02-10-2026). After an outage longer than their cache the first
         # snapshots lacked most of them, and the defaults here wrote 0.0 C, a 0%

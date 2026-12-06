@@ -75,8 +75,8 @@ class TestPoint2ATokenThatClaimsToLiveAMonth(unittest.TestCase):
 # ============================================================
 
 def _uncoded_error(message):
-    """An `errors` entry with no Octopus error code: what a gateway in front of the
-    backend writes when the backend itself never answered."""
+    """An `errors` entry with no Octopus error code. Batch I: it is an answer all
+    the same, read on its words, and counted when they say nothing known."""
     return {"data": None, "errors": [{"message": message}]}
 
 
@@ -85,9 +85,11 @@ class _Dropped(Exception):
 
 
 class TestPoint3AFaultOnTheWayIsNotARefusal(unittest.TestCase):
-    """Only a reply Octopus wrote, with an error code of its own, may be read for
-    refusal words. "Connection closed" has "closed" in it and "another service" has
-    "other": on HEAD either gave a Sunday's free hour up at first sight."""
+    """Only a reply Octopus wrote may be read for refusal words. "Connection
+    closed" has "closed" in it: from the transport it gave a Sunday's free hour up
+    at first sight. Batch I (audit of batch H) moved the line: an `errors` entry
+    with no code IS a reply, and a coded error that says no is a refusal whatever
+    else it says. See TestBatchIH1WhoWroteTheErrorDecidesHowItIsRead."""
 
     def setUp(self):
         self.api = M._octo()
@@ -110,23 +112,28 @@ class TestPoint3AFaultOnTheWayIsNotARefusal(unittest.TestCase):
         octopus_api.requests.post.return_value = M._OctoResp({}, ok=False, status=status)
         return self.api.book_happy_hour_event(code)
 
-    def test_an_error_with_no_octopus_code_is_never_a_refusal(self):
+    def test_what_the_transport_says_is_never_read_for_refusal_words(self):
+        """Edited in batch I. It used to feed these words in as `errors` entries
+        with no code; those are answers now, read on their words. The same words
+        from the transport itself are still never a refusal, however often."""
         for words in ("upstream connect error: connection closed before headers",
                       "Connection closed.",
                       "The request ended before a reply was read.",
-                      "Could not reach another service.",
+                      "Could not reach any other service.",
                       "Service not found."):
             with self.subTest(words=words):
                 for attempt in range(1, 6):
-                    got = self._book(_uncoded_error(words), "E-" + words)
+                    got = self._book_raising(_Dropped(words), "E-" + words)
                     self.assertFalse(got["ok"])
                     self.assertFalse(got["permanent"],
                                      f"a passing fault gave the slot up on try {attempt}")
 
     def test_a_coded_error_that_only_reports_a_fault_on_the_way_is_never_a_refusal(self):
-        for words in ("Internal server error: connection closed by another service.",
-                      "Gateway timeout. The request ended.",
-                      "Service temporarily unavailable, the connection was closed."):
+        """Edited in batch I: the words here no longer carry "closed", "ended" or
+        "other". A coded error with a refusal word in it is a refusal now."""
+        for words in ("Internal server error: connection reset by a service upstream.",
+                      "Gateway timeout. The request timed out.",
+                      "Service temporarily unavailable, the connection was reset."):
             with self.subTest(words=words):
                 for attempt in range(1, 6):
                     got = self._book(M._book_reply("KT-CT-9999", words), "E-" + words)
@@ -141,14 +148,17 @@ class TestPoint3AFaultOnTheWayIsNotARefusal(unittest.TestCase):
             self.assertFalse(self._book_raising(
                 _Dropped("Connection closed by the other end"))["permanent"])
             self.assertFalse(self._book_http(503)["permanent"])
-            self.assertFalse(self._book(_uncoded_error("connection closed"))["permanent"])
         third = self._book(unknown)
         self.assertTrue(third["permanent"], "the third answer Octopus wrote is still the limit")
         self.assertIn("3 times running", third["reason"])
 
-    def test_the_reason_says_it_was_a_fault_on_the_way(self):
-        got = self._book(_uncoded_error("connection closed"))
-        self.assertIn("no error code", got["reason"])
+    def test_the_reason_says_when_the_error_carried_no_code(self):
+        """Edited in batch I: an error with no code is an answer, so the reason
+        names it as one with no code, refusal or not."""
+        for words in ("Event is full", "Something went wrong."):
+            got = self._book(_uncoded_error(words), "E-" + words)
+            self.assertIn("no error code", got["reason"])
+            self.assertIn(words, got["reason"])
 
     def test_a_refusal_octopus_wrote_is_still_permanent_at_once(self):
         for code, words in (("OE-1305", "The Saving Sessions event could not be found."),
@@ -1723,6 +1733,622 @@ class TestPoint12StormChecksNeverCrossOver(unittest.TestCase):
                 p._check_storm_watch()
             p._check_storm_watch()
         self.assertEqual(p._apply_storm_result.call_count, 2)
+
+
+# ============================================================
+# Batch I (audit of batch H). H1: who wrote the error decides how it is read
+# ============================================================
+
+class _NotJson:
+    """A reply whose body is not JSON: something in front of Octopus answered."""
+    ok          = True
+    status_code = 200
+    text        = "<html>Bad gateway</html>"
+
+    def json(self):
+        raise ValueError("Expecting value: line 1 column 1 (char 0)")
+
+
+class TestBatchIH1WhoWroteTheErrorDecidesHowItIsRead(unittest.TestCase):
+    """Three kinds of answer. Octopus with an error code: a fault only when the
+    words report one and say nothing of a refusal. Octopus with no code: a refusal
+    when the words are a refusal's, else unknown and counted. No answer at all: a
+    fault on the way, tried again for as long as the slot is wanted. Batch H read
+    the first two the wrong way round for a refusal that said "try again", and
+    for any refusal with no code, and asked every hour until the slot had gone."""
+
+    def setUp(self):
+        self.api = M._octo()
+        self._orig = octopus_api.requests
+        octopus_api.requests = MagicMock()
+        octopus_api.requests.RequestException = _Dropped
+        self.addCleanup(setattr, octopus_api, "requests", self._orig)
+
+    def _book(self, payload, code="EVENT_1"):
+        octopus_api.requests.post.side_effect = None
+        octopus_api.requests.post.return_value = M._OctoResp(payload)
+        return self.api.book_happy_hour_event(code)
+
+    def _book_response(self, response, code="EVENT_1"):
+        octopus_api.requests.post.side_effect = None
+        octopus_api.requests.post.return_value = response
+        return self.api.book_happy_hour_event(code)
+
+    def _book_raising(self, exc, code="EVENT_1"):
+        octopus_api.requests.post.side_effect = exc
+        return self.api.book_happy_hour_event(code)
+
+    # ---- Octopus answered, with a code ----
+
+    def test_a_coded_refusal_is_a_refusal_whatever_else_it_says(self):
+        for words in ("This slot is fully booked, please try again with another slot",
+                      "The event is full and temporarily unavailable.",
+                      "You have reached the maximum number of bookings. Try again next weekend.",
+                      "Booking is unavailable: the event has ended."):
+            with self.subTest(words=words):
+                got = self._book(M._book_reply("OE-4242", words), "E-" + words)
+                self.assertFalse(got["ok"])
+                self.assertTrue(got["permanent"],
+                                "a refusal under a code not seen before was asked again")
+                self.assertIn("refused", got["reason"])
+
+    def test_a_coded_error_that_only_reports_a_fault_is_tried_again_and_never_counted(self):
+        for words in ("Internal server error.", "Gateway timeout.",
+                      "Service temporarily unavailable, please try again later.",
+                      "Upstream connection reset."):
+            with self.subTest(words=words):
+                for attempt in range(1, 6):
+                    got = self._book(M._book_reply("KT-CT-9999", words), "E-" + words)
+                    self.assertFalse(got["ok"])
+                    self.assertFalse(got["permanent"],
+                                     f"a passing fault gave the slot up on try {attempt}")
+
+    # ---- Octopus answered, with no code ----
+
+    def test_a_refusal_with_no_code_is_a_refusal_at_once(self):
+        for words in ("Event is full",
+                      "This slot is fully booked, please try again with another slot",
+                      "You have already booked the maximum number of slots.",
+                      "The Saving Sessions event could not be found."):
+            with self.subTest(words=words):
+                got = self._book(_uncoded_error(words), "E-" + words)
+                self.assertFalse(got["ok"])
+                self.assertTrue(got["permanent"],
+                                "a refusal with no error code was asked again every hour")
+                self.assertIn("refused", got["reason"])
+
+    def test_an_error_with_no_code_and_no_refusal_words_is_counted_and_given_up_at_three(self):
+        for words in ("Something went wrong.", "Service temporarily unavailable.", ""):
+            with self.subTest(words=words):
+                code = "E-" + words
+                self.assertFalse(self._book(_uncoded_error(words), code)["permanent"])
+                self.assertFalse(self._book(_uncoded_error(words), code)["permanent"])
+                third = self._book(_uncoded_error(words), code)
+                self.assertTrue(third["permanent"],
+                                "an error with no code was asked about for ever")
+                self.assertIn("3 times running", third["reason"])
+
+    def test_an_error_with_no_code_is_never_read_as_a_booking(self):
+        got = self._book(_uncoded_error("You have already booked this slot."))
+        self.assertFalse(got["ok"], "a booking was read out of an error with no code")
+        self.assertFalse(got["already"])
+
+    def test_an_errors_entry_that_is_not_a_record_is_read_by_its_words(self):
+        self.assertTrue(self._book({"data": None, "errors": ["Event is full"]})["permanent"])
+        self.assertFalse(self._book({"data": None, "errors": "Odd."}, "E2")["permanent"])
+
+    # ---- nothing answered ----
+
+    def test_no_answer_at_all_never_gives_the_slot_up(self):
+        for attempt in range(1, 8):
+            for got in (self._book_raising(_Dropped("connection closed")),
+                        self._book_raising(_Dropped("Connection closed by the other end")),
+                        self._book_raising(_Dropped("Read timed out. The event has ended.")),
+                        self._book_response(M._OctoResp({}, ok=False, status=502)),
+                        self._book_response(M._OctoResp({}, ok=False, status=503)),
+                        self._book_response(_NotJson())):
+                self.assertFalse(got["ok"])
+                self.assertFalse(got["permanent"],
+                                 f"no answer at all gave the slot up on round {attempt}: "
+                                 f"{got['reason']}")
+
+    def test_no_answer_at_all_does_not_count_towards_the_three(self):
+        unknown = M._book_reply("OE-9999", "Something we have not seen.")
+        self.assertFalse(self._book(unknown)["permanent"])
+        for _ in range(3):
+            self.assertFalse(self._book_raising(_Dropped("connection closed"))["permanent"])
+            self.assertFalse(
+                self._book_response(M._OctoResp({}, ok=False, status=503))["permanent"])
+            self.assertFalse(self._book_response(_NotJson())["permanent"])
+        self.assertFalse(self._book(unknown)["permanent"], "a dropped connection was counted")
+        self.assertTrue(self._book(unknown)["permanent"])
+
+    def test_a_coded_and_an_uncoded_unknown_answer_share_the_one_count(self):
+        self.assertFalse(self._book(M._book_reply("OE-9999", "Odd."))["permanent"])
+        self.assertFalse(self._book(_uncoded_error("Odd."))["permanent"])
+        self.assertTrue(self._book(_uncoded_error("Odd."))["permanent"])
+
+
+# ============================================================
+# Batch I, H2: the last event's date and export figure are one record
+# ============================================================
+
+class TestBatchIH2TheLastEventIsOneRecord(unittest.TestCase):
+    """`lastVppDate` and `lastVppExportKwh` are read as a pair: the optimiser
+    script takes the kWh off today's export when the date is today. Batch H moved
+    the date on for an event whose export was not known and left the kWh of the
+    event before, so the pair described two events."""
+
+    FIRST  = (datetime(2026, 11, 3, 17, 0, tzinfo=timezone.utc),
+              datetime(2026, 11, 3, 18, 0, tzinfo=timezone.utc))
+    SECOND = (datetime(2026, 11, 5, 17, 0, tzinfo=timezone.utc),
+              datetime(2026, 11, 5, 18, 0, tzinfo=timezone.utc))
+
+    def setUp(self):
+        self.dev = _StateCatcher()
+
+    def _summarise(self, when, export_kwh, pv_w=0):
+        tmp  = _tmpdirs.mkdtemp()
+        path = os.path.join(tmp, "ev.jsonl")
+        with open(path, "w", encoding="utf-8") as fh:
+            for i in range(-2, 63):
+                fh.write(json.dumps({"type": "snapshot", "event_elapsed_secs": 60.0 * i,
+                                     "pv_w": pv_w, "battery_w": -4000, "grid_w": -4000,
+                                     "ems_work_mode": "Remote EMS", "driver": "self"}) + "\n")
+            fh.write(json.dumps({"type": "event_ended", "export_kwh": export_kwh}) + "\n")
+        p = DE._mk(tmp)
+        p.store["vpp_is_daytime"] = False
+        p._vpp_event_log_path = lambda ev: path
+        p._find_device = lambda type_id: self.dev
+        p._send_pushover = MagicMock()
+        p._record_vpp_ledger_event = MagicMock()
+        with patch.object(plugin, "vpp_log") as said:
+            p._summarise_vpp_event({"start_time": when[0], "end_time": when[1],
+                                    "duration_hrs": 1.0})
+        return p, path, M._logged(said)
+
+    @staticmethod
+    def _taken_off_todays_export(written, today):
+        """What openmeteo_battery_optimiser.export_excluding_vpp takes off today's
+        export: the last event's kWh when its date is today, else nothing."""
+        if str(written.get("lastVppDate") or "")[:10] == today:
+            return float(written.get("lastVppExportKwh") or 0.0)
+        return 0.0
+
+    def test_an_event_with_no_export_figure_leaves_the_pair_on_the_event_before(self):
+        self._summarise(self.FIRST, 4.24)
+        before = dict(self.dev.written)
+        self.assertEqual((before["lastVppDate"][:10], before["lastVppExportKwh"]),
+                         ("2026-11-03", 4.24))
+        self._summarise(self.SECOND, None)
+        self.assertEqual(self.dev.written["lastVppDate"], before["lastVppDate"],
+                         "the date moved on to an event whose export is not known")
+        self.assertEqual(self.dev.written["lastVppExportKwh"], 4.24)
+        self.assertEqual(self._taken_off_todays_export(self.dev.written, "2026-11-05"), 0.0,
+                         "the event before's kWh would be taken off today's export")
+
+    def test_the_whole_summary_stays_one_events_record(self):
+        _p, first_path, _said = self._summarise(self.FIRST, 4.24, pv_w=1500)
+        before = dict(self.dev.written)
+        self._summarise(self.SECOND, None)
+        self.assertEqual(self.dev.written, before,
+                         "part of the summary describes one event and part another")
+        self.assertEqual(self.dev.written["lastVppLogPath"], first_path)
+
+    def test_the_event_is_still_in_the_ledger_the_log_and_the_notice(self):
+        self._summarise(self.FIRST, 4.24)
+        p, _path, said = self._summarise(self.SECOND, None)
+        event, export = p._record_vpp_ledger_event.call_args.args[:2]
+        self.assertEqual(event["start_time"], self.SECOND[0])
+        self.assertIsNone(export)
+        self.assertEqual(p._send_pushover.call_count, 1)
+        lines = [line for line in said.split(" | ") if "still shows" in line]
+        self.assertEqual(len(lines), 1, said)
+        self.assertIn("not known", lines[0])
+        self.assertTrue(lines[0].isascii())
+        self.assertNotIn("=", lines[0])
+        self.assertTrue(lines[0].rstrip().endswith("."))
+
+    def test_the_first_event_ever_with_no_figure_writes_no_summary_at_all(self):
+        self._summarise(self.SECOND, None)
+        self.assertEqual(self.dev.written, {})
+
+    def test_the_next_event_with_a_figure_moves_the_whole_record_on(self):
+        self._summarise(self.FIRST, 4.24)
+        self._summarise(self.SECOND, None)
+        third = (self.SECOND[0] + timedelta(days=1), self.SECOND[1] + timedelta(days=1))
+        _p, path, _said = self._summarise(third, 3.5)
+        self.assertEqual(self.dev.written["lastVppDate"][:10], "2026-11-06")
+        self.assertEqual(self.dev.written["lastVppExportKwh"], 3.5)
+        self.assertEqual(self.dev.written["lastVppLogPath"], path)
+        self.assertEqual(self._taken_off_todays_export(self.dev.written, "2026-11-06"), 3.5)
+
+    def test_an_event_that_exported_nothing_is_a_figure_and_is_written(self):
+        self._summarise(self.FIRST, 4.24)
+        self._summarise(self.SECOND, 0.0)
+        self.assertEqual(self.dev.written["lastVppDate"][:10], "2026-11-05")
+        self.assertEqual(self.dev.written["lastVppExportKwh"], 0.0)
+
+
+# ============================================================
+# Batch I, H3: the day the six daily figures belong to
+# ============================================================
+
+_DAY_STATES = ("batteryDailyChargeKwh", "batteryDailyDischargeKwh", "pvDailyKwh",
+               "gridDailyImportKwh", "gridDailyExportKwh", "homeDailyKwh")
+
+
+def _inverter_device(**states):
+    dev = _StateCatcher()
+    dev.states = dict({"dailyFiguresDate": ""}, **states)
+    return dev
+
+
+class TestBatchIH3TheDayTheDailyFiguresBelongTo(unittest.TestCase):
+    """The six daily kWh states are not written while a figure is awaited, so
+    after an outage that spans midnight they still hold yesterday's totals. A
+    script reading them at 6am took them for today's. `dailyFiguresDate` says
+    which London day the six belong to, and moves only with all six."""
+
+    def _update(self, p, dev, data=None):
+        p._find_device = lambda type_id: dev
+        p._update_inverter_device(data if data is not None else {"batterySoc": 50.0})
+        return dev.written
+
+    def test_the_date_goes_out_in_the_same_write_as_all_six_figures(self):
+        p   = _then_read(_new_day_unread())
+        dev = _inverter_device()
+        calls = []
+        dev.updateStatesOnServer = lambda states: calls.append({s["key"] for s in states})
+        self._update(p, dev)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(set(_DAY_STATES) <= calls[0])
+        self.assertIn("dailyFiguresDate", calls[0], "the figures went out with no day on them")
+
+    def test_the_date_is_the_london_day_the_figures_are_for(self):
+        p = _then_read(_new_day_unread())
+        written = self._update(p, _inverter_device())
+        self.assertEqual(written["dailyFiguresDate"], DE.D1)
+        self.assertEqual(written["pvDailyKwh"], 12.5)
+
+    def test_after_a_midnight_with_no_reading_the_old_date_stays_with_the_old_figures(self):
+        dev = _inverter_device()
+        dev.written.update({"dailyFiguresDate": "2026-09-03", "gridDailyImportKwh": 31.5,
+                            "batteryDailyChargeKwh": 31.5})
+        p = _new_day_unread()                    # the new day is DE.D1, nothing read
+        written = self._update(p, dev)
+        self.assertEqual(written["dailyFiguresDate"], "2026-09-03")
+        self.assertEqual(written["gridDailyImportKwh"], 31.5)
+        self.assertNotEqual(written["dailyFiguresDate"], DE.D1,
+                            "yesterday's totals were dated today")
+        _then_read(p)                            # the inverter answers again
+        written = self._update(p, dev)
+        self.assertEqual(written["dailyFiguresDate"], DE.D1)
+        self.assertEqual(written["gridDailyImportKwh"], 1.0)
+
+    def test_five_figures_out_of_six_do_not_move_the_date(self):
+        for awaited in _DAY_KEYS:
+            with self.subTest(awaited=awaited):
+                p = _then_read(_new_day_unread())
+                p.store["energy_keys_awaited"] = [awaited]
+                written = self._update(p, _inverter_device())
+                self.assertNotIn("dailyFiguresDate", written)
+                self.assertEqual(len(set(_DAY_STATES) & set(written)), 5)
+
+    def test_the_date_is_the_day_of_the_figures_not_of_the_clock(self):
+        p = _then_read(_new_day_unread())        # the figures are for DE.D1
+        with patch.object(plugin, "_local_today_str", return_value=DE.D2):
+            written = self._update(p, _inverter_device())
+        self.assertEqual(written["dailyFiguresDate"], DE.D1,
+                         "figures worked out before midnight were dated the new day")
+
+    def test_with_no_day_to_give_the_figures_go_out_undated(self):
+        p = _then_read(_new_day_unread())
+        p.daily_energy.today_date = None
+        p.store["today_date"] = None
+        written = self._update(p, _inverter_device())
+        self.assertNotIn("dailyFiguresDate", written)
+        self.assertEqual(written["pvDailyKwh"], 12.5)
+
+    def test_without_the_daily_energy_object_the_stores_own_day_is_used(self):
+        p = _then_read(_new_day_unread())
+        p.daily_energy = None
+        p.store["today_date"] = DE.D1
+        self.assertEqual(self._update(p, _inverter_device())["dailyFiguresDate"], DE.D1)
+
+    def test_a_device_that_has_not_got_the_state_yet_is_not_written_to(self):
+        p   = _then_read(_new_day_unread())
+        dev = _inverter_device()
+        del dev.states["dailyFiguresDate"]       # before deviceStartComm has refreshed it
+        written = self._update(p, dev)
+        self.assertNotIn("dailyFiguresDate", written)
+        self.assertEqual(written["pvDailyKwh"], 12.5)
+
+    def test_the_state_is_declared_on_the_inverter_device_as_text(self):
+        import xml.etree.ElementTree as ET
+        root = ET.parse(os.path.join(os.path.dirname(os.path.abspath(plugin.__file__)),
+                                     "Devices.xml")).getroot()
+        inverter = [d for d in root.iter("Device") if d.get("id") == "sigenergyInverter"]
+        self.assertEqual(len(inverter), 1)
+        states = {s.get("id"): s for s in inverter[0].iter("State")}
+        self.assertIn("dailyFiguresDate", states)
+        self.assertEqual(states["dailyFiguresDate"].find("ValueType").text.strip(), "String")
+        for tag in ("TriggerLabel", "ControlPageLabel"):
+            self.assertTrue((states["dailyFiguresDate"].find(tag).text or "").strip(), tag)
+        others = [d.get("id") for d in root.iter("Device")
+                  if d.get("id") != "sigenergyInverter"
+                  and any(s.get("id") == "dailyFiguresDate" for s in d.iter("State"))]
+        self.assertEqual(others, [])
+
+    def test_a_device_gets_its_state_list_refreshed_when_it_starts(self):
+        """How a device made before this state existed comes to have it."""
+        p = DE._mk(_tmpdirs.mkdtemp())
+        p._set_device_initial_state = MagicMock()
+        old = MagicMock()
+        old.id = 4321
+        fresh = MagicMock()
+        with patch.object(plugin.indigo, "devices", {4321: fresh}):
+            p.deviceStartComm(old)
+        old.stateListOrDisplayStateIdChanged.assert_called_once_with()
+        p._set_device_initial_state.assert_called_once_with(fresh)
+
+
+# ============================================================
+# Batch I, H4: a web thread does not queue for the state lock
+# ============================================================
+
+class TestBatchIH4TheExportRefreshDoesNotQueueForTheLock(unittest.TestCase):
+    """_start_export_sync_refresh runs on the web server's thread and took the
+    state lock with no time limit: the manager holds that lock across its Modbus
+    writes, so the request waited them out."""
+
+    def _held_elsewhere(self, p):
+        taken, let_go = threading.Event(), threading.Event()
+
+        def _hold():
+            with p._state_lock:
+                taken.set()
+                let_go.wait(20)
+        holder = threading.Thread(target=_hold, daemon=True)
+        holder.start()
+        self.assertTrue(taken.wait(5))
+        self.addCleanup(holder.join, 5)
+        self.addCleanup(let_go.set)
+        return let_go
+
+    def _call(self, fn):
+        out = {}
+        t = threading.Thread(target=lambda: out.setdefault("got", fn()), daemon=True)
+        t.start()
+        t.join(5)
+        return t, out
+
+    def test_with_the_lock_busy_it_gives_up_and_starts_nothing(self):
+        p = TestPoint8TheExportComparisonIsAnsweredFromMemory()._p(cached_age_s=7 * 3600)
+        let_go = self._held_elsewhere(p)
+        with patch.object(plugin, "DASHBOARD_LOCK_WAIT_S", 0.05):
+            t, out = self._call(p._start_export_sync_refresh)
+            waited_for_ever = t.is_alive()
+        let_go.set()
+        t.join(5)
+        self.assertFalse(waited_for_ever, "the web thread queued for the state lock")
+        self.assertIs(out["got"], False)
+        self.assertIsNone(getattr(p, "_export_sync_worker", None))
+        self.assertEqual(p.octopus.threads, [])
+
+    def test_the_request_is_still_answered_from_memory(self):
+        p = TestPoint8TheExportComparisonIsAnsweredFromMemory()._p(cached_age_s=7 * 3600)
+        let_go = self._held_elsewhere(p)
+        with patch.object(plugin, "DASHBOARD_LOCK_WAIT_S", 0.05):
+            t, out = self._call(p.get_dashboard_export_sync)
+            waited_for_ever = t.is_alive()
+        let_go.set()
+        t.join(5)
+        self.assertFalse(waited_for_ever, "the request waited for the state lock")
+        self.assertEqual(out["got"]["rows"], [{"date": "old"}])
+        self.assertTrue(out["got"]["available"])
+        self.assertTrue(out["got"]["refreshing"])
+        self.assertIsNone(getattr(p, "_export_sync_worker", None))
+
+    def test_with_the_lock_free_a_refresh_starts_as_before_and_the_lock_is_let_go(self):
+        p = TestPoint8TheExportComparisonIsAnsweredFromMemory()._p(cached_age_s=7 * 3600)
+        self.assertIs(p._start_export_sync_refresh(), True)
+        p._export_sync_worker.join(10)
+        self.assertFalse(p._export_sync_worker.is_alive())
+        free = []
+        t = threading.Thread(target=lambda: free.append(p._state_lock.acquire(timeout=2)))
+        t.start()
+        t.join(5)
+        self.assertEqual(free, [True], "the state lock was left held")
+
+    def test_the_next_request_after_a_busy_lock_can_still_start_one(self):
+        p = TestPoint8TheExportComparisonIsAnsweredFromMemory()._p(cached_age_s=7 * 3600)
+        let_go = self._held_elsewhere(p)
+        with patch.object(plugin, "DASHBOARD_LOCK_WAIT_S", 0.05):
+            t, out = self._call(p._start_export_sync_refresh)
+        let_go.set()
+        t.join(5)
+        time.sleep(0.05)
+        self.assertIs(p._start_export_sync_refresh(), True,
+                      "a busy lock was counted as a refresh started")
+        p._export_sync_worker.join(10)
+
+
+# ============================================================
+# Batch I, point 5: four guards the audit's mutation run could remove unnoticed
+# ============================================================
+
+class TestBatchIGap1OnlyARunningWindowIsHandedBack(unittest.TestCase):
+    """An announced or pre-charging window that Axle mark as opted out has
+    nothing to hand back: it takes the ordinary cancel path."""
+
+    START = datetime(2026, 11, 3, 17, 0, tzinfo=timezone.utc)
+    END   = datetime(2026, 11, 3, 18, 0, tzinfo=timezone.utc)
+    NOW   = datetime(2026, 11, 3, 16, 40, tzinfo=timezone.utc)
+
+    def _unstarted(self, state):
+        stored = M._event(self.START, self.END)
+        p = M._vpp_plugin(_tmpdirs.mkdtemp(), state, stored)
+        for name in ("_flux_window_ended", "_vpp_transition", "_end_vpp_export",
+                     "_summarise_vpp_event"):
+            setattr(p, name, MagicMock())
+        p.modbus.connected = True
+        p.axle.get_next_event.return_value = None
+        p.axle.last_error     = None
+        p.axle.last_opted_out = (self.START, self.END)
+        with M._Frozen(self.NOW), patch.object(plugin, "vpp_log") as said:
+            p._poll_vpp()
+        return p, M._logged(said)
+
+    def test_an_unstarted_window_marked_opted_out_is_cancelled_not_handed_back(self):
+        for state in (plugin.VPP_ANNOUNCED, plugin.VPP_PRE_CHARGING):
+            with self.subTest(state=state):
+                p, said = self._unstarted(state)
+                p._end_vpp_export.assert_not_called()
+                p.modbus.set_self_consumption.assert_not_called()
+                self.assertNotIn("handed back", said)
+                self.assertNotIn("that is running", said)
+                self.assertIn("before its window opened", said)
+                p._restore_discharge_cutoff.assert_called_once()
+                p._vpp_transition.assert_called_once_with(plugin.VPP_IDLE)
+                self.assertIsNone(p.store["vpp_event"])
+                self.assertFalse(p.store["vpp_active"])
+
+    def test_with_nothing_stored_an_opted_out_mark_does_nothing(self):
+        p = M._vpp_plugin(_tmpdirs.mkdtemp(), plugin.VPP_IDLE, None)
+        p._end_vpp_export = MagicMock()
+        p.axle.last_opted_out = (self.START, self.END)
+        with M._Frozen(self.NOW):
+            self.assertFalse(p._stand_down_opted_out_window())
+        p._end_vpp_export.assert_not_called()
+
+
+class _SolarReadAtMidnight:
+    """A daily-energy object that says the solar figure is sound."""
+
+    today_date = DE.D1
+
+    def today(self, date_str=None):
+        return {"sources": {"pv": "midnight"}, "values": {"pv": 6.0}, "partial": False}
+
+
+class TestBatchIGap2NoSolarFigureMeansNoTrackingFactor(unittest.TestCase):
+    """The tracking factor scales the rest of today's forecast by measured over
+    forecast. With no solar figure for today the sums behind it are not today's,
+    whatever the day's own partial flag says."""
+
+    def _track(self, pv_store_value, awaited=()):
+        p = DE._mk(_tmpdirs.mkdtemp())
+        p.daily_energy = _SolarReadAtMidnight()
+        p.latest_inverter_data = {}
+        p._record_pv_tracking_hour = MagicMock()
+        p._forecast_kwh_between    = MagicMock(return_value=0.0)
+        p._pv_unclipped            = MagicMock(return_value=True)
+        p.store.update({"pv_track_date": DE.D1, "pv_track_actual_kwh": 6.0,
+                        "pv_track_forecast_kwh": 10.0, "pv_track_last_epoch": 0.0,
+                        "pv_track_last_pv_kwh": None, "pv_track_clipped_min": 0.0,
+                        "energy_day_partial": False,
+                        "energy_keys_awaited": list(awaited),
+                        "pv_daily_kwh": pv_store_value})
+        with patch.object(plugin, "_local_today_str", return_value=DE.D1):
+            p._update_pv_tracking()
+        return p.store["pv_track_factor"], p.store["pv_track_ratio"]
+
+    def test_the_sums_give_a_factor_when_the_solar_figure_is_known(self):
+        factor, ratio = self._track(6.0)
+        self.assertIsNotNone(ratio, "the fixture gives no factor at all, so it proves nothing")
+        self.assertNotEqual(factor, 1.0)
+
+    def test_a_solar_figure_that_is_not_known_gives_no_factor(self):
+        for value, awaited in ((None, ()), ("n/a", ()), (0.0, ("pv_daily_kwh",))):
+            with self.subTest(value=value, awaited=awaited):
+                factor, ratio = self._track(value, awaited)
+                self.assertEqual(factor, 1.0, "the forecast was scaled on sums with no "
+                                              "solar figure behind them")
+                self.assertIsNone(ratio)
+
+
+class TestBatchIGap3TheFreeHourIsAnchoredOnAReading(unittest.TestCase):
+    """The free kWh are the import counter now less the counter at entry. With no
+    import reading yet today the store holds a place-holder 0.0, and an anchor
+    taken from it would credit the whole day's import to the free hour."""
+
+    def _enter(self, p):
+        from battery_manager import Decision
+        p.pluginPrefs["inverterMaxKw"] = "10.0"
+        p.debug = False
+        p.modbus.connected = True
+        p.modbus.force_charge.return_value      = True
+        p.modbus.set_charge_cutoff.return_value = True
+        p.latest_inverter_data = {"batterySoc": 60.0}
+        p.store.update({"import_active": False, "export_active": False,
+                        "happy_hour_import_active": False, "happy_hour_anchor_kwh": 7.7,
+                        "import_target_soc": 0.0, "import_scheduled_time": None})
+        for name in ("_set_import_cutoff", "_trigger_event", "_note_happy_hour_span"):
+            setattr(p, name, MagicMock())
+        p._happy_hour_window = MagicMock(return_value=None)
+        with patch.object(plugin, "log"):
+            p._act_on_decision(Decision(action=plugin.ACTION_HAPPY_HOUR_IMPORT,
+                                        reason="free hour", target_soc_pct=95.0,
+                                        power_watts=10000))
+        self.assertTrue(p.store["happy_hour_import_active"], "the import never started")
+        return p.store["happy_hour_anchor_kwh"]
+
+    def test_with_no_import_reading_today_there_is_no_anchor(self):
+        p = _new_day_unread()
+        self.assertEqual(p.store["grid_import_daily_kwh"], 0.0)       # the place-holder
+        self.assertIsNone(self._enter(p), "the free hour was anchored on a place-holder 0")
+
+    def test_an_import_figure_that_cannot_be_read_gives_no_anchor(self):
+        p = _then_read(_new_day_unread())
+        p.store["grid_import_daily_kwh"] = "n/a"
+        self.assertIsNone(self._enter(p))
+
+    def test_with_a_reading_the_anchor_is_that_reading(self):
+        p = _then_read(_new_day_unread())
+        self.assertEqual(self._enter(p), 1.0)
+
+
+class TestBatchIGap4ADayWithAFigureNobodyReadIsUnfinished(unittest.TestCase):
+    """_energy_day_totals for a finished day. The anchors mark a day partial only
+    for a figure first read late; a figure never read at all has no anchor, is
+    not "late", and the anchors call the day whole. The record must not."""
+
+    def _day(self, unknown, drop_from_anchor):
+        from daily_energy import DailyEnergy, KEYS
+        p  = DE._mk(_tmpdirs.mkdtemp())
+        de = p.daily_energy = DailyEnergy()
+        start = {k: 100.0 for k in KEYS if k not in drop_from_anchor}
+        end   = {k: 110.0 for k in KEYS}
+        de.today_date = DE.D2
+        de.anchors[DE.D1] = {"values": start, "sources": {k: "midnight" for k in start},
+                             "soc_pct": 50.0, "captured_at": DE.MID_D1, "provisional": False}
+        de.anchors[DE.D2] = {"values": end, "sources": {k: "midnight" for k in end},
+                             "soc_pct": 50.0, "captured_at": DE.MID_D1 + 86400,
+                             "provisional": False}
+        p.store["energy_yesterday_projection"] = {
+            "date": DE.D1, "pv": 10.0, "gridImport": 10.0, "gridExport": 0.0, "home": 10.0,
+            "batteryCharge": 10.0, "batteryDischarge": 10.0, "balance": 0.0,
+            "partial": True, "sources": {}, "unknown": list(unknown)}
+        return de.completed(DE.D1), p._energy_day_totals(DE.D1)
+
+    def test_the_anchors_alone_call_such_a_day_whole(self):
+        """Why the record's own check is needed: this is what completed() says."""
+        completed, _totals = self._day(["gridExport"], ("gridExport",))
+        self.assertIsNone(completed["values"]["gridExport"])
+        self.assertFalse(completed["partial"])
+
+    def test_the_record_marks_it_unfinished_and_names_the_figure(self):
+        _completed, totals = self._day(["gridExport"], ("gridExport",))
+        self.assertEqual(totals["unknown"], ["gridExport"])
+        self.assertTrue(totals["partial"], "a day with a figure nobody read was recorded "
+                                           "as a whole day")
+
+    def test_a_figure_the_anchors_settle_after_all_leaves_the_day_whole(self):
+        _completed, totals = self._day(["gridExport"], ())
+        self.assertEqual(totals["unknown"], [])
+        self.assertEqual(totals["gridExport"], 10.0)
+        self.assertFalse(totals["partial"])
 
 
 if __name__ == "__main__":

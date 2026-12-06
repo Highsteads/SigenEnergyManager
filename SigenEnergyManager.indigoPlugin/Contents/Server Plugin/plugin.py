@@ -133,8 +133,9 @@
 #              Claude Fable 5.2 (5.150.23 - deep review batch E: Octopus, Axle and money)
 #              Claude Fable 5.2 (5.150.24 - deep review batch F: settings, dashboard, London time, tidy)
 #              Claude Fable 5.2 (5.150.25 - deep review batch H: audit follow-ups)
+#              Claude Fable 5.2 (5.150.26 - deep review batch I: closing fixes)
 # Date:        06-12-2026 UK
-# Version:     5.150.25
+# Version:     5.150.26
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of
