@@ -270,6 +270,80 @@ class ProfileMixin:
             return None
 
     # ================================================================
+    # Is there a forecast? (review 06-12-2026)
+    # ================================================================
+
+    # What stands in for a solar forecast that is not there: the mean measured PV
+    # of the last RECENT_PV_WINDOW_DAYS settled days, when at least
+    # RECENT_PV_MIN_DAYS of them are on record. A mean of one day is not a mean.
+    RECENT_PV_WINDOW_DAYS = 7
+    RECENT_PV_MIN_DAYS    = 4
+    RECENT_PV_RETRY_S     = 1800     # how long a "not known" answer is kept
+
+    def _forecast_validity(self):
+        """(forecast_date, valid) for the forecast held now.
+
+        Not valid when it carries no date (the empty forecast a failed fetch
+        leaves, or none fetched yet), when its status says "No data" or "Partial"
+        (a partial fetch reads low), or when it has no hourly figures for its own
+        day or the day after. The manager must not read any of those as a
+        forecast of zero sun: an unknown forecast is no information.
+        """
+        fc      = self.latest_forecast_data or {}
+        fc_date = str(fc.get("forecastDate") or "")
+        status  = str(fc.get("forecastStatus") or "")
+        try:
+            today_ok    = any(str(k).startswith(fc_date)
+                              for k in (fc.get("_hourly_p50_today") or {}))
+            tomorrow_ok = bool(fc.get("_hourly_p50_tomorrow"))
+        except TypeError:
+            today_ok = tomorrow_ok = False
+        valid = (bool(fc_date) and "No data" not in status and "Partial" not in status
+                 and today_ok and tomorrow_ok)
+        return fc_date, valid
+
+    def _recent_pv_mean_kwh(self):
+        """Mean measured PV per day over the last week (kWh), or None when unknown.
+
+        Read from daily_history.json: settled days only, never one flagged partial,
+        and a day written twice counts once. A real answer is kept for the local
+        day; "not known" is asked again after RECENT_PV_RETRY_S, so an outage with
+        no history does not re-read the file on every evaluation.
+        """
+        today = _local_today_str()
+        if self.store.get("recent_pv_mean_date") == today:
+            cached = self.store.get("recent_pv_mean_kwh")
+            if (cached is not None or time.time() - float(
+                    self.store.get("recent_pv_mean_at") or 0.0) < self.RECENT_PV_RETRY_S):
+                return cached
+        mean = None
+        try:
+            path = os.path.join(self.data_dir, "daily_history.json")
+            with open(path, "r", encoding="utf-8") as fh:
+                records = json.load(fh) or []
+            cutoff = (datetime.strptime(today, "%Y-%m-%d")
+                      - timedelta(days=self.RECENT_PV_WINDOW_DAYS)).strftime("%Y-%m-%d")
+            by_day = {}
+            for r in records:
+                d = str(r.get("date") or "")
+                if not (cutoff <= d < today) or r.get("energy_partial"):
+                    continue
+                try:
+                    pv = float(r.get("pv_kwh"))
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(pv) and pv >= 0.0:
+                    by_day[d] = pv
+            if len(by_day) >= self.RECENT_PV_MIN_DAYS:
+                mean = round(sum(by_day.values()) / len(by_day), 2)
+        except Exception as exc:
+            self.logger.debug(f"[Solar] recent PV mean not measured: {exc}")
+        self.store["recent_pv_mean_date"] = today
+        self.store["recent_pv_mean_kwh"]  = mean
+        self.store["recent_pv_mean_at"]   = time.time()
+        return mean
+
+    # ================================================================
     # Solar Forecast Refresh
     # ================================================================
 

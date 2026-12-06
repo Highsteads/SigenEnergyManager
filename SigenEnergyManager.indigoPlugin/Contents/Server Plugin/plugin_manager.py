@@ -725,6 +725,12 @@ class ManagerMixin:
         _ss_window = self._saving_session_window()
         _hh_window = self._happy_hour_window()
         _hh_next_start, _hh_next_kwh = self._next_happy_hour_today()
+        # review 06-12-2026: is there a forecast, and which day is it for? The
+        # weekly mean is read only when the answer is no, or when the forecast is
+        # still yesterday's (the first half hour after midnight).
+        _fc_date, _fc_valid = self._forecast_validity()
+        _recent_pv = (None if (_fc_valid and _fc_date == _local_today_str())
+                      else self._recent_pv_mean_kwh())
 
         return ManagerSnapshot(
             current_soc_pct    = soc_pct,
@@ -769,6 +775,9 @@ class ManagerMixin:
             tariff                  = self._build_tariff_data(),
             forecast_p50            = self.latest_forecast_data.get("_hourly_p50_today", {}),
             dawn_times              = self.latest_forecast_data.get("_dawn_times", {}),
+            forecast_date           = _fc_date,
+            forecast_valid          = _fc_valid,
+            recent_pv_mean_kwh      = _recent_pv,
             consumption_profile     = self.store.get("consumption_profile", []),
             day_profiles            = self._day_profiles(
                 {0: monday_pref, 1: weekday_pref, 2: weekday_pref, 3: weekday_pref,

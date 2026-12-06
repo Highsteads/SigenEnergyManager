@@ -49,7 +49,7 @@ def _flux(peak_p=34.10, day_p=24.35, cheap_p=14.62):
 
 def _snap(soc, local_hh, local_mm=0, tariff=None, reserve=20.0, p50=None,
           import_pending=False, tomorrow_kwh=0.0, tracking=1.0, flux_owns=False,
-          dawn_target=10.0):
+          dawn_target=10.0, today_kwh=0.0):
     return ManagerSnapshot(
         current_soc_pct     = soc,
         capacity_kwh        = CAP,
@@ -59,6 +59,7 @@ def _snap(soc, local_hh, local_mm=0, tariff=None, reserve=20.0, p50=None,
         wear_p_per_kwh      = 2.0,
         import_pending      = import_pending,
         weekday_kwh         = 14.4, monday_kwh=14.4, saturday_kwh=14.4, sunday_kwh=14.4,
+        corrected_today_kwh = today_kwh,
         corrected_tomorrow_kwh = tomorrow_kwh,
         tariff              = tariff if tariff is not None else _flux(),
         forecast_p50        = p50 or {},
@@ -264,15 +265,17 @@ class TestFluxOwnsTheCheapWindow(unittest.TestCase):
         self.assertEqual(d.action, ACTION_START_IMPORT)
 
     def test_the_resilience_top_up_is_left_to_flux_too(self):
-        # Tomorrow covered by sun, SOC under the 20% reserve target, 03:00.
+        # The coming day covered by sun, SOC under the 20% reserve target, 03:00.
+        # 06-12-2026: at 03:00 that day is TODAY (the dawn is this morning), so the
+        # sun is today's figure; it used to be read from tomorrow's at every hour.
         plain = self.bm._check_resilience_buffer(
-            _snap(15.0, 3, 0, tomorrow_kwh=40.0, dawn_target=20.0),
+            _snap(15.0, 3, 0, today_kwh=40.0, dawn_target=20.0),
             self.bm._calculate_24h_balance(
-                _snap(15.0, 3, 0, tomorrow_kwh=40.0, dawn_target=20.0)))
+                _snap(15.0, 3, 0, today_kwh=40.0, dawn_target=20.0)))
         owned = self.bm._check_resilience_buffer(
-            _snap(15.0, 3, 0, tomorrow_kwh=40.0, dawn_target=20.0, flux_owns=True),
+            _snap(15.0, 3, 0, today_kwh=40.0, dawn_target=20.0, flux_owns=True),
             self.bm._calculate_24h_balance(
-                _snap(15.0, 3, 0, tomorrow_kwh=40.0, dawn_target=20.0, flux_owns=True)))
+                _snap(15.0, 3, 0, today_kwh=40.0, dawn_target=20.0, flux_owns=True)))
         self.assertIsNotNone(plain, "control: without Flux the reserve is bought")
         self.assertEqual(plain.action, ACTION_START_IMPORT)
         self.assertIsNone(owned)

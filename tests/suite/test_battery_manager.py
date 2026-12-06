@@ -1412,9 +1412,13 @@ class TestResilienceBuffer(unittest.TestCase):
         today_str    = _today_str()
         tomorrow_str = (datetime.now(timezone.utc).date()
                         + timedelta(days=1)).strftime("%Y-%m-%d")
+        # 06-12-2026: at 02:00 the day to cover is TODAY (the dawn is this morning),
+        # so the sun that covers it is today's. This fixture put it in tomorrow's
+        # figure, which is the day the import check used to read at every hour.
         d = self._run(soc_pct=8.0, dawn_target_pct=10.0, now_hour=2,
                       tariff_key=TARIFF_GO, cheap_start="23:30",
-                      cheap_end="04:30", corrected_tomorrow_kwh=40.0,
+                      cheap_end="04:30", corrected_today_kwh=40.0,
+                      corrected_tomorrow_kwh=40.0,
                       dawn_times={today_str:    _now(hour=7),
                                   tomorrow_str: _tomorrow_dawn(hour=7)})
         self.assertIsNotNone(d)

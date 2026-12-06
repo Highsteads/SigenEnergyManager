@@ -53,6 +53,13 @@ class VppMixin:
         if self.store.get("export_active") or self.store.get("import_active"):
             self.store["vpp_handback_pending"] = False
             return
+        # Review 06-12-2026: pause and sleep can now leave a debt that outlives
+        # them (the inverter offline throughout). A Flux claim sets neither flag
+        # above, so it is asked for by name: Flux hands back for itself,
+        # confirmed, when it lets go.
+        if self._flux_owns_control():
+            self.store["vpp_handback_pending"] = False
+            return
         if not (self.modbus and self.modbus.connected):
             return          # nothing to do until the socket is back
         if self.modbus.set_self_consumption():

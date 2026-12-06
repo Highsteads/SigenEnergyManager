@@ -1250,6 +1250,14 @@ class FluxMixin:
             self.store["flux_applied_key"]   = decision.control_key()
             self.store["flux_pending_since"] = 0.0
             self.store["flux_refused"]       = False
+            # Review 06-12-2026: a sale that is running again is no longer a
+            # stopped sale. Left set, the stamp kept the restart bar on a sale
+            # that had already restarted, so it stopped under MIN_RESTART_KWH,
+            # not MIN_TRADE_KWH, and flipped around 1.0 kWh as it had around 0.5.
+            # Cleared only once the inverter has the sale: a plan still waiting
+            # out a stand-down, or not acknowledged, has restarted nothing.
+            if decision.mode == _flux_strategy.MODE_EXPORT:
+                self.store["flux_sale_paused_at"] = None
         else:
             self.store["flux_applied_key"] = None
             if result == "pending":

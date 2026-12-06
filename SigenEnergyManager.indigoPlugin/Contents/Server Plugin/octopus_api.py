@@ -2281,6 +2281,13 @@ class OctopusAPI:
         Used as fallback when the REST v1/accounts/ endpoint returns 500.
         Queries the active electricity agreement for the configured account
         and returns the same tariff_info dict as _detect_tariff_from_account().
+
+        Review 06-12-2026: the same two guards as the REST path. Kraken lists
+        every active agreement on the account, the export one included, in an
+        order it does not promise. An agreement for another MPAN is passed over
+        when ours is configured, one that does not classify is passed over
+        either way, and when nothing is left the answer is None (detection
+        failed, the caller keeps its last good tariff), never "unknown".
         """
         if not self.api_key or not self.account_id:
             return None
@@ -2295,6 +2302,7 @@ class OctopusAPI:
             "query": (
                 "query ($a: String!) { account(accountNumber: $a) {"
                 "  electricityAgreements(active: true) {"
+                "    meterPoint { mpan }"
                 "    tariff {"
                 "      ...on TariffType       { displayName productCode tariffCode }"
                 "      ...on HalfHourlyTariff { displayName productCode tariffCode }"
@@ -2337,16 +2345,26 @@ class OctopusAPI:
                 # Errors + no agreements is auth-shaped — purge the cached JWT
                 # so the next attempt re-runs obtainKrakenToken.
                 self._kraken_token = None
-            for agr in agreements:
+            for agr in agreements or []:
+                agr           = agr or {}
                 tariff_node   = agr.get("tariff", {}) or {}
                 tariff_code   = tariff_node.get("tariffCode", "")
-                if tariff_code:
-                    result = self._classify_tariff_code(tariff_code)
-                    self.logger.info(
-                        f"[Kraken] Active tariff: {result.get('display_name')} "
-                        f"({tariff_code})"
-                    )
-                    return result
+                if not tariff_code:
+                    continue
+                # Another meter's agreement is not this house's import tariff.
+                # An agreement that came back with no meter number is not
+                # "another meter": it is judged on its code alone, below.
+                agr_mpan = str((agr.get("meterPoint") or {}).get("mpan") or "")
+                if self.mpan and agr_mpan and agr_mpan != self.mpan:
+                    continue
+                result = self._classify_tariff_code(tariff_code)
+                if result.get("tariff_key") == TARIFF_UNKNOWN:
+                    continue    # e.g. the export agreement, with no MPAN configured
+                self.logger.info(
+                    f"[Kraken] Active tariff: {result.get('display_name')} "
+                    f"({tariff_code})"
+                )
+                return result
 
         except Exception as e:
             self.logger.debug(f"Kraken tariff detection error: {e}")

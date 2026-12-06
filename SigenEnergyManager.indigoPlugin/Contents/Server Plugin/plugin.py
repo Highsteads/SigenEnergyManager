@@ -126,8 +126,9 @@
 #              Claude Sonnet 5.5 (5.150.16 - the Indigo device and variable methods move to plugin_devices.py, unchanged)
 #              Claude Sonnet 5.5 (5.150.17 - the battery decision engine moves to plugin_manager.py, unchanged)
 #              Claude Sonnet 5.5 (5.150.18 - the last VPP, ledger and Flux helpers move to their mixins, unchanged)
-# Date:        04-12-2026 UK
-# Version:     5.150.18
+#              Claude Fable 5.2 (5.150.19 - deep review batch A: after-midnight import day, unknown forecast, pause hand-back, Flux restart bar, Kraken tariff fallback, settings range checks)
+# Date:        06-12-2026 UK
+# Version:     5.150.19
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of
@@ -753,6 +754,28 @@ WEEKLY_ROUTINE_PREFS = (
     ("the roast",              "sundayRoastHours",   "sundayRoastKwh",   "13:30-16:00", "2.0"),
 )
 WEEKLY_ROUTINE_WEEKDAY = 6               # Sunday
+# Review 06-12-2026: save-time range checks, read by validatePrefsConfigUi.
+# (field id, lowest, highest, what the dialog says). Blank passes for every one:
+# each reader falls back to its default through _as_float. A number outside the
+# range was saved and then USED (an efficiency typed as 0.94 is 0.0094 once it is
+# divided by 100; a reserve of 150% can never be met).
+_PCT_OF_CHARGE = "Enter a percentage of battery charge between 0 and 100."
+PREF_RANGE_CHECKS = (
+    ("batteryEfficiency",            50.0, 100.0,
+     "Enter the round-trip efficiency as a percentage between 50 and 100 (e.g. 94, not 0.94)."),
+    ("fluxSiteImportLimitKw",         1.0, 100.0,
+     "Enter the most the site can import in kW (1-100, e.g. 10.0)."),
+    ("fluxReservePct",                0.0, 100.0, _PCT_OF_CHARGE),
+    ("winterBufferPct",               0.0, 100.0, _PCT_OF_CHARGE),
+    ("batteryHealthCutoff",           0.0, 100.0, _PCT_OF_CHARGE),
+    ("powerCutLockoutSocFloor",       0.0, 100.0, _PCT_OF_CHARGE),
+    ("powerCutLockoutMinSocPct",      0.0, 100.0, _PCT_OF_CHARGE),
+    ("solarOverflowTargetSoc",        0.0, 100.0, _PCT_OF_CHARGE),
+    ("solarOverflowMinEndSoc",        0.0, 100.0, _PCT_OF_CHARGE),
+    ("solarOverflowBankFirstSoc",     0.0, 100.0, _PCT_OF_CHARGE),
+    ("solarOverflowShadowTargetSoc",  0.0, 100.0, _PCT_OF_CHARGE),
+    ("stormExportReleasePct",         0.0, 100.0, _PCT_OF_CHARGE),
+)
 _WEEKDAY_NAMES = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
                   "Saturday", "Sunday")
 STORM_WATCH_INTERVAL = 7200  # 2 hours
@@ -3811,6 +3834,8 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
                     errors["dawnSocTarget"] = (
                         "Minimum 15% — keeps a real buffer above the battery "
                         "health floor on poor solar days.")
+                elif not (float(raw) <= 100.0):     # written so that "nan" fails
+                    errors["dawnSocTarget"] = "Enter a number (percent, 15-100)."
             except ValueError:
                 errors["dawnSocTarget"] = "Enter a number (percent, 15-100)."
         # Cheap sanity checks on the most damaging numeric fields — a typo here
@@ -3836,6 +3861,39 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
                     errors["batteryCapacityKwh"] = "Enter the battery capacity in kWh (1-1000, e.g. 35.04)."
             except ValueError:
                 errors["batteryCapacityKwh"] = "Enter a number (kWh, e.g. 35.04)."
+        # Review 06-12-2026: the rest of the numbers the planner divides by or
+        # compares against. Same rule as above: blank passes (the reader has a
+        # default), a number out of range or text that is not a number does not.
+        # `not (low <= x <= high)` so that "nan" fails as well.
+        for field_id, low, high, message in PREF_RANGE_CHECKS:
+            value = values_dict.get(field_id, "")
+            raw   = "" if value is None else str(value).strip()
+            if raw:
+                try:
+                    if not (low <= float(raw) <= high):
+                        errors[field_id] = message
+                except ValueError:
+                    errors[field_id] = message
+        # The DNO export limit: never more than the inverter can deliver. The
+        # ceiling is the rating typed in this same dialog, or 100 kW when that is
+        # blank or is itself being refused above.
+        value = values_dict.get("maxExportKw", "")
+        raw   = "" if value is None else str(value).strip()
+        if raw:
+            top, whose = 100.0, ""
+            try:
+                rating = float(str(values_dict.get("inverterMaxKw", "") or "").strip())
+                if 0.5 <= rating <= 100.0:
+                    top, whose = rating, " (the inverter rating)"
+            except ValueError:
+                pass
+            try:
+                if not (0.5 <= float(raw) <= top):
+                    errors["maxExportKw"] = (
+                        f"Enter the DNO export limit in kW, between 0.5 and "
+                        f"{top:g}{whose}, e.g. 4.0.")
+            except ValueError:
+                errors["maxExportKw"] = "Enter a number (kW, e.g. 4.0)."
         # 5.150.0: the Sunday routine. Blank hours, blank energy or 0 switch one off.
         for _name, hours_key, kwh_key, _dh, _dk in WEEKLY_ROUTINE_PREFS:
             try:

@@ -179,6 +179,7 @@
 #       21-May-2026 incident where a post-midnight check used the day-after's
 #       forecast and dumped the battery into a poor-today/sunny-day-after pair.
 
+import math
 from dataclasses import dataclass, field, replace
 from flux_strategy import FLUX_CHARGE_END
 from datetime import datetime, timedelta, timezone
@@ -892,6 +893,28 @@ class ManagerSnapshot:
     # 02:00-05:00), 0.0 outside the window, on a booked free-hour day and off Flux.
     # Worked out by plugin.py with flux_strategy.cheap_window_minimum_pct.
     cheap_window_min_pct:   float = 0.0
+    # review 06-12-2026 — is there a forecast at all, and which day is it for?
+    # forecast_date is the local day corrected_today_kwh is FOR ("YYYY-MM-DD");
+    # corrected_tomorrow_kwh is the day after it. Between local midnight and the
+    # first fetch of the new day the forecast still describes yesterday, so its
+    # "tomorrow" is today. "" is taken as today's local date, which is what every
+    # older harness gets. Read the two totals through _forecast_day_kwh(), never
+    # by hand.
+    forecast_date:          str  = ""
+    # False when there is no usable forecast: none fetched, a failed or partial
+    # fetch, or no hourly figures for its days. plugin.py owns that test
+    # (_forecast_validity). An unknown forecast is not a forecast of zero sun.
+    forecast_valid:         bool = True
+    # Mean measured PV per day over the last week (kWh): what the import check
+    # uses in place of an unknown forecast. None = that is not known either, and
+    # the manager then buys nothing for tomorrow beyond the reserve.
+    recent_pv_mean_kwh:     Optional[float] = None
+
+
+# What the import check's solar figure is (SufficiencyBalance.solar_basis).
+SOLAR_BASIS_FORECAST = "forecast"   # the forecast for the refill day
+SOLAR_BASIS_AVERAGE  = "average"    # no forecast: the last week's measured mean
+SOLAR_BASIS_UNKNOWN  = "unknown"    # no forecast and no mean: nothing to plan on
 
 
 @dataclass
@@ -933,6 +956,15 @@ class SufficiencyBalance:
     pv_tracking_factor:       float = 1.0    # factor applied to remaining_solar_kwh
     need_today_used_kwh:      Optional[float] = None   # measured house use so far, when measured
     need_today_measured:      bool  = False  # True when need_24h = used so far + profile remainder
+    # review 06-12-2026. The tomorrow_* fields above describe the REFILL day, the
+    # day the next dawn falls on: tomorrow before local midnight, today after it.
+    # tomorrow_solar_kwh is always the forecast's own figure (0.0 when it has none
+    # for that day), because the flood gate reads it and must never export on an
+    # estimate. solar_used_kwh is what the import check counted, and solar_basis
+    # says what that was.
+    refill_is_today:          bool  = False
+    solar_basis:              str   = SOLAR_BASIS_FORECAST
+    solar_used_kwh:           float = 0.0
 
 
 @dataclass
@@ -1016,6 +1048,19 @@ def _balance_extras(balance):
     return (" | " + " | ".join(parts)) if parts else ""
 
 
+def _forecast_note(balance):
+    """Reason suffix when the import check had no forecast to work from (review
+    06-12-2026). Empty on a normal day, so every other reason reads as it did."""
+    basis = getattr(balance, "solar_basis", SOLAR_BASIS_FORECAST)
+    if basis == SOLAR_BASIS_AVERAGE:
+        return (f". Solar forecast unavailable, using the last week's average sun "
+                f"(about {balance.solar_used_kwh:.0f} kWh a day)")
+    if basis == SOLAR_BASIS_UNKNOWN:
+        return (". Solar forecast unavailable and no recent average to use in its "
+                "place, so nothing is bought for tomorrow beyond the reserve")
+    return ""
+
+
 class BatteryManager:
     """24-hour sufficiency battery decision engine (v4.0).
 
@@ -1084,6 +1129,9 @@ class BatteryManager:
             f"daytime={balance.is_daytime}, dawn SOC {balance.battery_at_dawn_kwh:.1f} kWh, "
             f"tomorrow need {balance.tomorrow_need_kwh:.1f} kWh"
             + _balance_extras(balance)
+            + (" | refill day is today" if balance.refill_is_today else "")
+            + (f" | solar from the {balance.solar_basis}"
+               if balance.solar_basis != SOLAR_BASIS_FORECAST else "")
         ))
 
         # 1b. Event cover (3.14): the one daytime import that is not a free hour.
@@ -1147,10 +1195,14 @@ class BatteryManager:
                 decision.dawn_viable = False
             decision.soc_at_dawn_kwh = balance.battery_at_dawn_kwh
             decision.import_kwh      = balance.import_kwh_grid
+            decision.reason         += _forecast_note(balance)
             audit.append(("IMPORT", f"matched -> {decision.action}: {decision.reason}"))
             decision.audit_trail = audit
             return decision
-        audit.append(("IMPORT", "skipped — import_needed=False (battery+solar covers tomorrow)"))
+        audit.append(("IMPORT", (
+            "skipped — no forecast and no recent average, so nothing is planned for tomorrow"
+            if balance.solar_basis == SOLAR_BASIS_UNKNOWN else
+            "skipped — import_needed=False (battery+solar covers tomorrow)")))
 
         # 5. Daytime solar overflow: export surplus PV that would otherwise be clipped
         # v3.11 — set when the bank-first gate is what refused, so plugin.py can log the
@@ -1220,10 +1272,14 @@ class BatteryManager:
         default_decision = Decision(
             action          = ACTION_SELF_CONSUMPTION,
             reason          = (
-                f"24h sufficient — surplus {balance.surplus_kwh:.1f} kWh | "
-                f"tomorrow: {balance.available_tomorrow_kwh:.1f} kWh avail, "
-                f"need {balance.tomorrow_need_kwh:.1f} kWh"
-                + _balance_extras(balance)
+                # A day that could not be judged must not read as "24h sufficient".
+                ("Tomorrow cannot be judged" + _forecast_note(balance))
+                if balance.solar_basis == SOLAR_BASIS_UNKNOWN else
+                (f"24h sufficient — surplus {balance.surplus_kwh:.1f} kWh | "
+                 f"tomorrow: {balance.available_tomorrow_kwh:.1f} kWh avail, "
+                 f"need {balance.tomorrow_need_kwh:.1f} kWh"
+                 + _balance_extras(balance)
+                 + _forecast_note(balance))
             ),
             dawn_viable     = True,
             soc_at_dawn_kwh = balance.battery_at_dawn_kwh,
@@ -1344,7 +1400,11 @@ class BatteryManager:
                 planned_vpp_kwh     = snapshot.vpp_today_kwh,
                 export_cap_kw       = snapshot.max_export_kw,
                 window_hours        = snapshot.saving_session_hours,
-                import_needed       = balance.import_needed,
+                # review 06-12-2026: with no forecast the engine has no verdict
+                # that tomorrow is covered, and that is a refusal too. Export is
+                # never sized on the stand-in average.
+                import_needed       = (balance.import_needed
+                                       or balance.solar_basis != SOLAR_BASIS_FORECAST),
             )
             if kwh > 0:
                 # v5.106.1: WHY this branch exists, then what it pays. CliveS,
@@ -1380,7 +1440,10 @@ class BatteryManager:
             return Decision(
                 action = ACTION_SELF_CONSUMPTION,
                 reason = ("Saving Session window, but not exporting: "
-                          + ("tomorrow already needs a grid import"
+                          + ("the solar forecast is unavailable, so tomorrow cannot "
+                             "be shown to be covered"
+                             if balance.solar_basis != SOLAR_BASIS_FORECAST else
+                             "tomorrow already needs a grid import"
                              if balance.import_needed else
                              f"only {balance.battery_at_dawn_kwh:.1f} kWh projected at dawn "
                              f"against a {reserve_pct:.0f}% reserve"
@@ -1556,8 +1619,10 @@ class BatteryManager:
         Two key outputs:
           surplus_kwh   — battery + remaining_solar - need_24h
                           Positive means we have more than 24h needs → export eligible
-          import_needed — True if battery_at_dawn + tomorrow_solar < tomorrow_need
-                          Need to import tonight to survive tomorrow
+          import_needed — True if battery_at_dawn + refill-day solar < refill-day need
+                          Need to import tonight to survive the day the next dawn
+                          falls on: tomorrow before local midnight, today after it.
+                          Never True on an unknown forecast with no weekly mean.
 
         Dawn is found by forward-scan (safe across BST/UTC midnight boundary).
         Dusk is the last P50 slot >= SOLAR_DUSK_THRESHOLD_WH today.
@@ -1718,16 +1783,59 @@ class BatteryManager:
             # Nighttime: straightforward drain from now to dawn
             battery_at_dawn = max(health_floor, current_soc_kwh - overnight_kwh)
 
-        # ── Tomorrow: import check ──────────────────────────────────────────
-        tomorrow_solar_kwh     = snapshot.corrected_tomorrow_kwh
-        available_tomorrow_kwh = battery_at_dawn + tomorrow_solar_kwh
+        # ── The refill day: import check ────────────────────────────────────
+        # review 06-12-2026 (finding 3). The battery is projected to the NEXT dawn,
+        # so the day it must then cover is the day that dawn falls on: tomorrow
+        # before local midnight, TODAY after it. This used tomorrow's forecast and
+        # need at every hour, so at 03:00 the charge was sized against the day
+        # after the one about to start. _refill_day_view owns which day it is (it
+        # has since the 21-May-2026 flood fix); the pair is taken from it here so
+        # the import check and the flood gate cannot pick different days.
+        _calendar_tomorrow = self._forecast_day_kwh(snapshot, tomorrow_date)
+        _view = SufficiencyBalance(
+            need_24h_kwh       = need_24h_kwh,
+            tomorrow_solar_kwh = (_calendar_tomorrow
+                                  if _calendar_tomorrow is not None else 0.0),
+            tomorrow_need_kwh  = tomorrow_need_kwh,
+            dawn_dt            = dawn_dt,
+        )
+        tomorrow_solar_kwh, tomorrow_need_kwh, _vpp = self._refill_day_view(
+            snapshot, _view)
+        refill_is_today = self._refill_day_label(snapshot, _view) == "Today"
+        refill_date     = local_now.date() if refill_is_today else tomorrow_date
+
+        # review 06-12-2026 (finding 4). An unknown forecast is not a forecast of
+        # zero sun. The empty forecast a failed fetch leaves behind used to be read
+        # as 0.0 kWh, which made the import the whole of the day's need. With no
+        # forecast for the refill day the import check uses the last week's
+        # measured mean, and with no mean either it plans nothing: import_needed
+        # stays False, the reserve and the cheap-window minimum are still bought by
+        # their own branches, and every export gate treats the day as unknown.
+        solar_basis    = SOLAR_BASIS_FORECAST
+        solar_used_kwh = tomorrow_solar_kwh
+        if (not snapshot.forecast_valid
+                or self._forecast_day_kwh(snapshot, refill_date) is None):
+            try:
+                _mean = (None if snapshot.recent_pv_mean_kwh is None
+                         else float(snapshot.recent_pv_mean_kwh))
+            except (TypeError, ValueError):
+                _mean = None
+            if _mean is not None and math.isfinite(_mean) and _mean >= 0.0:
+                solar_basis, solar_used_kwh = SOLAR_BASIS_AVERAGE, _mean
+            else:
+                solar_basis, solar_used_kwh = SOLAR_BASIS_UNKNOWN, 0.0
+
+        available_tomorrow_kwh = battery_at_dawn + solar_used_kwh
         import_kwh             = max(0.0, tomorrow_need_kwh - available_tomorrow_kwh)
         import_kwh_grid        = import_kwh / max(0.01, snapshot.efficiency)
         # v3.12 hysteresis: MIN_IMPORT_KWH to START a plan, any shortfall at all to
         # KEEP one. A plan already running or queued only lets go once the
         # shortfall is genuinely gone, so a 1.6 -> 0.4 kWh wobble in the forecast
         # no longer switches it off and back on six minutes later.
-        if snapshot.import_pending:
+        if solar_basis == SOLAR_BASIS_UNKNOWN:
+            import_kwh = import_kwh_grid = 0.0
+            import_needed = False
+        elif snapshot.import_pending:
             import_needed = import_kwh_grid > 0.0
         else:
             import_needed = import_kwh_grid >= MIN_IMPORT_KWH
@@ -1756,11 +1864,38 @@ class BatteryManager:
             need_today_used_kwh      = (round(need_today_used_kwh, 2)
                                         if need_today_used_kwh is not None else None),
             need_today_measured      = need_today_measured,
+            refill_is_today          = refill_is_today,
+            solar_basis              = solar_basis,
+            solar_used_kwh           = round(solar_used_kwh, 2),
         )
 
     # ================================================================
     # Solar Helper
     # ================================================================
+
+    @staticmethod
+    def _forecast_day_kwh(snapshot: ManagerSnapshot, day) -> Optional[float]:
+        """The corrected forecast total for local date `day` (kWh), or None when
+        the forecast held does not cover that day.
+
+        review 06-12-2026. corrected_today_kwh is for snapshot.forecast_date and
+        corrected_tomorrow_kwh for the day after it. Between local midnight and the
+        first fetch of the new day the forecast still describes yesterday, so
+        today's figure is then its "tomorrow". The one owner of "which total
+        belongs to which date". forecast_date "" (older harnesses) is taken as
+        today's local date.
+        """
+        fc_day = _to_london(snapshot.now).date()
+        if snapshot.forecast_date:
+            try:
+                fc_day = datetime.strptime(str(snapshot.forecast_date), "%Y-%m-%d").date()
+            except ValueError:
+                return None
+        if day == fc_day:
+            return snapshot.corrected_today_kwh
+        if day == fc_day + timedelta(days=1):
+            return snapshot.corrected_tomorrow_kwh
+        return None
 
     @staticmethod
     def _forecast_solar_kwh(snapshot: ManagerSnapshot, local_now: datetime,
@@ -1969,6 +2104,7 @@ class BatteryManager:
         else:
             reason = (f"Flux is not running the cheap window: holding the battery at "
                       f"{soc:.0f}% until {until} with the house on the cheap grid")
+        reason += _forecast_note(balance)
         return Decision(
             action          = ACTION_START_IMPORT,
             reason          = reason,
@@ -2940,8 +3076,13 @@ class BatteryManager:
             if balance.dawn_dt is not None:
                 dawn_local = self._to_local(balance.dawn_dt)
                 if dawn_local.date() == now_local.date():
+                    # review 06-12-2026: today's total BY DATE. Until the first
+                    # fetch after midnight lands, corrected_today_kwh is still
+                    # yesterday's. No figure for today is 0.0 here, which fails
+                    # the flood gate: no forecast, no pre-drain.
+                    today_kwh = self._forecast_day_kwh(snapshot, now_local.date())
                     return (
-                        snapshot.corrected_today_kwh,
+                        today_kwh if today_kwh is not None else 0.0,
                         balance.need_24h_kwh,
                         snapshot.vpp_today_kwh,
                     )

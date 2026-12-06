@@ -7,6 +7,10 @@ nav_order: 9
 
 The newest version is at the top. A fuller, technical record of the recent versions is in the [developer changelog](plugin-changelog.md).
 
+## 5.150.19 - 6 December 2026
+
+Six fixes from a full review of the plugin. Between midnight and dawn the fallback charge is now sized against today's sun and today's need, where it used to look a day too far ahead. When the solar forecast is unavailable the plugin no longer treats that as a day with no sun: it uses the last week's average sun, or holds off buying for tomorrow when it has fewer than four days to go on. Pausing the manager now checks that the inverter really went back to Self Consumption, and keeps trying until it has. A Flux peak sale that has restarted stops at 0.5 kWh spare again, where it had been stopping at 1 kWh after the first stop of the evening. If the Octopus account lookup fails, the backup lookup now picks the import tariff for this meter and never the export one. And the settings dialog refuses numbers that cannot be right, such as an efficiency of 0.94 where 94 is meant.
+
 ## 5.150.18 - 4 December 2026
 
 Nothing changes in what the plugin does. The last few VPP, ledger and Flux helpers move into the files that use them, word for word. This finishes splitting the plugin's largest file, which has gone from about 19,200 lines to about 4,200.

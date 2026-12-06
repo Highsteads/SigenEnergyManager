@@ -1071,9 +1071,12 @@ class ImportControlMixin:
             self.store["vpp_active"] = False
             self._vpp_transition(VPP_IDLE)
         # 2. Safe baseline mode + reset the discharge cutoff to the health floor.
+        #    Review 06-12-2026: the answer is kept. A refused write, or a pause
+        #    with the inverter offline, used to pass as done; see step 5.
+        handed_back = False
         if self.modbus and self.modbus.connected:
             try:
-                self.modbus.set_self_consumption()
+                handed_back = bool(self.modbus.set_self_consumption())
             except Exception as exc:
                 log(f"[{reason}] set_self_consumption failed: {exc}", level="WARNING")
             try:
@@ -1123,6 +1126,20 @@ class ImportControlMixin:
                 f"{_local_time(self.store['import_scheduled_time'])}")
             self.store["import_scheduled_time"]   = None
             self.store["import_scheduled_logged"] = False
+        # 5. Review 06-12-2026: a hand-back that did not land is owed. The flags
+        #    above are cleared either way, so without this nothing would write
+        #    Self Consumption again while paused (the manager's own pass is gated)
+        #    and a forced export or import ran on under a "Paused" label. Set
+        #    AFTER the flags are cleared, because _retry_vpp_handback stands down
+        #    while import_active or export_active is set; it runs on every 10 s
+        #    tick, paused or not, and stops at the first confirmed write.
+        if handed_back:
+            self.store["vpp_handback_pending"] = False
+        else:
+            self.store["vpp_handback_pending"] = True
+            log(f"[{reason}] Hand-back to Self Consumption was NOT confirmed "
+                f"({'the inverter refused the write' if (self.modbus and self.modbus.connected) else 'Modbus is offline'}) "
+                f"- retrying on every tick until it lands", level="WARNING")
 
     # ---- the one owner of the hardware discharge floor --------------------
 
