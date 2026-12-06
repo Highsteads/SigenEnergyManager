@@ -181,16 +181,25 @@ class DevicesMixin:
             # v5.89.0: from the projection, never from data — the inverter's daily
             # registers are present only on the cycle they were read, and a 0.0
             # written on the other cycles would chart as a real reading.
-            _num_state("batteryDailyChargeKwh",    self.store.get("battery_charge_daily_kwh", 0.0),    2),
-            _num_state("batteryDailyDischargeKwh", self.store.get("battery_discharge_daily_kwh", 0.0), 2),
-            _num_state("pvDailyKwh",               self.store["pv_daily_kwh"],          2),
-            _num_state("gridDailyImportKwh",       self.store["grid_import_daily_kwh"], 2),
-            _num_state("gridDailyExportKwh",       self.store["grid_export_daily_kwh"], 2),
-            _num_state("homeDailyKwh",             self.store["home_daily_kwh"],        2),
             _num_state("energyBalanceKwh",         self.store.get("energy_balance_kwh", 0.0), 2),
             {"key": "modbusConnected",          "value": "True"},
             {"key": "lastUpdate",               "value": data.get("lastUpdate", "")},
         ]
+        # Batch H, point 9: the six day figures, each written ONLY while it is
+        # known. A figure with no reading since midnight is a place-holder 0.0
+        # in the store; these states are numbers that other code and the SQL
+        # history read, and a 0 written here would be taken for a reading. The
+        # state keeps its last value until the first real one, as the slower
+        # registers below do.
+        for _state, _store_key in (("batteryDailyChargeKwh",    "battery_charge_daily_kwh"),
+                                   ("batteryDailyDischargeKwh", "battery_discharge_daily_kwh"),
+                                   ("pvDailyKwh",               "pv_daily_kwh"),
+                                   ("gridDailyImportKwh",       "grid_import_daily_kwh"),
+                                   ("gridDailyExportKwh",       "grid_export_daily_kwh"),
+                                   ("homeDailyKwh",             "home_daily_kwh")):
+            _kwh = self._day_kwh(_store_key)
+            if _kwh is not None:
+                states.append(_num_state(_state, _kwh, 2))
         # The slower registers, each written ONLY when this snapshot carries it
         # (review 02-10-2026). After an outage longer than their cache the first
         # snapshots lacked most of them, and the defaults here wrote 0.0 C, a 0%

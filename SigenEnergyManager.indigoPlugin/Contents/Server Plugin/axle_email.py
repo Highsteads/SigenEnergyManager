@@ -3,9 +3,14 @@
 # Filename:    axle_email.py
 # Description: Parse an Axle "Recent grid event - results are in!" settlement
 #              email into the payload shape vpp_ledger.import_axle_payload takes.
-# Author:      CliveS & Claude Opus 5; 1.2 Claude Fable 5.2
-# Date:        05-09-2026 23:40; 1.2 06-12-2026
-# Version:     1.2  (06-12-2026, deep review: the raw-byte prefilter looks only for
+# Author:      CliveS & Claude Opus 5; 1.2 and 1.3 Claude Fable 5.2
+# Date:        05-09-2026 23:40; 1.2 and 1.3 06-12-2026
+# Version:     1.3  (06-12-2026, deep review batch H: on a day with several windows
+#              the mail goes to the one window whose own figure fits its kWh,
+#              a window with no figure of ours (an event Axle ran and we did not)
+#              being left out of the choice; two that fit, or none, is refused
+#              and the log line says which)
+#              1.2  (06-12-2026, deep review: the raw-byte prefilter looks only for
 #              "axle.energy", in any case, in the first 16 KB, and the subject is
 #              tested after the headers are parsed; a day with two windows is
 #              settled by the kWh or refused by name, never keyed to the first)
@@ -45,6 +50,7 @@ import email
 import email.policy
 import email.utils
 import glob
+import math
 import os
 import re
 import time
@@ -190,39 +196,81 @@ def _join_and(items):
     return ", ".join(items[:-1]) + " and " + items[-1]
 
 
+def _own_figure(cand):
+    """This plugin's own kWh for a candidate window, or None when it holds none."""
+    own = cand[2] if len(cand) > 2 else None
+    if isinstance(own, bool) or not isinstance(own, (int, float)) or not math.isfinite(own):
+        return None
+    return float(own)
+
+
 def _choose_window(found, kwh):
-    """((start_iso, end_iso) or None, the start times when it cannot be decided).
+    """((start_iso, end_iso) or None, the start times when undecided, why in words).
 
     `found` is what window_lookup returned: None, one (start, end) pair, or a
     list of (start, end, our_kwh) candidates for a date with several events.
-    With several, the mail is keyed to the candidate whose own kWh is nearest
-    the mail's figure, but only when every candidate has a figure and the
-    nearest wins by WINDOW_KWH_MARGIN. Otherwise nothing is chosen: the first
-    match used to be taken, so both mails of a two-event day were filed against
-    one window, each overwriting the other's money on every scan.
+    The mail names a date and a kWh figure and never the event's clock times, so
+    with several candidates the figure is the one thing that can say which event
+    the mail is about:
+
+    - every candidate has a figure of ours: the one nearest the mail's is taken,
+      but only when it wins by WINDOW_KWH_MARGIN. The first match used to be
+      taken, so both mails of a two-event day were filed against one window,
+      each overwriting the other's money on every scan (finding 53).
+    - some candidate has none (an event only Axle list: the plugin was down, or
+      never drove it): a candidate FITS when our figure for it is within
+      WINDOW_KWH_MARGIN of the mail's. Exactly one that fits is taken; none, or
+      more than one, is refused. Audit of batch E: such a date used to be
+      refused outright, so the mail for a window this plugin had driven itself
+      was never filed. Nothing is taken by elimination: "it fits none of ours,
+      so it must be the other one" would file money against an event on the
+      strength of a figure this plugin does not hold.
+
+    `why` is empty when a window was chosen or there was nothing to choose from,
+    and otherwise finishes the sentence "..., a day with N events (starting ...)".
     """
     if not found:
-        return None, []
+        return None, [], ""
     if isinstance(found, tuple) and len(found) == 2 and not isinstance(found[0], (tuple, list)):
-        return (found[0], found[1]), []
+        return (found[0], found[1]), [], ""
     cands = [c for c in found if isinstance(c, (tuple, list)) and len(c) >= 2]
     if not cands:
-        return None, []
+        return None, [], ""
     if len(cands) == 1:
-        return (cands[0][0], cands[0][1]), []
+        return (cands[0][0], cands[0][1]), [], ""
 
-    starts = [str(c[0])[:16] for c in cands]
-    scored = []
-    for c in cands:
-        own = c[2] if len(c) > 2 else None
-        if isinstance(own, bool) or not isinstance(own, (int, float)) or kwh is None:
-            return None, starts
-        scored.append((abs(float(own) - kwh), c))
-    scored.sort(key=lambda pair: pair[0])
-    if scored[1][0] - scored[0][0] < WINDOW_KWH_MARGIN:
-        return None, starts
-    best = scored[0][1]
-    return (best[0], best[1]), []
+    starts   = [str(c[0])[:16] for c in cands]
+    figured  = [(c, _own_figure(c)) for c in cands]
+    blind    = [str(c[0])[:16] for c, own in figured if own is None]
+    figured  = [(c, own) for c, own in figured if own is not None]
+    if kwh is None:
+        return None, starts, "and the mail states no figure to tell them apart by"
+    if not figured:
+        return None, starts, ("and this plugin holds no figure of its own for any of them "
+                              "to set the mail's against")
+    scored = sorted(((abs(own - kwh), c) for c, own in figured), key=lambda pair: pair[0])
+
+    if not blind:
+        if scored[1][0] - scored[0][0] < WINDOW_KWH_MARGIN:
+            return None, starts, "and the figure does not say which one it is for"
+        best = scored[0][1]
+        return (best[0], best[1]), [], ""
+
+    fits = [c for gap, c in scored if gap <= WINDOW_KWH_MARGIN]
+    if len(fits) == 1:
+        return (fits[0][0], fits[0][1]), [], ""
+    one = "the one" if len(blind) == 1 else "those"
+    if not fits:
+        return None, starts, (f"This plugin holds no figure of its own for {one} starting "
+                              f"{_join_and(blind)}, and the mail's figure is not within "
+                              f"{WINDOW_KWH_MARGIN:g} kWh of its own figure for any other, so "
+                              f"it cannot say which event the mail is for")
+    return None, starts, (f"This plugin holds no figure of its own for {one} starting "
+                          f"{_join_and(blind)}, and the mail's figure is within "
+                          f"{WINDOW_KWH_MARGIN:g} kWh of this plugin's own figure for more "
+                          f"than one of the others (starting "
+                          f"{_join_and(sorted(str(c[0])[:16] for c in fits))}), so it cannot "
+                          f"say which event the mail is for")
 
 
 def parse_settlement_email(sender, subject, body, received_at, window_lookup=None):
@@ -264,7 +312,7 @@ def parse_settlement_email(sender, subject, body, received_at, window_lookup=Non
     # one thing that can say which event it is about. See _choose_window.
     m_kwh = _RE_KWH.search(text)
     kwh_stated = abs(float(m_kwh.group(1))) if m_kwh else None
-    window, ambiguous = _choose_window(found, kwh_stated)
+    window, ambiguous, why = _choose_window(found, kwh_stated)
 
     def _refuse(note):
         return {"payload": None, "note": note, "window": window}
@@ -312,9 +360,12 @@ def parse_settlement_email(sender, subject, body, received_at, window_lookup=Non
         return _refuse("no event date in the body")
 
     if ambiguous:
+        # `why` either runs on ("..., and the figure does not say which") or is a
+        # sentence of its own, about a candidate this plugin holds no figure for.
+        joint = ", " if why.startswith("and ") else ". "
         return _refuse(f"settled {kwh} kWh for {event_date.isoformat()}, a day with "
-                       f"{len(ambiguous)} events (starting {_join_and(ambiguous)}), and the "
-                       f"figure does not say which one it is for, so the row cannot be keyed")
+                       f"{len(ambiguous)} events (starting {_join_and(ambiguous)}){joint}"
+                       f"{why}, so the row cannot be keyed")
     if not window:
         return _refuse(f"settled {kwh} kWh for {event_date.isoformat()} but this plugin has "
                        f"no record of driving a window that day, so the row cannot be keyed")

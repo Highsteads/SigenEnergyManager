@@ -7,6 +7,10 @@ nav_order: 9
 
 The newest version is at the top. A fuller, technical record of the recent versions is in the [developer changelog](plugin-changelog.md).
 
+## 5.150.25 - 6 December 2026
+
+Deep review, last batch: the points the audits of the earlier batches raised. A day that cannot be priced no longer drops out of the week, month and year totals: its export income and standing charge are kept and only its import cost is shown as unknown, and where it can be, the day is priced on the tariff the house was on that date. A day figure with no reading yet, after a night when the inverter could not be read over midnight, now shows as "not known yet" and is no longer used as nought. A passing network fault no longer gives up a Happy Hour slot. An Axle window that Axle marks as opted out after it has started is stood down on the next poll. The export comparison on the status page is answered from memory and refreshed in the background. Dashboard faults now reach the event log, where they had been going nowhere.
+
 ## 5.150.24 - 6 December 2026
 
 Deep review, sixth batch: settings, the dashboard, time zones and tidying. A phone message that could not be sent is now sent late with the day it was written, or dropped once it is out of date, and two free-hour notes no longer replace each other. A storm feed that hangs can no longer hold the manager up, and a restart keeps what the devices already knew. The status page says when it has failed where it used to send an empty answer, and never waits on Octopus. Every day and half hour is worked out on London time whatever zone the Mac is set to, on clock-change nights too. A blank or broken export limit falls back to 4 kW and says so. The menu item for the charge target comparison is now **Show Charge Target / Agile Shadow Comparison**, and **Open Dashboards** opens the hub with no key in the address. Once a day the log says how long the manager's passes took.

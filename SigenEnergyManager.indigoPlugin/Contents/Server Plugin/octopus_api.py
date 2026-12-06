@@ -3,9 +3,18 @@
 # Filename:    octopus_api.py
 # Description: Octopus Energy API client - tariff rates for Tracker/Go/Flux/iGo/iFlux
 #              and historical consumption profile for overnight drain prediction
-# Author:      CliveS & Claude Opus 4.8; 1.9 Claude Fable 5.2
-# Date:        02-10-2026; 1.9 06-12-2026
-# Version:     1.9 (06-12-2026: deep review batch E, see below)
+# Author:      CliveS & Claude Opus 4.8; 1.9 and 1.10 Claude Fable 5.2
+# Date:        02-10-2026; 1.9 and 1.10 06-12-2026
+# Version:     1.10 (06-12-2026: deep review batch H, see below)
+#
+# v1.10 (06-12-2026) — deep review, batch H. get_import_prices_for_day and
+#   get_import_halfhours_for_date give one past day's prices on the agreement in
+#   force that day and Octopus's own half-hourly readings for it, each whole or
+#   not at all, so a day recorded with no import price can be priced later. A
+#   Happy Hour booking that fails on the way (no error code, or a code with a
+#   fault's wording) is tried again and never counted towards the three tries;
+#   only an answer that reads as a refusal is. is_memory_only says whether this
+#   thread is inside memory_only.
 #
 # v1.9 (06-12-2026) — deep review. The rate caches carry the London day they were
 #   filled on: a day-old entry is a miss, and when the refetch fails yesterday's entry
@@ -69,6 +78,7 @@
 import base64
 import json
 import logging
+import math
 import re
 import threading
 import time
@@ -131,6 +141,16 @@ def memory_only(on):
     was = bool(getattr(_THIS_THREAD, "memory_only", False))
     _THIS_THREAD.memory_only = bool(on)
     return was
+
+
+def is_memory_only():
+    """True when the calling thread has been barred from fetching (see memory_only).
+
+    For a caller that does its own fetching in several steps and has to decide
+    BEFORE the first one, such as the plugin's export comparison, which asks for
+    a week of days one at a time (batch E audit, 06-12-2026).
+    """
+    return bool(getattr(_THIS_THREAD, "memory_only", False))
 FINANCIALS_NEG_CACHE_TTL = 120 # 2 min - debounce failures so /api/status can't hammer Kraken
 FINANCIALS_FAIL_WARN_COUNT = 5    # consecutive failures before one WARNING at default level
 FINANCIALS_STALE_WARN_AGE  = 7200 # 2h - warn once when served financials are older than this
@@ -329,9 +349,42 @@ _BOOKING_REFUSAL_RE = re.compile(
     r"closed|ineligible|not\s+eligible|insufficient|not\s+(?:have\s+)?enough|too\s+few)\b", re.I)
 BOOKING_UNKNOWN_REFUSAL_TRIES = 3
 
+# ...and what makes one a fault on the way, which is never a refusal and never
+# counts towards giving up (audit of batch E, 06-12-2026). The refusal words above
+# are ordinary words: "connection closed" has "closed" in it, "the request ended"
+# has "ended", and both gave a Sunday's free hour up at first sight. Only an error
+# Octopus wrote itself may be read for them, and an error Octopus wrote carries an
+# error code of its own (OE-0102, OE-1305 and OE-1308 measured on this backend,
+# KT-CT-11xx on the main host). An `errors` entry with no code is what a gateway in
+# front of the backend writes when the backend never answered. A coded error whose
+# words report such a fault (Kraken's catch-all "internal server error" is one) is
+# treated the same way, unless its code is one of the known refusals.
+_BOOKING_FAULT_RE = re.compile(
+    r"\b(?:connection|connect|disconnect\w*|timed?\s*out|timeout|gateway|upstream|"
+    r"unavailable|unreachable|internal\s+server\s+error|server\s+error|network|socket|"
+    r"reset|try\s+again|temporar\w+|overloaded)\b", re.I)
+
 
 class OctopusApiError(Exception):
     pass
+
+
+def _booking_error_code_and_words(err):
+    """(Octopus's error code or None, the words) for one entry of a reply's `errors`.
+
+    The code is None when the entry carries none: such an entry was not written by
+    the Saving Sessions backend (see _BOOKING_FAULT_RE). Never raises, whatever
+    shape the entry has.
+    """
+    if not isinstance(err, dict):
+        return None, str(err or "").strip()
+    ext = err.get("extensions")
+    if not isinstance(ext, dict):
+        ext = {}
+    code = ext.get("errorCode")
+    code = code.strip() if isinstance(code, str) else None
+    words = ext.get("reason") or err.get("message") or ""
+    return (code or None), str(words).strip()
 
 
 def _safe_float(value, default=None):
@@ -1589,6 +1642,130 @@ class OctopusAPI:
                 covering.append(str(ag["tariff_code"]))
         return covering[0] if len(set(covering)) == 1 else None
 
+    def get_import_prices_for_day(self, date_str):
+        """The import prices of the agreement in force on one London day, in order.
+
+        [(start_utc, end_utc, pence inc VAT), ...] covering the WHOLE day with no
+        hole, or None when that is not known. The whole-day partner of
+        get_import_rate_at, built from the same two parts (the account's dated
+        agreements, then the prices Octopus published for that tariff and day),
+        so that a day can be priced with one request and not one for each half
+        hour (audit of batch E, 06-12-2026).
+
+        None, never a guess, when: a tariff override is on (the "current tariff"
+        is then a rehearsal, not what was billed); the account cannot be read;
+        the day does not sit inside ONE agreement from its first second to its
+        last; the prices could not be fetched; or what was published leaves any
+        part of the day uncovered. An open-ended price (a flat tariff's single
+        row) is taken to run to the end of the day.
+        """
+        tariff = self.get_current_tariff() or {}
+        if tariff.get("overridden"):
+            return None
+        try:
+            start_local = london_localise(datetime.strptime(str(date_str), "%Y-%m-%d"))
+            if start_local is None:
+                self._warn_no_tz()
+                return None
+            nxt = (start_local.replace(tzinfo=None) + timedelta(days=1)).date()
+            end_local = london_localise(datetime(nxt.year, nxt.month, nxt.day))
+            if end_local is None:
+                return None
+        except (TypeError, ValueError):
+            return None
+        day_start = start_local.astimezone(timezone.utc)
+        day_end   = end_local.astimezone(timezone.utc)
+        first = self._import_tariff_code_at(day_start)
+        last  = self._import_tariff_code_at(day_end - timedelta(seconds=1))
+        if not first or first != last:
+            return None
+        product_code = self._product_from_tariff_code(first)
+        if not product_code:
+            return None
+        slots = self._fetch_rate_schedule(product_code, first, start_local.date(),
+                                          failed_as_none=True)
+        if not slots:
+            return None
+        spans = []
+        for slot in slots:
+            try:
+                a = datetime.fromisoformat(str(slot["valid_from"]).replace("Z", "+00:00"))
+                raw_end = slot.get("valid_to")
+                b = (datetime.fromisoformat(str(raw_end).replace("Z", "+00:00"))
+                     if raw_end else day_end)
+                price = float(slot["value_inc_vat"])
+            except (AttributeError, KeyError, TypeError, ValueError):
+                return None                    # a row that cannot be read is a hole
+            if a.tzinfo is None or b.tzinfo is None or not math.isfinite(price):
+                return None
+            a, b = max(a, day_start), min(b, day_end)
+            if b > a:
+                spans.append((a.astimezone(timezone.utc), b.astimezone(timezone.utc), price))
+        spans.sort(key=lambda span: span[0])
+        reached = day_start
+        for a, b, _price in spans:
+            if abs((a - reached).total_seconds()) > 1.0:
+                return None                    # a hole, or two prices for one moment
+            reached = b
+        if abs((day_end - reached).total_seconds()) > 1.0:
+            return None
+        return spans
+
+    def get_import_halfhours_for_date(self, date_str):
+        """Octopus's own half-hourly import readings for one London day, in order.
+
+        [(start_utc, end_utc, kWh), ...], or None until EVERY half hour of the
+        day is there, and on any failure. These are what the bill is worked out
+        from, so they can weigh a day's imports by price band when the plugin's
+        own half-hour record cannot. Never a part day: weighing the half hours
+        that have arrived would price the day by the hours Octopus settled first.
+        """
+        if not self.mpan or not self.serial:
+            return None
+        try:
+            start_local = london_localise(datetime.strptime(str(date_str), "%Y-%m-%d"))
+            if start_local is None:
+                self._warn_no_tz()
+                return None
+            nxt = (start_local.replace(tzinfo=None) + timedelta(days=1)).date()
+            end_local = london_localise(datetime(nxt.year, nxt.month, nxt.day))
+            if end_local is None:
+                return None
+        except (TypeError, ValueError):
+            return None
+        day_start = start_local.astimezone(timezone.utc)
+        day_end   = end_local.astimezone(timezone.utc)
+        url = (f"{OCTOPUS_API_BASE}/electricity-meter-points/{self.mpan}/"
+               f"meters/{self.serial}/consumption/")
+        params = {
+            "period_from": day_start.isoformat().replace("+00:00", "Z"),
+            "period_to":   day_end.isoformat().replace("+00:00", "Z"),
+            "page_size":   100, "order_by": "period",
+        }
+        try:
+            intervals = self._paginate(url, params, authenticated=True)
+        except Exception as exc:                      # noqa: BLE001
+            self.logger.debug(f"[Octopus] Half-hour import fetch failed for {date_str}: {exc}")
+            return None
+        want = int(round((day_end - day_start).total_seconds() / 1800.0))
+        out  = {}
+        for interval in _readings_inside(intervals, day_start, day_end):
+            try:
+                a   = datetime.fromisoformat(
+                    str(interval.get("interval_start")).replace("Z", "+00:00"))
+                b   = datetime.fromisoformat(
+                    str(interval.get("interval_end")).replace("Z", "+00:00"))
+                kwh = float(interval.get("consumption"))
+            except (AttributeError, TypeError, ValueError):
+                return None
+            if b.tzinfo is None or b <= a or not math.isfinite(kwh) or kwh < 0:
+                return None
+            out[a.astimezone(timezone.utc)] = (a.astimezone(timezone.utc),
+                                               b.astimezone(timezone.utc), kwh)
+        if len(out) < want:
+            return None
+        return [out[key] for key in sorted(out)]
+
     def get_import_kwh_between(self, start_utc, end_utc):
         """Metered grid import between two instants, from Octopus's own half-hourly
         readings — what they bill on. None until every half hour has settled, and on
@@ -1765,6 +1942,15 @@ class OctopusAPI:
         picks another slot rather than asking again every hour. Network, HTTP and
         auth failures are transient, and so is an error that is not recognised,
         until it has come back BOOKING_UNKNOWN_REFUSAL_TRIES times running.
+
+        Batch H (06-12-2026): only an answer that reads as a REFUSAL counts
+        towards those tries. An error with no code at all, or one whose words
+        are a fault's (a timeout, a gateway, "try again"), is a fault on the
+        way: tried again at the next pass, never counted, however often it
+        comes. NOT VERIFIED: the code and wording Octopus really sends for each
+        kind of refusal. Only OE-1305 has been measured (above); the rest of the
+        table is from the schema and the wording, so an unknown refusal still
+        takes three tries to be believed.
         """
         blank = {"ok": False, "already": False, "permanent": False, "reason": ""}
         if not event_code:
@@ -1806,17 +1992,28 @@ class OctopusAPI:
         except ValueError as e:
             return dict(blank, reason=f"malformed reply: {e}")
 
-        errs = (payload or {}).get("errors") or []
-        for err in errs:
-            ext    = err.get("extensions") or {}
-            code   = ext.get("errorCode") or "?"
-            detail = (ext.get("reason") or err.get("message") or "").strip()
+        errs = (payload or {}).get("errors") if isinstance(payload, dict) else None
+        if errs and not isinstance(errs, list):
+            errs = [errs]
+        for err in errs or []:
+            code, detail = _booking_error_code_and_words(err)
             if code == "OE-0102" or str(code).startswith("KT-CT-11"):
                 # OE-0102 is this host's "invalid Authorization header"; KT-CT-11xx
                 # is Kraken's family for an expired or bad token. Either way the
                 # token is dropped and the booking is tried again.
                 self._kraken_token = None
                 return dict(blank, reason=f"auth rejected ({code}): {detail}")
+            # Audit of batch E (06-12-2026): a fault on the way is not Octopus
+            # saying no. It is tried again within the hour for as long as the slot
+            # is wanted, it is never read for refusal words, and it does not count
+            # towards the three answers that give a slot up. See _BOOKING_FAULT_RE.
+            if code is None:
+                return dict(blank, reason=("the reply carried an error with no error code "
+                                           f"of Octopus's own, so it is not read as a "
+                                           f"refusal: {detail or 'no words given'}"))
+            if code not in _BOOKING_REFUSAL_CODES and _BOOKING_FAULT_RE.search(detail):
+                return dict(blank, reason=(f"Octopus reported a fault, not a refusal "
+                                           f"({code}): {detail}"))
             if _ALREADY_BOOKED_RE.search(detail) and not _BOOKING_LIMIT_RE.search(detail):
                 # The join mutation reports "already signed up" as an error that
                 # is really a success (OE-1308). Read a booking the same way, but

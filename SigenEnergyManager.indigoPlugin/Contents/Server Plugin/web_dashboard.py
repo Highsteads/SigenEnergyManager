@@ -6,11 +6,15 @@
 #              Started from plugin.startup(), stopped on plugin.shutdown().
 # Author:      CliveS & Claude Opus 5
 # Date:        24-08-2026
-# Version:     1.8 (06-12-2026: an answer that could not be built is HTTP 500 with
+# Version:     1.9 (06-12-2026: everything this module logs goes to the plugin's
+#              own logger. It used a logger of its own, "Sigenergy", that nothing
+#              listens to, so the reason the 500 reply points to, and the refusal
+#              to start with no token, never reached the event log.)
+# 1.8 - 06-12-2026: an answer that could not be built is HTTP 500 with
 #              fixed words, the fault itself going to the log; the token cookie is
 #              given to every caller who had to show the token, a tunnel visitor
 #              on this machine included; five more forwarding headers count as
-#              "came from outside".)
+#              "came from outside".
 # 1.7 - 01-11-2026: a loopback caller is trusted only when the request
 #              was addressed to this machine (Host 127.0.0.1/localhost/::1, or none)
 #              and carries no tunnel header. cloudflared and `tailscale serve` run on
@@ -98,16 +102,37 @@ returns the live figures, and the Dashboards plugin reads it directly.</p>
 </body></html>
 """
 
+def _plugin_logger(plugin=None):
+    """The logger whose lines reach the Indigo event log (1.9).
+
+    That is the plugin's own: Indigo makes it, names it "Plugin" and gives it
+    the event-log and file handlers. This module used to log on
+    logging.getLogger("Sigenergy"), which is neither that logger nor a child of
+    it and has no handler at all, so its warnings went to the host's stderr and
+    its info lines nowhere. The 500 reply tells the caller the reason is in the
+    event log; it was not.
+
+    The plugin's `logger` attribute when there is a plugin to ask (it carries
+    the timestamp filter, which is on the logger and so is skipped by a child);
+    otherwise the "Plugin" logger by name, which is the same object in a
+    running plugin.
+    """
+    logger = getattr(plugin, "logger", None)
+    if logger is not None:
+        return logger
+    return logging.getLogger("Plugin")
+
+
 DASHBOARD_HTML = _FALLBACK_HTML
+# Why the page could not be read, if it could not. Said by WebDashboard.start:
+# this module is loaded before the plugin's logger has anywhere to send a line.
+_PAGE_LOAD_FAULT = ""
 try:
     _here = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.getcwd()
     with open(os.path.join(_here, "dashboard.html"), encoding="utf-8") as _f:
         DASHBOARD_HTML = _f.read()
 except OSError as _exc:
-    logging.getLogger("Sigenergy").warning(
-        f"[Web] dashboard.html could not be read ({_exc}) - serving the "
-        f"placeholder page. The data API is unaffected."
-    )
+    _PAGE_LOAD_FAULT = str(_exc)
 
 _DASHBOARD_BYTES = DASHBOARD_HTML.encode("utf-8")
 
@@ -128,7 +153,7 @@ class _DashboardTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
         import sys
         exc = sys.exc_info()[1]
         if isinstance(exc, (BrokenPipeError, ConnectionResetError, TimeoutError)):
-            logging.getLogger("Sigenergy").debug(
+            _plugin_logger(_DashboardHandler._plugin_ref).debug(
                 f"[Web] Client {client_address} disconnected: {exc}")
             return
         super().handle_error(request, client_address)
@@ -267,8 +292,11 @@ class _DashboardHandler(http.server.BaseHTTPRequestHandler):
     _failures_said = {}
 
     def _note_failure(self, exc):
-        """Say why an answer could not be built: a warning, then debug (1.8)."""
-        log = logging.getLogger("Sigenergy")
+        """Say why an answer could not be built: a warning, then debug (1.8).
+
+        On the plugin's logger (1.9), so the warning is in the event log, where
+        the reply says it is."""
+        log = _plugin_logger(self._plugin_ref)
         path = self.path.split("?", 1)[0]
         line = (f"[Web] The dashboard could not answer {path}, so the caller was "
                 f"sent an error and no figures. The fault was {exc!r}.")
@@ -442,7 +470,13 @@ class WebDashboard:
         hard refusal rather than a warning: a dashboard that fails to start is
         noticed and fixed, whereas a warning in a busy log is not.
         """
-        log = logging.getLogger("Sigenergy")
+        log = _plugin_logger(self._plugin)
+
+        if _PAGE_LOAD_FAULT:
+            log.warning(
+                f"[Web] dashboard.html could not be read ({_PAGE_LOAD_FAULT}), so "
+                f"the dashboard serves a placeholder page. The data API is not "
+                f"affected.")
 
         if not self._is_loopback_bind() and not self._token:
             log.error(
@@ -464,12 +498,15 @@ class WebDashboard:
         )
         self._thread.start()
 
+        # At debug: the plugin says where the dashboard is, once, in its own
+        # start-up line. These two were never seen while this module had a
+        # logger of its own, and they must not become a second line at every start.
         if self._is_loopback_bind():
-            log.info(f"[Web] Dashboard started on 127.0.0.1:{self._port} "
-                     f"(this machine only)")
+            log.debug(f"[Web] Dashboard started on 127.0.0.1:{self._port} "
+                      f"(this machine only)")
         else:
-            log.info(f"[Web] Dashboard started on port {self._port}, all "
-                     f"interfaces, token required")
+            log.debug(f"[Web] Dashboard started on port {self._port}, all "
+                      f"interfaces, token required")
 
     def stop(self):
         # Re-arm the 503 'plugin not ready' guard so late requests during (or

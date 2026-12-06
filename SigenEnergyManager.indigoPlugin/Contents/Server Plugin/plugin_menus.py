@@ -379,10 +379,15 @@ class MenusActionsMixin:
             ems     = inv.states.get("emsWorkMode", "Unknown")
             grid_str = f"Exporting {abs(grid_w)}W" if grid_w < -50 else (
                        f"Importing {grid_w}W" if grid_w > 50 else "Idle (grid)")
-            pv_today   = self.store.get("pv_daily_kwh", 0.0)
-            imp_today  = self.store.get("grid_import_daily_kwh", 0.0)
-            exp_today  = self.store.get("grid_export_daily_kwh", 0.0)
-            home_today = self.store.get("home_daily_kwh", 0.0)
+            # None for a figure with no reading since midnight (batch H, point 9):
+            # shown in words, and never added up as 0.
+            pv_today   = self._day_kwh("pv_daily_kwh")
+            imp_today  = self._day_kwh("grid_import_daily_kwh")
+            exp_today  = self._day_kwh("grid_export_daily_kwh")
+            home_today = self._day_kwh("home_daily_kwh")
+
+            def _kwh(value):
+                return "not known yet" if value is None else f"{value:.2f} kWh"
             try:
                 remain_val          = float(fcst_remain)
                 fcst_expected_total = round(pv_today + max(0.0, remain_val), 1)
@@ -390,11 +395,11 @@ class MenusActionsMixin:
             except (ValueError, TypeError):
                 fcst_expected_total = "?"
                 fcst_remain_str     = str(fcst_remain)
-            log(f"[Status] Solar:    {pv_w}W now  |  {pv_today:.2f} kWh today"
+            log(f"[Status] Solar:    {pv_w}W now  |  {_kwh(pv_today)} today"
                 f"  |  {fcst_remain_str} kWh forecast remaining  |  {fcst_expected_total} kWh expected total")
-            log(f"[Status] Grid:     {grid_str}  |  Import today {imp_today:.2f} kWh"
-                f"  |  Export today {exp_today:.2f} kWh")
-            log(f"[Status] Home:     {home_w}W now  |  {home_today:.2f} kWh today"
+            log(f"[Status] Grid:     {grid_str}  |  Import today {_kwh(imp_today)}"
+                f"  |  Export today {_kwh(exp_today)}")
+            log(f"[Status] Home:     {home_w}W now  |  {_kwh(home_today)} today"
                 f"  |  EMS mode: {ems}")
 
         # --- Tariff ---
@@ -669,13 +674,17 @@ class MenusActionsMixin:
     def menuShowTodaySummary(self):
         """Menu: Log a human-readable summary of today's energy data."""
         today   = datetime.now().strftime("%d-%b-%Y")
-        pv      = self.store.get("pv_daily_kwh", 0.0)
-        imp     = self.store.get("grid_import_daily_kwh", 0.0)
-        exp     = self.store.get("grid_export_daily_kwh", 0.0)
-        home    = self.store.get("home_daily_kwh", 0.0)
+        # None for a figure with no reading since midnight (batch H, point 9).
+        pv      = self._day_kwh("pv_daily_kwh")
+        imp     = self._day_kwh("grid_import_daily_kwh")
+        exp     = self._day_kwh("grid_export_daily_kwh")
+        home    = self._day_kwh("home_daily_kwh")
         peak    = self.store.get("peak_soc", 0.0)
         low     = self.store.get("min_soc", 100.0)
-        vpp_exp = self.store.get("vpp_last_export_kwh", 0.0)
+        vpp_exp = self.store.get("vpp_last_export_kwh")      # None when not known
+
+        def _kwh(value):
+            return "not known yet" if value is None else f"{value:.2f} kWh"
         had_vpp = self.store.get("had_vpp_today", False) or self.store.get("vpp_active", False)
 
         inv         = self._find_device("sigenergyInverter")
@@ -707,8 +716,10 @@ class MenusActionsMixin:
         t_rate  = tariff.states.get("rateToday", "") if tariff else ""
         t_tmrw  = tariff.states.get("rateTomorrow", "") if tariff else ""
 
-        import_note = "  (self-sufficient - no grid draw)" if imp < 0.05 else ""
-        export_note = f"  (VPP contribution: {vpp_exp:.2f} kWh)" if had_vpp and vpp_exp > 0 else ""
+        import_note = ("  (self-sufficient - no grid draw)"
+                       if imp is not None and imp < 0.05 else "")
+        export_note = (f"  (VPP contribution: {vpp_exp:.2f} kWh)"
+                       if had_vpp and vpp_exp is not None and vpp_exp > 0 else "")
         rate_str    = (f" at {t_rate}p/kWh" if t_rate else "")
         tmrw_str    = (f"  |  tomorrow: {t_tmrw}p" if t_tmrw else "  |  tomorrow: TBD")
 
@@ -720,10 +731,10 @@ class MenusActionsMixin:
         except (ValueError, TypeError):
             expected_total = "?"
             remain_str     = str(fcst_remain)
-        log(f"[Today] Solar generation:    {pv:.2f} kWh  (+{remain_str} kWh remaining = {expected_total} kWh expected total)")
-        log(f"[Today] Home consumption:    {home:.2f} kWh")
-        log(f"[Today] Grid import:         {imp:.2f} kWh{import_note}")
-        log(f"[Today] Grid export:         {exp:.2f} kWh{export_note}")
+        log(f"[Today] Solar generation:    {_kwh(pv)}  (+{remain_str} kWh remaining = {expected_total} kWh expected total)")
+        log(f"[Today] Home consumption:    {_kwh(home)}")
+        log(f"[Today] Grid import:         {_kwh(imp)}{import_note}")
+        log(f"[Today] Grid export:         {_kwh(exp)}{export_note}")
         log(f"[Today] Battery SOC now:     {current_soc:.0f}%  "
             f"(peak {peak:.0f}%,  low {low:.0f}%)")
         log(f"[Today] EMS mode:            {ems_mode}")
@@ -738,11 +749,15 @@ class MenusActionsMixin:
         if had_vpp:
             vpp_state = self.store.get("vpp_state", "idle")
             if self.store.get("vpp_active"):
-                ongoing = exp - self.store.get("vpp_export_start_kwh", 0.0)
-                log(f"[Today] VPP:                 ACTIVE ({ongoing:.2f} kWh exported so far)")
+                ongoing = self._vpp_export_so_far()
+                log("[Today] VPP:                 ACTIVE ("
+                    + ("export so far not known yet" if ongoing is None
+                       else f"{ongoing:.2f} kWh exported so far") + ")")
             else:
-                log(f"[Today] VPP:                 Completed  ({vpp_exp:.2f} kWh exported)  "
-                    f"state: {vpp_state}")
+                log("[Today] VPP:                 Completed  ("
+                    + ("amount exported not known" if vpp_exp is None
+                       else f"{vpp_exp:.2f} kWh exported")
+                    + f")  state: {vpp_state}")
         log("[Today] =============================================")
         return True
 

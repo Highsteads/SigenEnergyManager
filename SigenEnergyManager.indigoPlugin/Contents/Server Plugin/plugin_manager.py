@@ -1287,8 +1287,11 @@ class ManagerMixin:
                     # counter, captured ONCE at entry. A delta from one anchor is
                     # the only way a restart mid-window cannot double-count.
                     self.store["happy_hour_import_active"] = True
-                    self.store["happy_hour_anchor_kwh"] = self.store.get(
-                        "grid_import_daily_kwh", 0.0)
+                    # None when the import figure has had no reading today: the
+                    # free kWh are then reported as not known, never measured
+                    # from a place-holder 0 (batch H, point 9).
+                    self.store["happy_hour_anchor_kwh"] = self._day_kwh(
+                        "grid_import_daily_kwh")
                     # 5.136.0: and the battery's own charge counter, so the result
                     # can say how much of the free power was stored rather than
                     # assume it. None when the inverter has not given a reading.

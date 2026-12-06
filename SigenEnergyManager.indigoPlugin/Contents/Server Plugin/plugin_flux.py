@@ -965,7 +965,7 @@ class FluxMixin:
 
     # ---- release and pre-emption ------------------------------------------
 
-    def _flux_release(self, reason, preempted=False, quiet=False):
+    def _flux_release(self, reason, preempted=False, quiet=False, keep_fault_run=False):
         """Hand the inverter back to the baseline and stop owning it.
 
         `preempted` starts the stand-down period AND changes what an unconfirmed
@@ -974,7 +974,19 @@ class FluxMixin:
         would put mode 2 over the top of whatever the new owner has just written,
         so the claim is given up outright — which is honest, because somebody
         else really has taken over.
+
+        `keep_fault_run` (batch H, point 11). Letting go ends the run of faults
+        that _flux_claim_waits_only_on_a_fault counts from: a window that has
+        ended, a pre-emption, a sleep or a stop leaves nothing for that count to
+        protect, and a stamp left behind was held against the next fault,
+        however much later. The hand-backs the supervisor makes because of a
+        trouble of its OWN (a fault, a missed reading, a decision it could not
+        lease) pass True: forgetting there would start the count again at every
+        fault, and a supervisor that keeps failing would keep the cheap window
+        from the manager's fallback for ever.
         """
+        if not keep_fault_run:
+            self.store["flux_fault_since"] = 0.0
         ex = getattr(self, "flux_executor", None)
         if ex is None:
             return ""
@@ -1034,6 +1046,9 @@ class FluxMixin:
         # Live 21-Sep 18:01 and 26-Sep 02:01: Flux stood aside until the next
         # plugin restart, missing a cheap-window charge and a peak.
         self.store["flux_manual_preempt_at"] = time.time()
+        # Somebody else has the inverter now, so a run of faults of Flux's own
+        # is over whether or not Flux still held the claim (batch H, point 11).
+        self.store["flux_fault_since"] = 0.0
         ex = getattr(self, "flux_executor", None)
         if ex is None or not ex.owns_control:
             self.store["flux_preempted_at"] = time.time()
@@ -1102,7 +1117,9 @@ class FluxMixin:
 
         Read by _flux_owns_cheap_window alone. Bounded by FLUX_FAULT_GIVE_UP_S,
         counted from the first fault of a run (flux_fault_since, cleared by a
-        clean step once a whole wait has passed with no new fault), so a
+        clean step once a whole wait has passed with no new fault, and whenever
+        Flux lets go for a reason that is not a trouble of its own or is
+        switched off: see _flux_release), so a
         supervisor that keeps failing does not keep the window from the
         manager's fallback. A damaged stamp, or one from the future, keeps
         nothing.
@@ -1123,6 +1140,12 @@ class FluxMixin:
         """The whole Flux control path, once per plugin tick. Self-locking."""
         if not self._flux_enabled():
             with self._state_lock:
+                # Switched off, Flux takes no steps, so nothing else would ever
+                # forget a fault it was in the middle of (batch H, point 11).
+                # Both stamps go: the wait before claiming again belongs to a
+                # supervisor that is running.
+                self.store["flux_fault_since"] = 0.0
+                self.store["flux_fault_at"]    = 0.0
                 # Guarded like the enabled branch (review 06-12-2026): building
                 # the executor, the owner check and the owner-branch step could
                 # raise out of here and into the tick.
@@ -1178,7 +1201,7 @@ class FluxMixin:
                 # as a window end does: no stand-down, and an unconfirmed
                 # hand-back keeps the claim and is retried on the next tick.
                 try:
-                    self._flux_release("the supervisor hit an error")
+                    self._flux_release("the supervisor hit an error", keep_fault_run=True)
                 except self.StopThread:
                     raise
                 except Exception:
@@ -1337,7 +1360,8 @@ class FluxMixin:
                     "an inverter reading was missed, so the running plan is held")
                 return
             if ex.owns_control:
-                self._flux_release("the inverter readings could not be refreshed")
+                self._flux_release("the inverter readings could not be refreshed",
+                                   keep_fault_run=True)
             self.store["flux_observation_misses"] = 0
             self.store["flux_status"] = "no usable inverter reading"
             return
@@ -1386,7 +1410,7 @@ class FluxMixin:
         target = self._flux_target(decision, observed_at)
         if target is None:
             if ex.owns_control:
-                self._flux_release("the decision could not be leased")
+                self._flux_release("the decision could not be leased", keep_fault_run=True)
             return
 
         result = ex.step(target, datetime.now(timezone.utc), communications_ok=True)

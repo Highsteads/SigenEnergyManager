@@ -2073,6 +2073,72 @@ class TestAFaultDoesNotHandTheCheapWindowToTheFallback(FS._FluxCase):
                 p.store["flux_fault_since"] = since
                 self.assertFalse(self._owns(p, when))
 
+    # ---- batch H, point 11: the run of faults is forgotten when Flux lets go ----
+
+    def _one_fault(self, p, when):
+        p._flux_supervisor_step = MagicMock(side_effect=RuntimeError("boom"))
+        with patch.object(plugin, "log"):
+            self._call_at(p, when, p._flux_supervisor_tick)
+        self.assertEqual(p.store["flux_fault_since"], when.timestamp())
+
+    def test_switching_flux_off_in_the_middle_of_a_fault_forgets_the_run(self):
+        """The first fault of a run was forgotten only by a clean step once the
+        wait had passed. Switched off, Flux takes no steps, so the stamp stayed,
+        and the next fault after switching on again was judged against it: long
+        past the bound, so the window went to the fallback at once."""
+        p, when = self._charging()
+        self._one_fault(p, when)
+        p.pluginPrefs["fluxEnabled"] = False
+        p._flux_recover_while_disabled = MagicMock()
+        with patch.object(plugin, "log"):
+            self._call_at(p, when + timedelta(seconds=10), p._flux_supervisor_tick)
+        p._flux_recover_while_disabled.assert_called_once()
+        self.assertFalse(p.store.get("flux_fault_since"), "the old run is still remembered")
+        self.assertFalse(p.store.get("flux_fault_at"))
+        # Switched on again twenty minutes later, and the first step fails.
+        p.pluginPrefs["fluxEnabled"] = True
+        again = when + timedelta(minutes=20)
+        with patch.object(plugin, "log"):
+            self._call_at(p, again, p._flux_supervisor_tick)
+        self.assertEqual(p.store["flux_fault_since"], again.timestamp())
+        self.assertTrue(self._owns(p, again), "one fault gave the window to the fallback")
+
+    def test_it_is_forgotten_even_when_the_recovery_while_off_fails(self):
+        p, when = self._charging()
+        self._one_fault(p, when)
+        p.pluginPrefs["fluxEnabled"] = False
+        p._flux_recover_while_disabled = MagicMock(side_effect=RuntimeError("no inverter"))
+        with patch.object(plugin, "log"):
+            self._call_at(p, when + timedelta(seconds=10), p._flux_supervisor_tick)
+        self.assertFalse(p.store.get("flux_fault_since"))
+
+    def test_being_pre_empted_in_the_middle_of_a_fault_forgets_the_run(self):
+        p, when = self._charging()
+        self._one_fault(p, when)
+        with patch.object(plugin, "log"):
+            self._call_at(p, when + timedelta(seconds=10),
+                          lambda: p._flux_preempt("an Axle window"))
+        self.assertFalse(p.store.get("flux_fault_since"))
+        # The short wait before claiming again is a different thing and stands.
+        self.assertEqual(p.store["flux_fault_at"], when.timestamp())
+
+    def test_a_hand_back_at_the_end_of_the_window_forgets_the_run(self):
+        p, when = self._charging()
+        self._one_fault(p, when)
+        with patch.object(plugin, "log"):
+            self._call_at(p, when + timedelta(seconds=10),
+                          lambda: p._flux_release("the cheap window has ended"))
+        self.assertFalse(p.store.get("flux_fault_since"))
+
+    def test_the_faults_own_hand_back_does_not_forget_it(self):
+        """Or every fault would start the count again, and a supervisor that
+        keeps failing would keep the window from the fallback for ever."""
+        p, when = self._charging()
+        self._one_fault(p, when)
+        with patch.object(plugin, "log"):
+            self._call_at(p, when + timedelta(seconds=10), p._flux_supervisor_tick)
+        self.assertEqual(p.store["flux_fault_since"], when.timestamp())
+
 
 if __name__ == "__main__":
     unittest.main()

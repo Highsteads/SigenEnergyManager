@@ -132,8 +132,9 @@
 #              Claude Fable 5.2 (5.150.22 - deep review batch D: messages kept and retried, plain alert text, export-stopped event)
 #              Claude Fable 5.2 (5.150.23 - deep review batch E: Octopus, Axle and money)
 #              Claude Fable 5.2 (5.150.24 - deep review batch F: settings, dashboard, London time, tidy)
+#              Claude Fable 5.2 (5.150.25 - deep review batch H: audit follow-ups)
 # Date:        06-12-2026 UK
-# Version:     5.150.24
+# Version:     5.150.25
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of
@@ -340,6 +341,7 @@ from octopus_api      import octopoints_to_pence as _points_to_pence  # noqa: F4
 from octopus_api      import fixed_tou_window  # noqa: F401  (used by the methods in plugin_manager.py)
 from octopus_api      import carry_slots_forward_one_day  # noqa: F401  (used by the methods in plugin_tariffs.py)
 from octopus_api      import memory_only as _octopus_memory_only  # noqa: F401  (used by the methods in plugin_dashboard.py)
+from octopus_api      import is_memory_only as _octopus_is_memory_only  # noqa: F401  (used by the methods in plugin_accounting.py)
 
 # ── Weekend Happy Hour scheme (v5.107.0) ─────────────────────────────────────
 # All three are VENDOR FACTS read off Octopus's own pages on 15-09-2026 and all
@@ -3854,6 +3856,15 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
     EXPORT_SYNC_TOLERANCE_PCT  = 5.0
     EXPORT_SYNC_MIN_DAY_KWH    = 0.5    # below this daily total the % is noise, skip drift check
     EXPORT_SYNC_CACHE_TTL      = 6 * 3600   # 6 h — re-check four times/day at most
+    # A refresh started for a web request that fails outright leaves nothing in
+    # the cache, so every request would start another. One is enough for this long.
+    EXPORT_SYNC_REFRESH_GAP_S  = 300
+    # A day recorded with no import price is priced from the agreement in force
+    # on it (audit of batch E). Each day costs Octopus up to two requests, and the
+    # pass runs at every price refresh: so few days a run, and a day that could
+    # not be priced is asked about again only after this long.
+    AGREEMENT_PRICE_DAYS_PER_RUN = 3
+    AGREEMENT_PRICE_RETRY_S      = 6 * 3600
 
     def deviceStartComm(self, dev):
         dev.stateListOrDisplayStateIdChanged()

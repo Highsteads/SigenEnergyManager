@@ -102,8 +102,8 @@ class ProfileMixin:
                 self.store[key] = value
             self.store["pv_track_date"] = today
         now     = time.time()
-        pv_now  = self.store.get("pv_daily_kwh")
-        partial = bool(self.store.get("energy_day_partial", False))
+        pv_now  = self._day_kwh("pv_daily_kwh")       # None while not read today
+        partial = bool(self.store.get("energy_day_partial", False)) or pv_now is None
         de      = getattr(self, "daily_energy", None)
         if de is not None:
             try:
@@ -160,7 +160,7 @@ class ProfileMixin:
                 "ratio":        self.store.get("pv_track_ratio"),
                 "factor":       self.store.get("pv_track_factor"),
                 "clipped_min":  round(float(self.store.get("pv_track_clipped_min") or 0.0), 1),
-                "pv_today_kwh": self.store.get("pv_daily_kwh"),
+                "pv_today_kwh": self._day_kwh("pv_daily_kwh"),
             })
             _atomic_write_json(path, rows[-PV_TRACKING_RECORD_ROWS:])
         except Exception as exc:
@@ -266,10 +266,9 @@ class ProfileMixin:
         de = getattr(self, "daily_energy", None)
         if de is None or de.today_date != _local_today_str() or not de.latest:
             return None
-        try:
-            return float(self.store.get("home_daily_kwh"))
-        except (TypeError, ValueError):
-            return None
+        # None, too, while the house figure has had no reading since midnight:
+        # its 0.0 in the store is a place-holder (batch H, point 9).
+        return self._day_kwh("home_daily_kwh")
 
     # ================================================================
     # Is there a forecast? (review 06-12-2026)

@@ -1413,8 +1413,9 @@ class OctopusEventsMixin:
         """
         anchor = self.store.get("happy_hour_anchor_kwh")
         banked = None
-        if anchor is not None:
-            banked = max(0.0, float(self.store.get("grid_import_daily_kwh", 0.0)) - float(anchor))
+        imported = self._day_kwh("grid_import_daily_kwh")   # None while not read today
+        if anchor is not None and imported is not None:
+            banked = max(0.0, imported - float(anchor))
             self.store["happy_hour_free_kwh"] = round(banked, 2)
             try:
                 self._note_free_hour_kwh(banked)

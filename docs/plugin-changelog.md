@@ -21,6 +21,25 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.150.25 - 6 December 2026
+
+Deep review 06-Dec-2026, batch H: the points from the audits of batch E (4311442) and batch F (5b80a72).
+
+- E1, unpriced banded days. `economics` (`_aggregate_days`, `_yesterday_economics`, `_say_unpriced_day_once`) keeps a day's export income and standing charge in the totals; its import cost stays unknown and the totals carry `import_unknown_days`, `import_unknown_kwh` and `incomplete`. `_write_cost_variables` no longer publishes a month cost of nought. `plugin_tariffs` (`_agreement_rate_for_day`, `_agreement_pricing_due`, `_weigh_day_by_own_record`, the agreement path in `_reprice_provisional_days`) prices a "before agreement" or "no series" day from the agreement in force that date, basis "agreement" or "agreement-metered"; `octopus_api` gains `get_import_prices_for_day` and `get_import_halfhours_for_date` (never run against the live API). Octopus is asked with the history lock free; re-pricing reaches the last 62 rows, three days a run, with a 6-hour retry.
+- 51: a test with a token that claims to live a month fails when `TOKEN_MAX_LIFE_DAYS` is removed.
+- 58: `book_happy_hour_event` tells a fault on the way (no Octopus code, or a coded reply worded as a fault) from a refusal; a fault is always retried and never counts towards the three tries. Only OE-1305 has been measured.
+- 53: `axle_email._choose_window` takes a window only when exactly one of the date's candidates has our own measured kWh within 0.5 kWh of the mail's figure, and says why when it refuses.
+- 50: the advice for another Axle site says to stop the plugin before changing the file; a mismatch walks the mailbox once. The plugin does not move to another site unprompted.
+- An active Axle window marked opted out is stood down on the next poll through the normal hand-back (`_stand_down_opted_out_window`; only a plain true counts, shape unverified).
+- `free_hour_credits._trim_left_keys`: a key Octopus still lists is the last to go, so a left credit is not logged again.
+- `/api/export-sync` is answered from memory with `refreshing: True` and refreshed off the web thread at most once in 300 s.
+- 118: `plugin_accounting._day_kwh` gives None for an awaited or non-numeric day key and every reader uses it (profile, manager, events, VPP, menus, dashboard, devices, economics, `vpp_ledger`, `dashboard.html`). The six daily kWh states on the inverter device are not written while awaited; variables are written empty; menus and the page say "not known yet"; the daily record adds an `energy_unknown` list; a VPP window with no start reading ends "amount not known". `energy_keys_awaited` is saved and restored.
+- Clocks-back night: a half-hour row is labelled from its end when the wall clock went back.
+- `flux_fault_since` is cleared when Flux is released or switched off (`_flux_release` with `keep_fault_run` for Flux's own faults, so the 180 s give-up bound holds).
+- `_check_storm_watch` is a gate around `_check_storm_watch_once`, so two storm checks never cross.
+- `web_dashboard` logged on a logger with no handler, so its failures never reached the event log; it now uses the plugin's logger. The two "Dashboard started on" lines are debug.
+- Tests: `tests/suite/test_review_2026_12_06_followup.py`, more in `_config.py` and `_tick.py`; the storm feed fakes are finite, so a reader with no limit fails and does not hang. Suite 3867 to 3995.
+
 ## v5.150.24 - 6 December 2026
 
 Deep review 06-Dec-2026, batch F (settings, dashboard, tidy, tests): findings 15, 16, 17, 18, 19, 20, 21, 23, 34, 70, 82, 83, 85, 86, 89, 91, 105, 106, 107, 109, 117, 118, 119, 128, 129, 130, 131, 132, 133, 134, 135, 138, 139, 140, 142, 143, and the points from the audit of batch D.

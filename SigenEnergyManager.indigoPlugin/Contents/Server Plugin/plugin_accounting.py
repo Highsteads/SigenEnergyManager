@@ -84,8 +84,8 @@ class AccountingMixin:
         """
         return self._econ._whole_house_summary(
             import_rate_p, export_rate_p,
-            today_import_kwh=self.store.get("grid_import_daily_kwh", 0.0),
-            today_export_kwh=self.store.get("grid_export_daily_kwh", 0.0))
+            today_import_kwh=self._day_kwh("grid_import_daily_kwh"),
+            today_export_kwh=self._day_kwh("grid_export_daily_kwh"))
 
     def _current_elec_standing_p(self):
         """Delegates to economics.Economics — see that module."""
@@ -172,6 +172,14 @@ class AccountingMixin:
                 "PluginConfig"
             )
             return result
+
+        # Audit of batch E (06-12-2026): a thread that may not fetch is answered
+        # from what is held. The dashboard's web server sets that for its own
+        # threads; the cache above lasts six hours and is filled once a day, so
+        # for most of the day the first /api/export-sync request used to ask
+        # Octopus for a week of readings, one day at a time, before it answered.
+        if not force and _octopus_is_memory_only():
+            return self._export_sync_from_memory(cached, result)
 
         # Load daily_history once and index by date
         path = os.path.join(self.data_dir, "daily_history.json")
@@ -299,6 +307,49 @@ class AccountingMixin:
             }
         return result
 
+    def _export_sync_from_memory(self, cached, blank):
+        """The export comparison for a thread that may not go to Octopus.
+
+        What is held is handed back, however old, marked `refreshing`, and one
+        worker is started to bring it up to date: the next request finds the new
+        figures. With nothing held yet the answer is "not available" with the
+        reason in words, which is what the Dashboards page shows. The copy that
+        stays in the cache is never marked.
+        """
+        self._start_export_sync_refresh()
+        data = cached.get("data") if isinstance(cached, dict) else None
+        if isinstance(data, dict):
+            return dict(data, refreshing=True)
+        blank["available"]  = False
+        blank["refreshing"] = True
+        blank["reason"]     = ("The comparison with Octopus's export readings is being "
+                               "worked out. It will be here within a minute or two.")
+        return blank
+
+    def _start_export_sync_refresh(self):
+        """Run one export comparison on a worker. False when one is running, or
+        one was started in the last EXPORT_SYNC_REFRESH_GAP_S seconds."""
+        with self._state_lock:
+            worker = getattr(self, "_export_sync_worker", None)
+            if worker is not None and worker.is_alive():
+                return False
+            started = getattr(self, "_export_sync_worker_at", None)
+            now     = time.monotonic()
+            if isinstance(started, float) and now - started < self.EXPORT_SYNC_REFRESH_GAP_S:
+                return False
+            worker = threading.Thread(target=self._export_sync_refresh_worker,
+                                      name="ExportSyncRefresh", daemon=True)
+            self._export_sync_worker    = worker
+            self._export_sync_worker_at = now
+            worker.start()
+            return True
+
+    def _export_sync_refresh_worker(self):
+        try:
+            self._compute_export_sync(force=True)
+        except Exception as exc:                        # noqa: BLE001
+            self.logger.debug(f"[ExportSync] refresh failed: {exc!r}")
+
     def _log_export_sync_summary(self):
         """Emit one INFO line summarising the export-sync window.
 
@@ -400,6 +451,16 @@ class AccountingMixin:
         self._reconcile_daily_energy(data, today)
         self._track_energy_extremes(data)
 
+    # The six day figures in the store, and the name each has in daily_energy.
+    DAY_ENERGY_STORE_KEYS = {
+        "pv_daily_kwh":                "pv",
+        "grid_import_daily_kwh":       "gridImport",
+        "grid_export_daily_kwh":       "gridExport",
+        "home_daily_kwh":              "home",
+        "battery_charge_daily_kwh":    "batteryCharge",
+        "battery_discharge_daily_kwh": "batteryDischarge",
+    }
+
     ENERGY_KEY_WORDS = {"pv": "solar", "home": "the house", "gridImport": "grid import",
                         "gridExport": "grid export", "batteryCharge": "battery charge",
                         "batteryDischarge": "battery discharge"}
@@ -426,6 +487,27 @@ class AccountingMixin:
         if not all(isinstance(k, str) for k in keys):
             return None
         return [day, list(keys)] if as_json else (day, tuple(keys))
+
+    def _day_kwh(self, store_key, store=None):
+        """Today's figure for one of the six daily energy keys, or None when it
+        is not known.
+
+        Batch H, point 9 (finding 118's zero). When the inverter cannot be read
+        across midnight, the new day's keys start at 0.0 and are listed in
+        `energy_keys_awaited` until a reading arrives. The 0.0 is a place-holder,
+        not a measurement, and every reader of a day figure comes through here
+        so that it is never used as one: an awaited key reads None. So does a
+        value that is missing or cannot be read as a number. `store` is a copy
+        of the store to read in place of the live one (the dashboard's snapshot).
+        """
+        store = self.store if store is None else store
+        if store_key in (store.get("energy_keys_awaited") or ()):
+            return None
+        try:
+            value = float(store.get(store_key))
+        except (TypeError, ValueError):
+            return None
+        return value if math.isfinite(value) else None
 
     def _project_daily_energy(self, data=None, new_day=False):
         """Write DailyEnergy's figures into the legacy store keys (read-only projection).
@@ -493,11 +575,15 @@ class AccountingMixin:
         """
         proj = self.store.get("energy_yesterday_projection") or {}
         if proj.get("date") == ended_day and proj.get("gridExport") is not None:
+            if "gridExport" in (proj.get("unknown") or ()):
+                return None            # a place-holder, not the day's export
             try:
                 return float(proj["gridExport"])
             except (TypeError, ValueError):
                 pass
-        return float(self.store.get("grid_export_daily_kwh", 0.0) or 0.0)
+        # No projection for that day: the live figure, or None when the live
+        # figure is itself only a place-holder (batch H, point 9). Never 0.
+        return self._day_kwh("grid_export_daily_kwh")
 
     def _energy_projection_snapshot(self, date_str=None):
         """The projection as a plain dict, stamped with the day it describes."""
@@ -514,6 +600,13 @@ class AccountingMixin:
             "balance":          float(self.store.get("energy_balance_kwh", 0.0) or 0.0),
             "partial":          bool(self.store.get("energy_day_partial", False)),
             "sources":          dict(t.get("sources") or {}),
+            # Batch H, point 9: the figures above that are place-holders, because
+            # nothing was read for them all day. The numbers stay numbers (the
+            # daily record's readers do arithmetic on them); this says which of
+            # them are not measurements.
+            "unknown":          sorted(self.DAY_ENERGY_STORE_KEYS[k]
+                                       for k in (self.store.get("energy_keys_awaited") or ())
+                                       if k in self.DAY_ENERGY_STORE_KEYS),
         }
 
     def _settled_pv_for_date(self, date_str):
@@ -566,15 +659,20 @@ class AccountingMixin:
         if c is None:
             return base
         v = c["values"]
+        still_unknown = set(base.get("unknown") or ())
         for key in ENERGY_KEYS:
             if v[key] is not None:
                 base[key] = v[key]
+                still_unknown.discard(key)     # the anchors settled it after all
         if v["home"] is None and None not in (v["pv"], v["gridImport"], v["gridExport"],
                                               v["batteryCharge"], v["batteryDischarge"]):
             base["home"] = round(max(0.0, v["pv"] + v["gridImport"] + v["batteryDischarge"]
                                           - v["gridExport"] - v["batteryCharge"]), 2)
+            still_unknown.discard("home")
+        base["unknown"] = sorted(still_unknown)
         base["sources"] = dict(c["sources"])
-        base["partial"] = bool(c["partial"])
+        # A day with a figure nobody read is unfinished, whatever the anchors say.
+        base["partial"] = bool(c["partial"]) or bool(still_unknown)
         if None not in (v["pv"], v["gridImport"], v["gridExport"], v["batteryCharge"],
                         v["batteryDischarge"]) and base.get("home") is not None:
             base["balance"] = round(v["pv"] + v["gridImport"] + v["batteryDischarge"]
@@ -615,7 +713,7 @@ class AccountingMixin:
                 f"right again at the next midnight, or one of the inverter's counters is "
                 f"running behind the others and will catch up by itself"))
         device_home = (data or {}).get("homeDailyDirectKwh")
-        derived     = self.store.get("home_daily_kwh")
+        derived     = self._day_kwh("home_daily_kwh")
         if device_home is not None and derived is not None and v["home"] is not None:
             gap = float(derived) - float(device_home)
             checks.append((
@@ -839,11 +937,22 @@ class AccountingMixin:
         # the reset — it needs the pre-reset total.
         if self.store.get("vpp_state", VPP_IDLE) == VPP_ACTIVE:
             _pre_total = self._export_total_for_ended_day(yesterday)
-            _old_start = self.store.get("vpp_export_start_kwh", 0.0)
-            self.store["vpp_export_start_kwh"] = _vpp_export_anchor_after_midnight(
-                _old_start, _pre_total)
-            vpp_log(f"[VPP] Window spans midnight - export anchor re-based "
-                f"({max(0.0, _pre_total - _old_start):.2f} kWh banked before the rollover)")
+            _old_start = self.store.get("vpp_export_start_kwh")
+            if _pre_total is None or _old_start is None:
+                # Batch H, point 9: the day's export total, or the reading the
+                # window started from, is not known. An anchor worked out from a
+                # place-holder 0 would settle the window on a made-up figure.
+                self.store["vpp_export_start_kwh"] = None
+                vpp_log("[VPP] The window spans midnight, and the day's export total "
+                        "was not known when the day ended, so the amount this window "
+                        "exports cannot be worked out from the inverter's counter. It "
+                        "will be reported as not known. What Axle settles is not "
+                        "affected.", level="WARNING")
+            else:
+                self.store["vpp_export_start_kwh"] = _vpp_export_anchor_after_midnight(
+                    _old_start, _pre_total)
+                vpp_log(f"[VPP] Window spans midnight - export anchor re-based "
+                    f"({max(0.0, _pre_total - _old_start):.2f} kWh banked before the rollover)")
 
         # New day. v5.89.0: the daily figures derive from lifetime counters anchored
         # at this boundary (daily_energy.py) — nothing is zeroed by hand. The
@@ -1071,6 +1180,10 @@ class AccountingMixin:
             # anchored late (a boundary the plugin missed), and how each was anchored.
             "energy_balance_kwh":   round(float(totals.get("balance", 0.0)), 2),
             "energy_partial":       bool(totals.get("partial", False)),
+            # Batch H, point 9: the figures above for which nothing was read all
+            # day. Their 0.0 is a place-holder; the money totals leave such a
+            # day's imports unknown (economics._aggregate_days).
+            "energy_unknown":       sorted(totals.get("unknown") or ()),
             "energy_sources":       dict(totals.get("sources") or {}),
             "peak_soc":   round(self.store["peak_soc"], 1),
             "min_soc":    round(self.store["min_soc"], 1),
@@ -1429,6 +1542,20 @@ class AccountingMixin:
                 gap = now_dt - anchor_at
             if timedelta(0) < gap <= timedelta(hours=3):
                 slot_start_dt = anchor_at
+                # THE NIGHT THE CLOCKS GO BACK (batch H, point 10). The anchor
+                # was labelled before 2am summer time and now is after 1am
+                # winter time, so the anchor's label can be LATER than now's:
+                # the row was written 01:45 to 01:15, ending before it began,
+                # and the readers that turn the two labels back into times
+                # dropped it. When the clock has gone back between the two (the
+                # labels are closer together than the time that really passed),
+                # the row is labelled by its end: it starts that real length of
+                # time before it. The night the clocks go forward needs nothing:
+                # 00:45 to 02:15 is in the right order and reads back as the
+                # half hour it was.
+                if (anchor_epoch is not None
+                        and (now_dt - anchor_at) < gap - timedelta(minutes=1)):
+                    slot_start_dt = now_dt - gap
         except (TypeError, ValueError, OverflowError):
             gap = None
         slot_start = slot_start_dt.strftime("%Y-%m-%dT%H:%M:%S")
@@ -1723,29 +1850,37 @@ class AccountingMixin:
         try:
             folder_id = self._sigenergy_folder_id()
             with self._state_lock:   # v5.45.0: snapshot the inputs, write unlocked
-                pv     = round(self.store.get("pv_daily_kwh",          0.0), 2)
-                imp    = round(self.store.get("grid_import_daily_kwh",  0.0), 2)
-                exp    = round(self.store.get("grid_export_daily_kwh",  0.0), 2)
-                home   = round(self.store.get("home_daily_kwh",         0.0), 2)
+                # Batch H, point 9: a figure with no reading since midnight is
+                # None here and is written as an EMPTY variable, never as 0.
+                pv     = self._day_kwh("pv_daily_kwh")
+                imp    = self._day_kwh("grid_import_daily_kwh")
+                exp    = self._day_kwh("grid_export_daily_kwh")
+                home   = self._day_kwh("home_daily_kwh")
                 peak   = round(self.store.get("peak_soc",               0.0), 1)
                 minsoc = round(self.store.get("min_soc",              100.0), 1)
             # Self-sufficiency = share of home load NOT met by grid import. On a
             # zero-load day (home=0) nothing was needed from the grid, so that's 100%
             # — matches the dashboard's get_dashboard_data computation (was 0.0 here,
             # an inconsistency between the Indigo variable and the dashboard).
-            sself  = (round(max(0.0, (1 - imp / home) * 100), 1)
-                      if home > 0 else 100.0)
+            if imp is None or home is None:
+                sself = None                      # not known until both are read
+            else:
+                sself = (round(max(0.0, (1 - imp / home) * 100), 1)
+                         if home > 0 else 100.0)
+
+            def _shown(value):
+                return "" if value is None else str(round(value, 2))
 
             decision = self.latest_decision
             action   = str(decision.action)  if decision else ""
             reason   = str(decision.reason)  if decision else ""
 
             updates = [
-                ("sigen_today_pv_kwh",       str(pv)),
-                ("sigen_today_import_kwh",   str(imp)),
-                ("sigen_today_export_kwh",   str(exp)),
-                ("sigen_today_home_kwh",     str(home)),
-                ("sigen_today_self_suff_pct", str(sself)),
+                ("sigen_today_pv_kwh",       _shown(pv)),
+                ("sigen_today_import_kwh",   _shown(imp)),
+                ("sigen_today_export_kwh",   _shown(exp)),
+                ("sigen_today_home_kwh",     _shown(home)),
+                ("sigen_today_self_suff_pct", "" if sself is None else str(sself)),
                 ("sigen_today_peak_soc",     str(peak)),
                 ("sigen_today_min_soc",      str(minsoc)),
                 ("sigen_decision_action",    action),
@@ -1922,7 +2057,10 @@ class AccountingMixin:
             if wh.get("provisional") is not None:
                 updates.append(("combined_today_is_provisional",
                                 "true" if wh.get("provisional") else "false"))
-            if mon.get("days") == 0:
+            if mon.get("days") == 0 and not mon.get("import_unknown_days"):
+                # (Audit of batch E: a month whose only days have no import
+                # price is NOT a month at zero. Its cost is unknown and the
+                # variable is left as it is; the export income is still written.)
                 # A successful history read with no rows yet this month: the
                 # month genuinely starts at zero. (Rows are written at the
                 # FOLLOWING midnight, so the whole 1st of each month has none —
@@ -2049,6 +2187,10 @@ class AccountingMixin:
             "battery_discharge_daily_kwh": self.store.get("battery_discharge_daily_kwh", 0.0),
             "energy_balance_kwh":          self.store.get("energy_balance_kwh", 0.0),
             "energy_day_partial":          bool(self.store.get("energy_day_partial", False)),
+            # Batch H, point 9: WHICH figures have had no reading since midnight.
+            # It was not saved, so a restart in that stretch brought the
+            # place-holder 0.0 back as if it were a reading.
+            "energy_keys_awaited":         sorted(self.store.get("energy_keys_awaited") or ()),
             "energy_reconcile_warned":     self.store.get("energy_reconcile_warned", ""),
             # Review 06-12-2026: the "more than a day can hold" line is said once
             # per day and set of figures. It was not saved, so every restart on
@@ -2442,6 +2584,12 @@ class AccountingMixin:
                         self.store[_ek] = data[_ek]
                 self.store["energy_implausible_logged"] = self._implausible_latch(
                     data.get("energy_implausible_logged"))
+                # Batch H, point 9: only names this plugin itself writes are
+                # taken back, so a damaged file cannot mark anything else.
+                _awaited = data.get("energy_keys_awaited")
+                self.store["energy_keys_awaited"] = sorted(
+                    k for k in (_awaited if isinstance(_awaited, (list, tuple)) else ())
+                    if k in self.DAY_ENERGY_STORE_KEYS)
                 # v5.89.0 upgrade path: a pre-5.89 file has no daily_energy block, but
                 # its lifetime anchors ARE today's midnight boundary for three keys.
                 # The other three recover from the inverter's own daily counters on

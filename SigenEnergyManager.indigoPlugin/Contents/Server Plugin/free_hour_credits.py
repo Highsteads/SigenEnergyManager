@@ -6,7 +6,10 @@
 #              credits in, a verdict and the plain-English words out.
 # Author:      CliveS & Claude Opus 5.5
 # Date:        02-10-2026
-# Version:     1.6 (06-12-2026, Claude Fable 5.2: such a credit that fits nothing a fortnight after
+# Version:     1.7 (06-12-2026, Claude Fable 5.2: the list of credits already named as left keeps
+#              every one Octopus still lists, so one that rolled out of the last hundred is
+#              not named a second time)
+#              1.6 (06-12-2026, Claude Fable 5.2: such a credit that fits nothing a fortnight after
 #              it was posted is left for good and named once; until then, and after, it is listed
 #              with the other credits since the hour, where it had been in neither list)
 #              1.5 (06-12-2026, Claude Fable 5.2: a credit named only as a Saving Session counts
@@ -340,11 +343,33 @@ def _waited_too_long(credit, now):
 
 def _leave(ledger, credit, left):
     """Remember that this credit is not to be offered again, and hand it back once."""
-    keys = ledger.setdefault("left_credit_keys", [])
-    keys.append(credit_key(credit))
-    del keys[:-LEFT_KEYS_KEPT]
+    ledger.setdefault("left_credit_keys", []).append(credit_key(credit))
     if left is not None:
         left.append(credit)
+
+
+def _trim_left_keys(ledger, credits):
+    """Keep the list of left credits to LEFT_KEYS_KEPT, oldest out first.
+
+    A key Octopus still lists is never dropped (audit of batch E, 06-12-2026). The
+    list was cut to its newest LEFT_KEYS_KEPT as each key went in, so one that
+    rolled out while its credit was still listed looked new on the next run and
+    was left, and named in the log, a second time. A key is only needed while
+    Octopus lists the credit, so the list is still bounded: by LEFT_KEYS_KEPT or
+    by what Octopus lists, whichever is the greater.
+    """
+    keys = ledger.get("left_credit_keys")
+    if not isinstance(keys, list) or len(keys) <= LEFT_KEYS_KEPT:
+        return
+    listed = {credit_key(c) for c in credits or [] if isinstance(c, dict)}
+    spare  = len(keys) - LEFT_KEYS_KEPT
+    kept   = []
+    for key in keys:
+        if spare > 0 and key not in listed:
+            spare -= 1
+            continue
+        kept.append(key)
+    keys[:] = kept
 
 
 def assign_credits(ledger, credits, now=None, left=None):
@@ -420,6 +445,7 @@ def assign_credits(ledger, credits, now=None, left=None):
         claim = exact[0] if exact else candidates[0][0]
         _attach(ledger, claim, c, amount, None)
         assigned.append(c)
+    _trim_left_keys(ledger, credits)
     return assigned
 
 

@@ -118,9 +118,19 @@ class DashboardMixin:
                 hourly[f"{hour:02d}:00"] = round(wh / 1000.0 * hour_factor, 2)
 
             # Self-sufficiency
-            home_kwh   = store.get("home_daily_kwh", 0.0)
-            import_kwh = store.get("grid_import_daily_kwh", 0.0)
-            if home_kwh > 0:
+            # Batch H, point 9: None for a figure with no reading since midnight.
+            # It goes to the page as null ("not known yet"), never as 0.
+            def _today(key):
+                return self._day_kwh(key, store)
+
+            def _r2(value):
+                return None if value is None else round(value, 2)
+            home_kwh   = _today("home_daily_kwh")
+            import_kwh = _today("grid_import_daily_kwh")
+            export_kwh = _today("grid_export_daily_kwh")
+            if home_kwh is None or import_kwh is None:
+                self_suff = None
+            elif home_kwh > 0:
                 self_suff = round(max(0.0, (home_kwh - import_kwh) / home_kwh * 100.0), 1)
             else:
                 self_suff = 100.0
@@ -200,14 +210,18 @@ class DashboardMixin:
             # house used its energy in, not at the rate the battery bought at.
             grid_only_rate_p, _ = self._grid_only_rate_and_basis(
                 _local_today_str(), import_rate_p)
-            today_econ = self._compute_daily_economics(
-                home_kwh      = home_kwh,
-                import_kwh    = import_kwh,
-                export_kwh    = float(store.get("grid_export_daily_kwh", 0.0)),
-                import_rate_p = import_rate_p,
-                export_rate_p = today_export_rate_p,
-                grid_only_rate_p = grid_only_rate_p,
-            )
+            if None in (home_kwh, import_kwh, export_kwh):
+                # No money is worked out from a figure that is not known.
+                today_econ = self._compute_daily_economics(0, 0, 0, None, today_export_rate_p)
+            else:
+                today_econ = self._compute_daily_economics(
+                    home_kwh      = home_kwh,
+                    import_kwh    = import_kwh,
+                    export_kwh    = export_kwh,
+                    import_rate_p = import_rate_p,
+                    export_rate_p = today_export_rate_p,
+                    grid_only_rate_p = grid_only_rate_p,
+                )
             yesterday_econ, yesterday_date = self._yesterday_economics(
                 export_rate_p          = export_rate_p,
                 fallback_import_rate_p = import_rate_p,
@@ -323,7 +337,7 @@ class DashboardMixin:
                     "tomorrow_surplus_kwh":  round(tomorrow_surplus, 1),
                     "tomorrow_revenue_gbp":  tomorrow_revenue_gbp,
                     "export_rate_p":         round(export_rate_p, 2),
-                    "actual_today_kwh":      round(store.get("pv_daily_kwh", 0.0), 2),
+                    "actual_today_kwh":      _r2(_today("pv_daily_kwh")),
                     "peak_w":                store.get("peak_pv_w", 0),
                     "peak_time":             store.get("peak_pv_time", ""),
                     "lifetime_kwh":          inv.get("pvLifetimeKwh"),
@@ -365,16 +379,16 @@ class DashboardMixin:
                     **self._tariff_sides_payload(export_rate_p),
                 },
                 "today_summary": {
-                    "pv_kwh":     round(store.get("pv_daily_kwh",          0.0), 2),
-                    "import_kwh": round(import_kwh,                                   2),
-                    "export_kwh": round(store.get("grid_export_daily_kwh", 0.0), 2),
-                    "home_kwh":   round(home_kwh,                                     2),
+                    "pv_kwh":     _r2(_today("pv_daily_kwh")),
+                    "import_kwh": _r2(import_kwh),
+                    "export_kwh": _r2(export_kwh),
+                    "home_kwh":   _r2(home_kwh),
                     "peak_soc":   round(store.get("peak_soc",            0.0), 1),
                     "min_soc":    round(store.get("min_soc",           100.0), 1),
                     "self_suff":  self_suff,
                     # v5.89.0
-                    "battery_charge_kwh":    round(store.get("battery_charge_daily_kwh", 0.0), 2),
-                    "battery_discharge_kwh": round(store.get("battery_discharge_daily_kwh", 0.0), 2),
+                    "battery_charge_kwh":    _r2(_today("battery_charge_daily_kwh")),
+                    "battery_discharge_kwh": _r2(_today("battery_discharge_daily_kwh")),
                     "balance_kwh":           round(store.get("energy_balance_kwh", 0.0), 2),
                     "partial":               bool(store.get("energy_day_partial", False)),
                 },
@@ -686,11 +700,19 @@ class DashboardMixin:
                 "rows": rows, "free_hour_credits": credits, "axle_payments": axle}
 
     def get_dashboard_export_sync(self):
-        """Public accessor used by the /api/export-sync dashboard endpoint."""
+        """Public accessor used by the /api/export-sync dashboard endpoint.
+
+        Answered from memory (audit of batch E): this runs on the web server's
+        own thread, and the comparison asks Octopus for a week of days one at a
+        time. See _compute_export_sync and _export_sync_from_memory.
+        """
+        _was = _octopus_memory_only(True)
         try:
             return self._compute_export_sync(force=False)
         except Exception as exc:
             return {"available": False, "reason": f"compute failed: {exc}"}
+        finally:
+            _octopus_memory_only(_was)
 
     def _resolve_dashboard_host(self):
         """Resolve the host shown in the dashboard URL log line.

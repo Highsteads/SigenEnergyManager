@@ -195,7 +195,8 @@ class TestAHeldManagerHasNoAnswer(unittest.TestCase):
         self.assertTrue(p.store["dawn_forecast_held"])
 
     def test_a_silent_inverter_blanks_both_dawn_states(self):
-        for status in ("Running", "Modbus offline \u2014 holding"):
+        # The second is the text the plugin writes while the inverter is silent.
+        for status in ("Running", "Modbus offline - holding"):
             p, dev = self._held({}, time.time() - 3600,
                                 {"managerStatus": status, "dawnViable": "False",
                                  "socAtDawn": "2.0"})

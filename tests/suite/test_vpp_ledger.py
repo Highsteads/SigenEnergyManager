@@ -173,7 +173,10 @@ class TestLocalRows(unittest.TestCase):
     def test_junk_kwh_does_not_raise(self):
         led = VL.empty_ledger()
         VL.record_local_event(led, "2026-08-16T19:00:00+00:00", "", "not a number", "")
-        self.assertEqual(led["local"][0]["export_kwh"], 0.0)
+        # Batch H, point 9: a figure that cannot be read is kept as no figure.
+        # It used to be recorded as a run that exported 0 kWh.
+        self.assertIsNone(led["local"][0]["export_kwh"])
+        self.assertIsNone(led["local"][0]["estimate_gbp"])
 
     def test_start_time_is_required(self):
         with self.assertRaises(ValueError):

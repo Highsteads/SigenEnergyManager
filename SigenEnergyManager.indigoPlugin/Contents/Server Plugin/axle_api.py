@@ -2,9 +2,11 @@
 # -*- coding: utf-8 -*-
 # Filename:    axle_api.py
 # Description: Axle VPP REST API client - polls for export event schedule
-# Author:      CliveS & Claude Fable 5
-# Date:        30-07-2026
-# Version:     1.6
+# Author:      CliveS & Claude Fable 5; 1.7 Claude Fable 5.2
+# Date:        30-07-2026; 1.7 06-12-2026
+# Version:     1.7 (06-12-2026, deep review batch H: last_opted_out says whether
+#              the event last read was marked opted out, True only for a plain
+#              boolean true, so the plugin can stand a running window down)
 #
 # Adapted from SigenergySolar v3.1 axle_api.py
 # Changes: Updated logger name to SigenEnergyManager; _parse_dt guards non-string input
@@ -79,6 +81,12 @@ class AxleAPI:
         # returns None both for "no event scheduled" and for a failed call, so
         # without this a revoked token is indistinguishable from a quiet day.
         self.last_error = None
+        # (start, end) of the event the LAST poll saw marked `opted_out: true`,
+        # else None. get_next_event() answers None for it, exactly as it does for
+        # "no event" and for a failed call, and a window that is already running
+        # rides an empty answer out to its stored end. This is how the plugin
+        # tells the one case in which it should stop at once (batch E audit).
+        self.last_opted_out = None
         # Which "no event scheduled" shape the LAST poll saw, else None. Carries
         # the shape rather than a bare bool because the three shapes mean
         # different things upstream, so a switch between them is real news.
@@ -149,6 +157,7 @@ class AxleAPI:
         # Cleared on entry; each failure branch below sets it. A poll that reaches
         # the end with this still None succeeded, whether or not an event exists.
         self.last_error = None
+        self.last_opted_out = None
 
         if not self.api_token:
             self.last_error = "No API token configured"
@@ -235,6 +244,7 @@ class AxleAPI:
             # off.
             opted_out = data.get("opted_out")
             if opted_out is True:
+                self.last_opted_out = (start_time, end_time)
                 self._log_opted_out(start_time, end_time)
                 return None
             if opted_out not in (None, False):

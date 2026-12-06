@@ -5,7 +5,14 @@
 #              economics summaries. Lifted out of plugin.py, and Indigo-free by design.
 # Author:      CliveS & Claude Opus 5
 # Date:        02-10-2026
-# Version:     1.1 (review 02-10-2026: settle gate measured against the real day length)
+# Version:     1.2 (06-12-2026, Claude Fable 5.2, deep review batch H: a day with no
+#              import price keeps its export income and standing charge in the
+#              week, month and year totals, its import cost shown as unknown and
+#              the total marked incomplete; a day with an energy figure nobody
+#              read is treated the same and is not settled; today's card is not
+#              built on a figure with no reading. One _aggregate_days for both
+#              summaries.)
+#              1.1 (review 02-10-2026: settle gate measured against the real day length)
 
 """Money, worked out from the daily history.
 
@@ -411,7 +418,8 @@ class Economics:
                 rate_p = r
         except (TypeError, ValueError):
             pass
-        if rate_p is None:
+        unpriced = self._banded_day_without_a_price(yest)
+        if rate_p is None and not unpriced:
             rate_p = fallback_import_rate_p   # may also be None
         # Use yesterday's own saved export rate if present (v5.7+);
         # fall back to today's live export rate for older records.
@@ -422,6 +430,21 @@ class Economics:
                 yest_export_p = er
         except (TypeError, ValueError):
             pass
+        if unpriced:
+            # Audit of batch E: a banded day recorded with no import price is NOT
+            # valued at the rate in force now (one band, for a day that ran
+            # through several). Its import cost and everything worked out from
+            # it stay unknown; the export income, which is known, is shown.
+            card = self._compute_daily_economics(0, 0, 0, None, yest_export_p)
+            try:
+                if yest_export_p is not None:
+                    card["export_revenue_gbp"] = round(
+                        float(yest.get("grid_export_kwh", 0.0) or 0.0)
+                        * float(yest_export_p) / 100.0, 2)
+            except (TypeError, ValueError):
+                pass
+            card["import_price_unknown"] = True
+            return card, date_str
         return (
             self._compute_daily_economics(
                 home_kwh      = float(yest.get("home_kwh",       0.0) or 0.0),
@@ -539,15 +562,19 @@ class Economics:
         elec_unit_p_today = import_rate_p if import_rate_p is not None else fin_elec_unit_p
         if elec_standing_p is not None and (not has_gas or
                 (gas_standing_p is not None and gas_unit_p is not None)):
+            # Batch H, point 9: None means today's figure has had no reading
+            # since midnight. No card is built from it: a bill worked out on 0
+            # kWh would be believed. (0.0 itself is a real figure.)
             try:
-                imp_kwh = float(today_import_kwh or 0.0)
-                exp_kwh = float(today_export_kwh or 0.0)
+                imp_kwh = None if today_import_kwh is None else float(today_import_kwh)
+                exp_kwh = None if today_export_kwh is None else float(today_export_kwh)
             except (TypeError, ValueError):
-                imp_kwh = exp_kwh = 0.0
-            out["today"] = self._wh_build_card(
-                imp_kwh, exp_kwh, elec_unit_p_today, export_rate_p,
-                elec_standing_p, gas_est_kwh, gas_unit_p, gas_standing_p,
-                provisional=True, gas_estimated=(gas_est_kwh is not None and has_gas))
+                imp_kwh = exp_kwh = None
+            if imp_kwh is not None and exp_kwh is not None:
+                out["today"] = self._wh_build_card(
+                    imp_kwh, exp_kwh, elec_unit_p_today, export_rate_p,
+                    elec_standing_p, gas_est_kwh, gas_unit_p, gas_standing_p,
+                    provisional=True, gas_estimated=(gas_est_kwh is not None and has_gas))
 
         # ---- Month to date (settled rows this month) ----
         m_rows = [r for r in settled if (r.get("month") == month_pref
@@ -594,6 +621,187 @@ class Economics:
         ]
         return out
 
+    #: What a window of days with nothing priced in it reports. One shape always,
+    #: so a reader never has to ask whether a key is there.
+    _NO_DAYS = {
+        "days": 0,
+        "import_total_gbp":   None, "export_total_gbp":   None,
+        "no_solar_total_gbp": None, "net_total_gbp":      None,
+        "benefit_total_gbp":  None,
+        "elec_whole_house_total_gbp": None,
+        "elec_whole_house_avg_gbp":   None,
+        "import_avg_gbp":     None, "export_avg_gbp":     None,
+        "no_solar_avg_gbp":   None, "net_avg_gbp":        None,
+        "benefit_avg_gbp":    None,
+        "standing_total_gbp": None,
+        "import_unknown_days": 0, "import_unknown_kwh": 0.0,
+        "incomplete": False,
+    }
+
+    def _aggregate_days(self, subset, export_rate_p, fallback_import_rate_p,
+                        fallback_standing_p):
+        """Totals and daily averages over a set of history rows.
+
+        Shared by the week / month / year summary and the calendar months (they
+        were two copies of the same sums until the audit of batch E).
+
+        A DAY WHOSE IMPORT PRICE IS NOT KNOWN (a banded day recorded "estimated"
+        with no rate) used to be left out whole, so the totals lost that day's
+        export income and standing charge as well, though both are known. Now:
+          * its export income and its standing charge ARE in the totals
+            (export, net, benefit, grid-only and the electricity bill; the
+            identity benefit = grid-only - bill + export still holds);
+          * its import cost is in NO figure, and its import kWh in none either.
+            It is unknown, and it is never counted as 0: `import_unknown_days`
+            and `import_unknown_kwh` say how much is missing, and `incomplete`
+            is True, so a reader can say the totals are short;
+          * `days` and every average are over the fully priced days only, as
+            before, so one day's missing price cannot move a daily average.
+        With no fully priced day at all, the import, net, benefit, grid-only and
+        bill totals are None (not 0, and not a part figure): only the export
+        income and the standing charge are known.
+        """
+        if not subset:
+            return dict(self._NO_DAYS)
+        total_imp_p = total_exp_p = 0.0
+        total_no_solar_p = total_net_p = total_benefit_p = 0.0
+        total_elec_wh_gbp = 0.0   # whole-house electric (unit + standing)
+        total_st_p = 0.0
+        # kWh over the SAME rows the money is computed from — a day
+        # skipped for want of a rate must not contribute volume either.
+        total_imp_kwh = total_exp_kwh = total_gas_kwh = 0.0
+        counted = 0
+        # The days with no import price: what is known about them.
+        unk_days = 0
+        unk_exp_p = unk_st_p = unk_exp_kwh = unk_imp_kwh = 0.0
+        for r in subset:
+            home  = float(r.get("home_kwh",        0) or 0)
+            imp_k = float(r.get("grid_import_kwh", 0) or 0)
+            exp_k = float(r.get("grid_export_kwh", 0) or 0)
+            unpriced = self._banded_day_without_a_price(r)
+            # Batch H, point 9: a day for which the import or export figure was
+            # never read. Its 0.0 is a place-holder, so its import cost is
+            # unknown (and its export income is not counted as nought either:
+            # the totals are marked incomplete).
+            not_read = set(r.get("energy_unknown") or ()) & {"gridImport", "gridExport", "home"}
+            if not_read:
+                unk_days += 1
+                unk_st_p += self._row_standing_p(r, fallback_standing_p)
+                continue
+            try:
+                ir = float(r.get("rate_today_p") or 0)
+            except (TypeError, ValueError):
+                ir = 0
+            if ir <= 0 and fallback_import_rate_p is not None and not unpriced:
+                ir = fallback_import_rate_p
+            if ir <= 0 and not unpriced:
+                continue   # skip days with no rate info
+            # Prefer per-record export rate (saved from v5.7 onwards);
+            # older records fall back to the live/current export rate.
+            try:
+                er = float(r.get("export_rate_p") or 0)
+            except (TypeError, ValueError):
+                er = 0
+            if er <= 0:
+                er = export_rate_p
+            # The day's standing charge, needed twice below: a grid-only
+            # home pays exactly the same one, and the whole-house electric
+            # column claims to include it.
+            st_p  = self._row_standing_p(r, fallback_standing_p)
+            exp_p = exp_k * er
+            if ir <= 0:
+                # No import price: the export income and the standing charge
+                # are known and counted; the import cost is left unknown.
+                unk_days    += 1
+                unk_exp_p   += exp_p
+                unk_st_p    += st_p
+                unk_exp_kwh += exp_k
+                unk_imp_kwh += imp_k
+                continue
+
+            imp_p       = imp_k * ir
+            no_sol_unit = home  * self._row_grid_only_rate_p(r, ir)
+            net         = exp_p - imp_p
+            # Standing cancels out of the benefit — (no_sol + st) - (imp + st)
+            # + exp — so it is computed from the unit-only figures and does
+            # NOT change when the standing charge is reported below.
+            benefit     = no_sol_unit - imp_p + exp_p
+            total_imp_p      += imp_p
+            total_exp_p      += exp_p
+            total_st_p       += st_p
+            # Grid-only counterfactual carries the standing charge: the same
+            # meter, the same daily charge, just no solar behind it. Without
+            # it the column sat ~£0.62/day under the truth while the elec
+            # bill beside it included the charge.
+            total_no_solar_p += no_sol_unit + st_p
+            total_net_p      += net
+            total_benefit_p  += benefit
+            # Whole-house electric, ALWAYS unit + standing so the column
+            # matches its header and the row reads as an identity:
+            #   solar benefit = grid-only - elec bill + export earned
+            # Settled rows carry frozen bill-exact figures; unsettled rows
+            # (Octopus settles ~a day in arrears, so a 7-day window nearly
+            # always holds one) previously contributed unit only.
+            if r.get("elec_unit_cost_gbp") is not None:
+                total_elec_wh_gbp += (float(r.get("elec_unit_cost_gbp") or 0)
+                                      + float(r.get("elec_standing_gbp") or 0))
+            else:
+                total_elec_wh_gbp += (imp_p + st_p) / 100.0
+            total_imp_kwh += imp_k
+            total_exp_kwh += exp_k
+            try:
+                total_gas_kwh += float(r.get("gas_kwh") or 0.0)
+            except (TypeError, ValueError):
+                pass
+            counted += 1
+
+        def _g(p):
+            return round(p / 100.0, 2)
+
+        missing = {
+            "import_unknown_days": unk_days,
+            "import_unknown_kwh":  round(unk_imp_kwh, 3),
+            "incomplete":          bool(unk_days),
+        }
+        if counted == 0:
+            out = dict(self._NO_DAYS)   # nothing priced: no import figure at all
+            if unk_days:
+                out.update(missing)
+                out["export_total_gbp"]   = _g(unk_exp_p)
+                out["standing_total_gbp"] = _g(unk_st_p)
+                out["export_kwh"]         = round(unk_exp_kwh, 3)
+            return out
+
+        def _ga(p):
+            return round(p / 100.0 / counted, 2)
+
+        out = {
+            "days":                counted,
+            "import_total_gbp":    _g(total_imp_p),
+            "export_total_gbp":    _g(total_exp_p + unk_exp_p),
+            "no_solar_total_gbp":  _g(total_no_solar_p + unk_st_p),
+            "net_total_gbp":       _g(total_net_p + unk_exp_p),
+            "benefit_total_gbp":   _g(total_benefit_p + unk_exp_p),
+            "elec_whole_house_total_gbp": round(total_elec_wh_gbp + unk_st_p / 100.0, 2),
+            # The averages are a day's figure, over the fully priced days only.
+            "elec_whole_house_avg_gbp":   round(total_elec_wh_gbp / counted, 2),
+            "import_avg_gbp":      _ga(total_imp_p),
+            "export_avg_gbp":      _ga(total_exp_p),
+            "no_solar_avg_gbp":    _ga(total_no_solar_p),
+            "net_avg_gbp":         _ga(total_net_p),
+            "benefit_avg_gbp":     _ga(total_benefit_p),
+            "standing_total_gbp":  _g(total_st_p + unk_st_p),
+            # kWh over the same rows as the money beside them, so a consumer
+            # can never pair this window's money with a different set of days:
+            # the import kWh of a day with no import price are in
+            # import_unknown_kwh, not here.
+            "import_kwh":          round(total_imp_kwh, 3),
+            "export_kwh":          round(total_exp_kwh + unk_exp_kwh, 3),
+            "gas_kwh":             round(total_gas_kwh, 3),
+        }
+        out.update(missing)
+        return out
+
     def _period_economics_summary(self, export_rate_p, fallback_import_rate_p):
         """Roll up weekly / monthly / yearly economics from daily_history.json.
 
@@ -620,110 +828,8 @@ class Economics:
         fallback_standing_p = self._current_elec_standing_p()
 
         def aggregate(subset):
-            if not subset:
-                return {
-                    "days": 0,
-                    "import_total_gbp":   None, "export_total_gbp":   None,
-                    "no_solar_total_gbp": None, "net_total_gbp":      None,
-                    "benefit_total_gbp":  None,
-                    "elec_whole_house_total_gbp": None,
-                    "elec_whole_house_avg_gbp":   None,
-                    "import_avg_gbp":     None, "export_avg_gbp":     None,
-                    "no_solar_avg_gbp":   None, "net_avg_gbp":        None,
-                    "benefit_avg_gbp":    None,
-                }
-            total_imp_p = total_exp_p = 0.0
-            total_no_solar_p = total_net_p = total_benefit_p = 0.0
-            total_elec_wh_gbp = 0.0   # whole-house electric (unit + standing)
-            # kWh over the SAME rows the money is computed from — a day
-            # skipped for want of a rate must not contribute volume either.
-            total_imp_kwh = total_exp_kwh = total_gas_kwh = 0.0
-            counted = 0
-            for r in subset:
-                home  = float(r.get("home_kwh",        0) or 0)
-                imp_k = float(r.get("grid_import_kwh", 0) or 0)
-                exp_k = float(r.get("grid_export_kwh", 0) or 0)
-                try:
-                    ir = float(r.get("rate_today_p") or 0)
-                except (TypeError, ValueError):
-                    ir = 0
-                if (ir <= 0 and fallback_import_rate_p is not None
-                        and not self._banded_day_without_a_price(r)):
-                    ir = fallback_import_rate_p
-                if ir <= 0:
-                    continue   # skip days with no rate info
-                # Prefer per-record export rate (saved from v5.7 onwards);
-                # older records fall back to the live/current export rate.
-                try:
-                    er = float(r.get("export_rate_p") or 0)
-                except (TypeError, ValueError):
-                    er = 0
-                if er <= 0:
-                    er = export_rate_p
-                # The day's standing charge, needed twice below: a grid-only
-                # home pays exactly the same one, and the whole-house electric
-                # column claims to include it.
-                st_p = self._row_standing_p(r, fallback_standing_p)
-
-                imp_p       = imp_k * ir
-                exp_p       = exp_k * er
-                no_sol_unit = home  * self._row_grid_only_rate_p(r, ir)
-                net         = exp_p - imp_p
-                # Standing cancels out of the benefit — (no_sol + st) - (imp + st)
-                # + exp — so it is computed from the unit-only figures and does
-                # NOT change when the standing charge is reported below.
-                benefit     = no_sol_unit - imp_p + exp_p
-                total_imp_p      += imp_p
-                total_exp_p      += exp_p
-                # Grid-only counterfactual carries the standing charge: the same
-                # meter, the same daily charge, just no solar behind it. Without
-                # it the column sat ~£0.62/day under the truth while the elec
-                # bill beside it included the charge.
-                total_no_solar_p += no_sol_unit + st_p
-                total_net_p      += net
-                total_benefit_p  += benefit
-                # Whole-house electric, ALWAYS unit + standing so the column
-                # matches its header and the row reads as an identity:
-                #   solar benefit = grid-only - elec bill + export earned
-                # Settled rows carry frozen bill-exact figures; unsettled rows
-                # (Octopus settles ~a day in arrears, so a 7-day window nearly
-                # always holds one) previously contributed unit only.
-                if r.get("elec_unit_cost_gbp") is not None:
-                    total_elec_wh_gbp += (float(r.get("elec_unit_cost_gbp") or 0)
-                                          + float(r.get("elec_standing_gbp") or 0))
-                else:
-                    total_elec_wh_gbp += (imp_p + st_p) / 100.0
-                total_imp_kwh += imp_k
-                total_exp_kwh += exp_k
-                try:
-                    total_gas_kwh += float(r.get("gas_kwh") or 0.0)
-                except (TypeError, ValueError):
-                    pass
-                counted += 1
-            if counted == 0:
-                return aggregate([])   # all rate-less, treat as empty
-            def _g(p):  return round(p / 100.0,           2)
-            def _ga(p): return round(p / 100.0 / counted, 2)
-            return {
-                "days":                counted,
-                "import_total_gbp":    _g(total_imp_p),
-                "export_total_gbp":    _g(total_exp_p),
-                "no_solar_total_gbp":  _g(total_no_solar_p),
-                "net_total_gbp":       _g(total_net_p),
-                "benefit_total_gbp":   _g(total_benefit_p),
-                "elec_whole_house_total_gbp": round(total_elec_wh_gbp, 2),
-                "elec_whole_house_avg_gbp":   round(total_elec_wh_gbp / counted, 2),
-                "import_avg_gbp":      _ga(total_imp_p),
-                "export_avg_gbp":      _ga(total_exp_p),
-                "no_solar_avg_gbp":    _ga(total_no_solar_p),
-                "net_avg_gbp":         _ga(total_net_p),
-                "benefit_avg_gbp":     _ga(total_benefit_p),
-                # kWh over the same counted rows, so a consumer can never
-                # pair this window's money with a different set of days.
-                "import_kwh":          round(total_imp_kwh, 3),
-                "export_kwh":          round(total_exp_kwh, 3),
-                "gas_kwh":             round(total_gas_kwh, 3),
-            }
+            return self._aggregate_days(subset, export_rate_p,
+                                        fallback_import_rate_p, fallback_standing_p)
 
         # Window selectors
         wk_cutoff   = (today - timedelta(days=7)).isoformat()
@@ -768,87 +874,11 @@ class Economics:
 
         fallback_standing_p = self._current_elec_standing_p()
 
-        # Reuse the aggregate maths from the period summary
+        # The same sums as the period summary: one function, so that the two
+        # can never price a day differently.
         def aggregate(subset):
-            if not subset:
-                return {
-                    "days": 0,
-                    "import_total_gbp":   None, "export_total_gbp":   None,
-                    "no_solar_total_gbp": None, "net_total_gbp":      None,
-                    "benefit_total_gbp":  None,
-                    "elec_whole_house_total_gbp": None,
-                    "elec_whole_house_avg_gbp":   None,
-                    "import_avg_gbp":     None, "export_avg_gbp":     None,
-                    "no_solar_avg_gbp":   None, "net_avg_gbp":        None,
-                    "benefit_avg_gbp":    None,
-                }
-            total_imp_p = total_exp_p = 0.0
-            total_no_solar_p = total_net_p = total_benefit_p = 0.0
-            total_elec_wh_gbp = 0.0   # whole-house electric (unit + standing)
-            counted = 0
-            for r in subset:
-                home  = float(r.get("home_kwh",        0) or 0)
-                imp_k = float(r.get("grid_import_kwh", 0) or 0)
-                exp_k = float(r.get("grid_export_kwh", 0) or 0)
-                try:
-                    ir = float(r.get("rate_today_p") or 0)
-                except (TypeError, ValueError):
-                    ir = 0
-                if (ir <= 0 and fallback_import_rate_p is not None
-                        and not self._banded_day_without_a_price(r)):
-                    ir = fallback_import_rate_p
-                if ir <= 0:
-                    continue
-                # Prefer per-record export rate (saved from v5.7 onwards);
-                # older records fall back to the live/current export rate —
-                # matches _period_economics_summary so history isn't re-valued
-                # at today's rate.
-                try:
-                    er = float(r.get("export_rate_p") or 0)
-                except (TypeError, ValueError):
-                    er = 0
-                if er <= 0:
-                    er = export_rate_p
-                # Same basis as _period_economics_summary — see the comments
-                # there for why standing sits in grid-only and in the elec bill
-                # but never in the benefit.
-                st_p = self._row_standing_p(r, fallback_standing_p)
-
-                imp_p       = imp_k * ir
-                exp_p       = exp_k * er
-                no_sol_unit = home  * self._row_grid_only_rate_p(r, ir)
-                net         = exp_p - imp_p
-                benefit     = no_sol_unit - imp_p + exp_p
-                total_imp_p      += imp_p
-                total_exp_p      += exp_p
-                total_no_solar_p += no_sol_unit + st_p
-                total_net_p      += net
-                total_benefit_p  += benefit
-                if r.get("elec_unit_cost_gbp") is not None:
-                    total_elec_wh_gbp += (float(r.get("elec_unit_cost_gbp") or 0)
-                                          + float(r.get("elec_standing_gbp") or 0))
-                else:
-                    total_elec_wh_gbp += (imp_p + st_p) / 100.0
-                counted += 1
-            if counted == 0:
-                return aggregate([])
-            def _g(p):  return round(p / 100.0,           2)
-            def _ga(p): return round(p / 100.0 / counted, 2)
-            return {
-                "days":                counted,
-                "import_total_gbp":    _g(total_imp_p),
-                "export_total_gbp":    _g(total_exp_p),
-                "no_solar_total_gbp":  _g(total_no_solar_p),
-                "net_total_gbp":       _g(total_net_p),
-                "benefit_total_gbp":   _g(total_benefit_p),
-                "elec_whole_house_total_gbp": round(total_elec_wh_gbp, 2),
-                "elec_whole_house_avg_gbp":   round(total_elec_wh_gbp / counted, 2),
-                "import_avg_gbp":      _ga(total_imp_p),
-                "export_avg_gbp":      _ga(total_exp_p),
-                "no_solar_avg_gbp":    _ga(total_no_solar_p),
-                "net_avg_gbp":         _ga(total_net_p),
-                "benefit_avg_gbp":     _ga(total_benefit_p),
-            }
+            return self._aggregate_days(subset, export_rate_p,
+                                        fallback_import_rate_p, fallback_standing_p)
 
         month_names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
                        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
@@ -938,6 +968,11 @@ class Economics:
             if self._banded_day_without_a_price(rec):
                 # No request is spent on a day that could not be settled anyway.
                 self._say_unpriced_day_once(date_str)
+                continue
+            if "gridExport" in (rec.get("energy_unknown") or ()):
+                # Batch H, point 9: the day's export was never read, so its
+                # export income is not known and the day is not frozen as
+                # settled on a place-holder 0 kWh.
                 continue
             waiting.append(date_str)
         asked = getattr(self, "_settle_asked", None)
@@ -1062,11 +1097,19 @@ class Economics:
             shown = f"{day.day} {day:%B}"
         except ValueError:
             shown = date_str
+        # Audit of batch E: this used to end "It settles once the day can be
+        # weighed", which was untrue for a day that can never be weighed from
+        # our own record. It now says what is done and promises nothing.
         self.logger.info(
-            f"[CostSettle] {shown} has no import price of its own: its half-hour "
-            f"record was missing, so its imports could not be weighed by price band. "
-            f"Its bill is left unsettled and shown as unknown, not worked out at one "
-            f"band's price for the whole day. It settles once the day can be weighed.")
+            f"[CostSettle] {shown} has no import price of its own: its imports "
+            f"could not be weighed by price band when the day was recorded. Its "
+            f"import cost is shown as unknown, not worked out at one band's price "
+            f"for the whole day, and its bill is left unsettled. Its export income "
+            f"and standing charge are still counted, in totals marked incomplete. "
+            f"The plugin keeps trying to price the day at each price refresh: from "
+            f"its own half-hour record, then from the prices of the tariff the "
+            f"account was on that day with Octopus's own half-hour readings. If "
+            f"neither can be had, the day stays unknown.")
 
     @staticmethod
     def _settled_cost_fields(rec, import_kwh, gas_kwh, gas_m3, ledger):

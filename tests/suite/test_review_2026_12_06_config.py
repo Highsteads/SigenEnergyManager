@@ -17,6 +17,7 @@ import contextlib
 import dataclasses
 import io
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -701,6 +702,86 @@ class TestTheGapIsRealTimeOnTheClockChangeNights(TK._HH):
             p._log_halfhourly_to_db_impl()
         self.assertEqual(len(TK._hh_rows(self.tmp)), 1)
 
+    # ---- batch H, point 10: the labels of the row that spans the change ----
+
+    @staticmethod
+    def _label(text):
+        return datetime.strptime(text, "%Y-%m-%dT%H:%M:%S")
+
+    def test_clocks_back_the_row_across_the_change_is_not_labelled_backwards(self):
+        # 31 October 2027: 01:45 BST, and half an hour later it is 01:15 GMT.
+        # The row was labelled 01:45 to 01:15: it ended before it began.
+        anchor = _london(2027, 10, 31, 1, 45)
+        p, now, rows = self._row_after(anchor, timedelta(minutes=30))
+        self.assertEqual((now.hour, now.minute, now.fold), (1, 15, 1))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["slot_end"], "2027-10-31T01:15:00")
+        self.assertEqual(rows[0]["slot_start"], "2027-10-31T00:45:00",
+                         "the row must begin before it ends, half an hour before")
+        self.assertAlmostEqual(rows[0]["home_kwh"], 0.9)             # nothing lost
+        self.assertEqual(p.store["hh_anchor_at"], "2027-10-31T01:15:00")
+        self.assertEqual(TK._warnings(self.log), [])
+
+    def _a_night_of_rows(self, first, count, step=timedelta(minutes=30)):
+        """Write `count` rows one `step` apart, the first one ending a step
+        after `first`. Each has 0.9 kWh of house use."""
+        p = TK._hh_plugin(self.tmp, _iso(first))
+        p.store["hh_anchor_epoch"] = first.timestamp()
+        for i in range(1, count + 1):
+            now  = (first.astimezone(timezone.utc) + step * i).astimezone(london_tz())
+            snap = dict(TK.HH_SNAP0)
+            snap["home"] = TK.HH_SNAP0["home"] + 0.9 * i
+            p.daily_energy.lifetime_snapshot.return_value = snap
+            with _ClockAt(now):
+                p._log_halfhourly_to_db_impl()
+        return TK._hh_rows(self.tmp)
+
+    def test_clocks_back_every_row_of_the_night_begins_before_it_ends(self):
+        # As in life the rows are a few seconds over the half hour apart, so no
+        # two have the same start and none merge.
+        step = timedelta(minutes=30, seconds=7)
+        rows = self._a_night_of_rows(_london(2027, 10, 30, 23, 35), 10, step)   # to 03:36 GMT
+        self.assertEqual(len(rows), 10)
+        for row in rows:
+            start, end = self._label(row["slot_start"]), self._label(row["slot_end"])
+            self.assertLess(start, end, f"{row['slot_start']} to {row['slot_end']}")
+            self.assertEqual(end - start, step)
+            self.assertAlmostEqual(row["home_kwh"], 0.9)
+        self.assertAlmostEqual(sum(r["home_kwh"] for r in rows), 9.0)
+        self.assertEqual(rows[-1]["slot_end"], "2027-10-31T03:36:10")
+
+    def test_clocks_back_two_passes_with_the_same_start_still_keep_every_kwh(self):
+        # Written on the quarter hours, the row across the change is labelled
+        # 00:45 to 01:15, the same as the row before the change. They merge, as
+        # the two passes of the repeated hour always have, and nothing is lost.
+        rows = self._a_night_of_rows(_london(2027, 10, 31, 0, 15), 6)     # to 02:15 GMT
+        self.assertEqual(len(rows), 4)                               # two pairs merged
+        for row in rows:
+            self.assertLess(self._label(row["slot_start"]), self._label(row["slot_end"]))
+        self.assertAlmostEqual(sum(r["home_kwh"] for r in rows), 5.4)
+
+    def test_clocks_forward_the_row_across_the_change_reads_back_as_half_an_hour(self):
+        # 28 March 2027: 00:45 GMT, and half an hour later it is 02:15 BST. The
+        # two labels are an hour and a half apart on the clock, and that is right:
+        # read back as London times they are the half hour that really passed.
+        anchor = _london(2027, 3, 28, 0, 45)
+        p, now, rows = self._row_after(anchor, timedelta(minutes=30))
+        self.assertEqual((now.hour, now.minute), (2, 15))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["slot_start"], "2027-03-28T00:45:00")
+        self.assertEqual(rows[0]["slot_end"], "2027-03-28T02:15:00")
+        start = self._label(rows[0]["slot_start"]).replace(tzinfo=london_tz())
+        end   = self._label(rows[0]["slot_end"]).replace(tzinfo=london_tz())
+        self.assertEqual(end.astimezone(timezone.utc) - start.astimezone(timezone.utc),
+                         timedelta(minutes=30))
+
+    def test_clocks_forward_every_row_of_the_night_begins_before_it_ends(self):
+        rows = self._a_night_of_rows(_london(2027, 3, 27, 23, 35), 8)     # to 04:35 BST
+        self.assertEqual(len(rows), 8)
+        for row in rows:
+            self.assertLess(self._label(row["slot_start"]), self._label(row["slot_end"]))
+        self.assertAlmostEqual(sum(r["home_kwh"] for r in rows), 7.2)
+
 
 class TestTheAnchorsMomentSurvivesARestart(TK._RealPlugin):
 
@@ -1090,31 +1171,79 @@ class TestAFailedStatusIsSentAsAFailure(unittest.TestCase):
             self.p.get_dashboard_data()
 
     def test_the_web_server_answers_500_and_keeps_the_detail_to_the_log(self):
+        # Batch H, point 14: the reply says the reason is in the event log, so
+        # it must be logged on the PLUGIN'S logger, the one Indigo gives the
+        # event-log handler. It went to a logger of the module's own
+        # ("Sigenergy") that nothing listens to, and this test asked for that.
         h = _dash_handler(plugin_ref=self.p)
-        with self.assertLogs("Sigenergy", level="WARNING") as logs:
+        with self.assertNoLogs("Sigenergy", level="DEBUG"):
             h.do_GET()
         code, ctype, body, _ = h.sent[0]
         self.assertEqual(code, 500)
         self.assertEqual(ctype, "application/json")
         answer = json.loads(body)
         self.assertTrue(answer["error"])
+        self.assertIn("event log", answer["error"])
         self.assertNotIn("boom", body.decode())
         self.assertNotIn("/Users/", body.decode())
-        said = [r.getMessage() for r in logs.records]
+        said = [str(c.args[0]) for c in self.p.logger.warning.call_args_list]
         self.assertEqual(len(said), 1)
         self.assertIn(self.DETAIL, said[0])
         self.assertIn("/api/status", said[0])
         self.assertTrue(said[0].isascii())
 
     def test_a_fault_that_repeats_is_warned_of_once_not_at_every_poll(self):
-        with self.assertLogs("Sigenergy", level="DEBUG") as logs:
-            for _ in range(4):
-                h = _dash_handler(plugin_ref=self.p)
-                h.do_GET()
-                self.assertEqual(h.sent[0][0], 500)
-        warnings = [r for r in logs.records if r.levelname == "WARNING"]
-        self.assertEqual(len(warnings), 1)
-        self.assertEqual(len(logs.records), 4)      # the rest at debug
+        for _ in range(4):
+            h = _dash_handler(plugin_ref=self.p)
+            h.do_GET()
+            self.assertEqual(h.sent[0][0], 500)
+        self.assertEqual(self.p.logger.warning.call_count, 1)
+        self.assertEqual(self.p.logger.debug.call_count, 3)      # the rest at debug
+
+    def test_the_reason_reaches_a_handler_on_the_plugins_logger(self):
+        """With a real logger in the plugin's place: the line arrives at a
+        handler on it, as it does at Indigo's event-log handler."""
+        seen = []
+
+        class _Keep(logging.Handler):
+            def emit(self, record):
+                seen.append((record.levelname, record.getMessage()))
+        real = logging.Logger("Plugin")              # not registered: nothing else shares it
+        real.addHandler(_Keep())
+        self.p.logger = real
+        _dash_handler(plugin_ref=self.p).do_GET()
+        self.assertEqual([level for level, _ in seen], ["WARNING"])
+        self.assertIn(self.DETAIL, seen[0][1])
+
+    def test_with_no_plugin_to_ask_the_logger_is_still_the_plugins(self):
+        self.assertEqual(web_dashboard._plugin_logger(None).name, "Plugin")
+        self.assertIs(web_dashboard._plugin_logger(self.p), self.p.logger)
+        self.assertEqual(
+            web_dashboard._plugin_logger(types.SimpleNamespace(logger=None)).name, "Plugin")
+
+    def test_a_dashboard_that_refuses_to_start_says_so_where_it_is_read(self):
+        dash = web_dashboard.WebDashboard(self.p, port=0, bind_host="", auth_token="")
+        with self.assertNoLogs("Sigenergy", level="DEBUG"):
+            dash.start()
+        self.assertIsNone(dash._server)
+        said = [str(c.args[0]) for c in self.p.logger.error.call_args_list]
+        self.assertEqual(len(said), 1)
+        self.assertIn("NOT started", said[0])
+
+    def test_a_page_that_could_not_be_read_is_said_when_the_dashboard_starts(self):
+        """It was said when the module was loaded, before the plugin's logger had
+        anywhere to send it."""
+        dash = web_dashboard.WebDashboard(self.p, port=0, bind_host="", auth_token="")
+        with patch.object(web_dashboard, "_PAGE_LOAD_FAULT", "no such file"):
+            dash.start()
+        said = [str(c.args[0]) for c in self.p.logger.warning.call_args_list]
+        self.assertEqual(len(said), 1)
+        self.assertIn("dashboard.html could not be read", said[0])
+        self.assertIn("no such file", said[0])
+        self.p.logger.warning.reset_mock()
+        with patch.object(web_dashboard, "_PAGE_LOAD_FAULT", ""):
+            dash.start()
+        self.p.logger.warning.assert_not_called()
 
     def test_a_good_status_is_still_200(self):
         self.p._tariff_sides_payload = MagicMock(return_value={})
@@ -1595,7 +1724,15 @@ class TestTheFallbackReserveIsTheHouses(unittest.TestCase):
 # ================================================================
 
 class _DripFeed:
-    """A feed that sends one byte at a time, each a long wait apart."""
+    """A feed that sends one byte at a time, each a long wait apart.
+
+    It ends after DRIP_READS bytes (batch H, point 13). It used to drip for
+    ever, so a reader with its deadline taken out never came back and the suite
+    hung, where it should fail: now such a reader gets to the end, far past the
+    deadline, and the test's own limit on the time waited fails it.
+    """
+
+    DRIP_READS = 400           # 2,000 s at 5 s a byte, against a 30 s deadline
 
     def __init__(self, clock, wait_s, body=b"<feed/>"):
         self.clock, self.wait_s, self.body = clock, wait_s, body
@@ -1608,6 +1745,8 @@ class _DripFeed:
         return False
 
     def read1(self, _n=-1):
+        if self.reads >= self.DRIP_READS:
+            return b""
         self.reads += 1
         self.clock[0] += self.wait_s
         return b"x"
@@ -1619,9 +1758,22 @@ class _DripFeed:
 
 
 class _BigFeed(_DripFeed):
+    """A feed four times the size the reader allows, sent as fast as it is
+    asked for. Finite for the same reason: with the size limit taken out the
+    reader used to be fed for ever and the suite hung; now it reads all of it,
+    and the test's count of the reads fails."""
+
+    def __init__(self, clock, wait_s, body=b"<feed/>"):
+        super().__init__(clock, wait_s, body)
+        self.left = 4 * storm_watch.FEED_MAX_BYTES
+
     def read1(self, n=-1):
+        if self.left <= 0:
+            return b""
         self.reads += 1
-        return b"x" * max(1, n)
+        size = min(self.left, max(1, n))
+        self.left -= size
+        return b"x" * size
 
 
 class TestAStormFeedCannotHangTheCheck(unittest.TestCase):
@@ -1656,6 +1808,24 @@ class TestAStormFeedCannotHangTheCheck(unittest.TestCase):
         self.assertIsNone(level)
         self.assertIn("unavailable", reason)
         self.assertLess(feed.reads * 65536, 3 * storm_watch.FEED_MAX_BYTES)
+        self.assertGreater(feed.left, 0, "the reader went on to the end of the feed")
+
+    def test_the_fakes_end_so_a_reader_with_no_limit_fails_and_does_not_hang(self):
+        """The two tests above can only fail fast if their feeds are finite."""
+        big = _BigFeed([0.0], 0.0)
+        total = 0
+        while True:
+            chunk = big.read1(65536)
+            if not chunk:
+                break
+            total += len(chunk)
+        self.assertEqual(total, 4 * storm_watch.FEED_MAX_BYTES)
+        drip = _DripFeed([0.0], 5.0)
+        count = 0
+        while drip.read1(65536):
+            count += 1
+        self.assertEqual(count, _DripFeed.DRIP_READS)
+        self.assertGreater(count * 5.0, 10 * storm_watch.FEED_DEADLINE_S)
 
     def test_an_ordinary_feed_is_read_whole(self):
         import io

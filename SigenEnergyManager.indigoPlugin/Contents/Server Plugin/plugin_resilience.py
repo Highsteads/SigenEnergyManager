@@ -398,14 +398,49 @@ class ResilienceMixin:
                 f"is as it was. It runs again at the next check. The fault was "
                 f"{exc!r}.", level="ERROR")
 
+    # How long a storm check waits for one already running before it gives up:
+    # two feeds, each given up on after storm_watch.FEED_DEADLINE_S (30 s), and
+    # a margin.
+    STORM_CHECK_WAIT_S = 90.0
+
     def _check_storm_watch(self):
+        """One storm check, start to finish, and only one at a time.
+
+        Batch H, point 12. The tick runs this on a worker (_start_storm_watch),
+        whose guard stops a second WORKER and nothing else. A check called
+        directly could run beside the worker (no menu does so today, though this
+        docstring used to say one did), and the two could finish in either
+        order: the slower one then wrote its older answer over the newer one,
+        so a warning just raised could be put back to none. Every check now
+        takes its turn here, whoever calls it: one that finds another running
+        waits for it and then reads the feeds afresh, so the results are always
+        applied in the order the feeds were read. It does not wait for ever: a
+        check still running after STORM_CHECK_WAIT_S is left to finish and this
+        one is not made.
+
+        NEVER call it holding _state_lock: it reads the network, and it would
+        wait here for a worker that is itself waiting for that lock.
+        """
+        gate = self.__dict__.setdefault("_storm_check_gate", threading.Lock())
+        wait_s = _as_float(getattr(self, "STORM_CHECK_WAIT_S", None), 90.0)
+        if not gate.acquire(timeout=max(0.0, wait_s)):
+            log(f"[Storm] Another storm check was still running after "
+                f"{wait_s:.0f} seconds, so this one was not made. The storm level "
+                f"is whatever that check leaves it.", level="WARNING")
+            return
+        try:
+            self._check_storm_watch_once()
+        finally:
+            gate.release()
+
+    def _check_storm_watch_once(self):
         """
         Poll the MeteoAlarm CAP feed for incoming wind/storm risk covering the
         configured site.  Updates self.store['storm_level'] and sends a Pushover
         alert when the level escalates.  Sends an all-clear when it drops to 'none'.
 
-        Reads the feeds with no lock held and merges under _state_lock. The tick
-        runs it on a worker (_start_storm_watch); the menu calls it directly.
+        Reads the feeds with no lock held and merges under _state_lock. Called
+        only by _check_storm_watch, which lets one check run at a time.
         """
         loc_name = self.pluginPrefs.get("siteLocationName") or "your area"
         site_lat = (SITE_LATITUDE if SITE_LATITUDE is not None

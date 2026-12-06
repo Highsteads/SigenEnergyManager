@@ -543,13 +543,28 @@ class VppMixin:
         held  = self.store.get("axle_site_id") or None
         if held and not _axle_account.valid_site_id(held):
             held = None
-        found = _axle_account.newest_live_token(site_id=held)
-        if not found and held and _axle_account.newest_live_token():
+        # The mailbox is walked ONCE and both questions are asked of the same
+        # list (audit of batch E): a mismatch used to walk the whole Mail store a
+        # second time to find out that the other site's link was there.
+        tokens = list(_axle_account.iter_mail_tokens())
+        found  = _axle_account.newest_live_token(iterator=tokens, site_id=held)
+        if not found and held and _axle_account.newest_live_token(iterator=tokens):
+            # The plugin does NOT forget the site by itself. The link comes out of
+            # a mailbox and its claims are read unsigned, so a mail that merely
+            # looks like Axle's would then move this ledger to somebody else's
+            # account: the thing finding 50 closed. A person has to say so, and
+            # the steps below are the ones that work: the plugin writes the site it
+            # holds back to the file when it stops, so the file is changed while
+            # the plugin is stopped. An empty entry is not loaded at the next start.
             self._note_account_problem(
                 "the only live Axle sign-in link in Apple Mail is for a different site "
                 "from the one this ledger has been read for, so it was not used. If "
-                "Axle have moved the account to a new site, remove the axle_site_id "
-                "entry from the plugin's saved state and restart it")
+                "Axle have moved the account to a new site, three steps in this order: "
+                "stop the plugin (disable it), then open accumulators.json in the "
+                "plugin's data folder and change the axle_site_id entry to an empty "
+                "text (\"axle_site_id\": \"\"), then start the plugin again. Changing "
+                "the file while the plugin runs does nothing, because the plugin "
+                "writes the old site back when it stops")
             return
         if not found:
             # Known and permanent unless Axle bring the link back, so it is
@@ -1011,7 +1026,54 @@ class VppMixin:
                     and self.store.get("vpp_state") in (VPP_ANNOUNCED, VPP_PRE_CHARGING)
                     and self.store.get("vpp_event")):
                 event = self.store["vpp_event"]
+            # ...and an event Axle now mark as opted out IS one, even for a window
+            # that is already running (audit of batch E).
+            if event is None and self._stand_down_opted_out_window():
+                return
             self._apply_vpp_event(event)
+
+    def _stand_down_opted_out_window(self):
+        """Stop a RUNNING window that Axle now mark as opted out. Caller holds the lock.
+
+        Returns True when it did. An opted-out event comes back from the client as
+        "no event", and a running window rides an empty answer out to its stored
+        end plus two minutes: right for a blip, wrong here, because Axle do not
+        pay for an event that was opted out of, so every minute more is battery
+        sold for nothing. The client records which event it saw marked, and only
+        for a plain `opted_out: true`; anything else it could not have written
+        (None, an odd value, a window that is not the one running) changes
+        nothing. The hand-back is the one a normal end uses, so the write to Self
+        Consumption is confirmed, retried and kept pending if it does not land,
+        and the floors are settled the same way.
+        """
+        if self.store.get("vpp_state") != VPP_ACTIVE:
+            return False
+        marked = getattr(self.axle, "last_opted_out", None)
+        stored = self.store.get("vpp_event") or {}
+        if not isinstance(marked, tuple) or len(marked) != 2 or not isinstance(stored, dict):
+            return False
+        now = datetime.now(timezone.utc)
+        try:
+            # The same event: its times overlap the window that is running. Axle
+            # can move an event's times, so equality would be too strict.
+            same = (marked[0] < stored["end_time"] and marked[1] > stored["start_time"]
+                    and marked[0] < marked[1])
+            left_min = int(round((stored["end_time"] - now).total_seconds() / 60.0))
+        except (KeyError, TypeError, AttributeError):
+            return False                       # a time that cannot be read is not a match
+        if not same:
+            return False
+        when = ("at its end" if left_min <= 0 else
+                f"{left_min} minute{'s' if left_min != 1 else ''} before its end")
+        vpp_log(f"[VPP] Axle now mark the event that is running "
+                f"({_clock_words(_to_london(stored['start_time']))} to "
+                f"{_clock_words(_to_london(stored['end_time']))}) "
+                f"as opted out, so the export is stopped {when} and the inverter is "
+                f"handed back. Axle do not pay for an event that was opted out of.",
+                level="WARNING")
+        self._end_vpp_export(now, stored)
+        self._update_vpp_device()
+        return True
 
     def _stand_down_unstarted_vpp_window(self, why):
         """Drop an announced or pre-charging window when Axle can no longer be polled.
@@ -1199,7 +1261,7 @@ class VppMixin:
                 f"entering ACTIVE"
             )
             self.store["vpp_event"] = event
-            self.store["vpp_export_start_kwh"] = self.store["grid_export_daily_kwh"]
+            self._anchor_vpp_export()
             # The announced path writes the JSONL header at announcement; this path
             # never announced, so write it here — otherwise the event's snapshot
             # file opens with no announcement record and the post-event analysis
@@ -1240,7 +1302,7 @@ class VppMixin:
             # is already at the cap, when it simply carries the window. See
             # _flux_sale_can_carry.
             if hours_to_start <= 2.0 / 60.0:
-                self.store["vpp_export_start_kwh"]  = self.store["grid_export_daily_kwh"]
+                self._anchor_vpp_export()
                 self.store["vpp_charge_stopped"]    = False
                 self.store["vpp_flux_carries"]      = self._flux_sale_can_carry(
                     self.store.get("vpp_event") or event)
@@ -1538,7 +1600,9 @@ class VppMixin:
                     out.append(v)
             return out
 
-        export_kwh   = _to_float((ended or {}).get("export_kwh", 0.0))
+        # None when the run's export was recorded as not known (batch H, point 9).
+        _raw_export  = (ended or {}).get("export_kwh", 0.0)
+        export_kwh   = None if _raw_export is None else _to_float(_raw_export)
         pv_watts     = _readings("pv_w")
         bat_watts    = _readings("battery_w")
         grid_watts   = _readings("grid_w")
@@ -1657,7 +1721,9 @@ class VppMixin:
                     pass
                 dev.updateStatesOnServer([
                     {"key": "lastVppDate",                 "value": event_date},
-                    {"key": "lastVppExportKwh",            "value": round(export_kwh, 2)},
+                    # A number state: written only when the figure is known.
+                    *([{"key": "lastVppExportKwh",         "value": round(export_kwh, 2)}]
+                      if export_kwh is not None else []),
                     {"key": "lastVppPvKwh",                "value": round(pv_kwh,     2)},
                     {"key": "lastVppMinPvW",               "value": min_pv_w},
                     {"key": "lastVppMaxPvW",               "value": max_pv_w},
@@ -1714,13 +1780,14 @@ class VppMixin:
         # have settled, window_kwh is 0.17 kWh from their number and export_kwh
         # is 0.82 kWh from it (measured 05-Sep-2026).
         rate_per_kwh = _as_float(self.pluginPrefs.get("axleVppRatePerKwh"), 1.00)
-        outside_kwh  = (export_kwh - window_kwh) if window_kwh is not None else None
+        outside_kwh  = ((export_kwh - window_kwh)
+                        if window_kwh is not None and export_kwh is not None else None)
 
         # 5.145.1: figures as a person writes them ("4 kWh", not "4.00 kWh"),
         # the money with the pound sign, and no brackets used as markers.
         sold_str = (f"{_plain_number(window_kwh)} kWh"
                     if window_kwh is not None else "")
-        run_str  = f"{_plain_number(export_kwh)} kWh"
+        run_str  = (f"{_plain_number(export_kwh)} kWh" if export_kwh is not None else "")
         if window_kwh is not None:
             title = f"VPP window done - {sold_str} sold"
             essential = [
@@ -1739,6 +1806,15 @@ class VppMixin:
                     f"window, so it earns the ordinary export rate, not the "
                     f"event rate."
                 )
+        elif export_kwh is None:
+            # Neither figure could be measured (batch H, point 9). Say so; a
+            # "0 kWh exported" here would be believed.
+            title = "VPP window done - amount not known"
+            essential = [
+                "The window ran, but how much was sent out could not be measured "
+                "this time: the inverter's export counter had no reading to "
+                "measure from. Axle's own figure will follow when they settle.",
+            ]
         else:
             # Never present the run total as though it were the settled figure.
             title = f"VPP window done - {run_str} exported"
@@ -1799,9 +1875,12 @@ class VppMixin:
         # Also log the headline to the Indigo Event Log so the user has a
         # single grep-able line for each event.  No JSONL spam, just the
         # one-liner.
-        _paid_str = (f"{window_kwh:.2f} kWh sold in the paid hour "
-                     f"({export_kwh:.2f} kWh over the whole run)"
+        _run_words = ("the whole run's export is not known" if export_kwh is None
+                      else f"{export_kwh:.2f} kWh over the whole run")
+        _paid_str = (f"{window_kwh:.2f} kWh sold in the paid hour ({_run_words})"
                      if window_kwh is not None
+                     else "the amount exported is not known (neither the run nor the "
+                          "paid hour could be measured)" if export_kwh is None
                      else f"{export_kwh:.2f} kWh exported (paid hour not measured)")
         vpp_log(f"[VPP] Summary: {_paid_str}, "
             f"PV {pv_kwh:.2f} kWh ({pv_status}), "
@@ -2057,6 +2136,35 @@ class VppMixin:
             self.store["vpp_cutoff_raised"] = False   # allow verify() to manage cutoff again
             vpp_log(f"[VPP] Discharge cutoff restored to {floor:.0f}% (policy floor)")
 
+    def _anchor_vpp_export(self):
+        """Note the day's export figure as a window starts: what it is measured from.
+
+        Batch H, point 9: None when that figure has had no reading since midnight.
+        Its 0.0 in the store is then a place-holder, and a window anchored on it
+        would be credited with everything exported since midnight the moment the
+        real figure arrived. With no anchor the window's export is reported as
+        not known; what Axle settles is not affected.
+        """
+        anchor = self._day_kwh("grid_export_daily_kwh")
+        self.store["vpp_export_start_kwh"] = anchor
+        if anchor is None:
+            vpp_log("[VPP] The inverter's export counter has had no reading since "
+                    "midnight, so there is nothing to measure this window's export "
+                    "from. The amount exported will be reported as not known. What "
+                    "Axle settles is not affected.", level="WARNING")
+
+    def _vpp_export_so_far(self):
+        """kWh exported since the window's anchor, or None when that is not known:
+        no anchor, or no reading of the day's export figure (batch H, point 9)."""
+        anchor  = self.store.get("vpp_export_start_kwh")
+        current = self._day_kwh("grid_export_daily_kwh")
+        if anchor is None or current is None:
+            return None
+        try:
+            return current - float(anchor)
+        except (TypeError, ValueError):
+            return None
+
     def _end_vpp_export(self, now, event):
         """Stop the self-driven VPP export at window end (+2-min tail).
 
@@ -2065,9 +2173,10 @@ class VppMixin:
         because we never handed control to Axle. Records the wrap-up + summary.
         """
         event = event or {}
-        vpp_export = (self.store["grid_export_daily_kwh"]
-                      - self.store.get("vpp_export_start_kwh", 0.0))
-        self.store["vpp_last_export_kwh"] = round(vpp_export, 2)
+        # None when it is not known (batch H, point 9): see _vpp_export_so_far.
+        vpp_export = self._vpp_export_so_far()
+        self.store["vpp_last_export_kwh"] = (None if vpp_export is None
+                                             else round(vpp_export, 2))
 
         # Hand the inverter back, and CONFIRM it landed. set_self_consumption()
         # returns False when the write was rejected, clamped, or the socket was
@@ -2130,17 +2239,20 @@ class VppMixin:
                 fh.write(_json.dumps({
                     "type":       "event_ended",
                     "logged_at":  now.isoformat(),
-                    "export_kwh": round(vpp_export, 3),
+                    "export_kwh": None if vpp_export is None else round(vpp_export, 3),
                     "carried_by_flux": carried,
                 }) + "\n")
         except Exception:
             pass
 
+        amount = ("an amount that is not known, because the inverter's export counter "
+                  "had no reading to measure it from" if vpp_export is None
+                  else f"~{vpp_export:.2f} kWh")
         if carried:
             vpp_log(f"[VPP] >>> EVENT COMPLETE <<<  the Flux sale exported "
-                f"~{vpp_export:.2f} kWh and runs on.")
+                f"{amount} and runs on.")
         else:
-            vpp_log(f"[VPP] >>> EVENT COMPLETE <<<  self-driven export ~{vpp_export:.2f} kWh. "
+            vpp_log(f"[VPP] >>> EVENT COMPLETE <<<  self-driven export {amount}. "
                 f"Restored to Self Consumption.")
 
         # Post-event summary -> axleVppMonitor states + Pushover (best-effort)
@@ -2580,7 +2692,12 @@ class VppMixin:
                                            window_kwh=window_kwh)
             _vpp_ledger.save_ledger(path, ledger)
             self._vpp_ledger_cache = None
-            vpp_log(f"[VPP] Ledger: recorded {round(float(export_kwh), 2)} kWh for "
+            _figure = ("no export figure of our own"
+                       if export_kwh is None and window_kwh is None
+                       else f"{round(float(window_kwh), 2)} kWh inside the paid hour"
+                       if export_kwh is None
+                       else f"{round(float(export_kwh), 2)} kWh")
+            vpp_log(f"[VPP] Ledger: recorded {_figure} for "
                 f"{_local_time(start, '%d/%m %H:%M')} (our figure - Axle settles later)")
         except Exception as exc:
             vpp_log(f"[VPP] Could not record event in ledger: {exc}", level="WARNING")
@@ -2745,7 +2862,9 @@ class VppMixin:
             {"key": "eventEndTime",      "value": end_str},
             {"key": "preChargeRequired", "value": str(self.store["vpp_pre_charge_soc"])},
             {"key": "estimatedEarnings", "value": str(earnings_est)},
-            {"key": "vppLastExportKwh",  "value": str(round(self.store.get("vpp_last_export_kwh", 0.0), 2))},
+            # Empty, not "0.0", when the last window's export is not known.
+            {"key": "vppLastExportKwh",  "value": ("" if self.store.get("vpp_last_export_kwh") is None
+                                                   else str(round(self.store.get("vpp_last_export_kwh"), 2)))},
             {"key": "lastUpdate",        "value": datetime.now().strftime("%H:%M:%S")},
         ]
 
@@ -2904,7 +3023,7 @@ class VppMixin:
         axle_enabled = self.pluginPrefs.get("axleEnabled", False)
         state        = self.store.get("vpp_state", "idle")
         active       = self.store.get("vpp_active", False)
-        last_export  = self.store.get("vpp_last_export_kwh", 0.0)
+        last_export  = self.store.get("vpp_last_export_kwh")
         had_vpp      = self.store.get("had_vpp_today", False) or active
 
         vpp_log("[VPP] ============ VPP Export Summary ============")
@@ -2914,11 +3033,13 @@ class VppMixin:
         vpp_log(f"[VPP] Event active:        {'YES - Axle in control' if active else 'No'}")
 
         if active:
-            ongoing = (self.store["grid_export_daily_kwh"]
-                       - self.store.get("vpp_export_start_kwh", 0.0))
-            vpp_log(f"[VPP] Export so far:       {ongoing:.2f} kWh  (event in progress)")
+            ongoing = self._vpp_export_so_far()
+            vpp_log("[VPP] Export so far:       "
+                    + ("not known yet" if ongoing is None else f"{ongoing:.2f} kWh")
+                    + "  (event in progress)")
         elif had_vpp:
-            vpp_log(f"[VPP] Last event export:   {last_export:.2f} kWh")
+            vpp_log("[VPP] Last event export:   "
+                    + ("not known" if last_export is None else f"{last_export:.2f} kWh"))
         else:
             vpp_log("[VPP] Last event export:   No VPP event recorded today")
 

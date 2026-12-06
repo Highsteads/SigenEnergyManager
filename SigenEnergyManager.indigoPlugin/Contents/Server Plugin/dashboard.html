@@ -884,10 +884,12 @@ function update(d) {
   // Today summary
   if (d.today_summary) {
     const s = d.today_summary;
-    document.getElementById('sum-pv').textContent   = s.pv_kwh   + ' kWh';
-    document.getElementById('sum-home').textContent = s.home_kwh + ' kWh';
-    document.getElementById('sum-imp').textContent  = s.import_kwh + ' kWh';
-    document.getElementById('sum-exp').textContent  = s.export_kwh + ' kWh';
+    // A figure with no reading since midnight arrives as null: say so, never "null kWh".
+    const dayKwh = v => (v === null || v === undefined) ? 'not known yet' : v + ' kWh';
+    document.getElementById('sum-pv').textContent   = dayKwh(s.pv_kwh);
+    document.getElementById('sum-home').textContent = dayKwh(s.home_kwh);
+    document.getElementById('sum-imp').textContent  = dayKwh(s.import_kwh);
+    document.getElementById('sum-exp').textContent  = dayKwh(s.export_kwh);
     document.getElementById('sum-peak').textContent = s.peak_soc + '%';
     document.getElementById('sum-min').textContent  = s.min_soc + '%';
     // self_suff may be null/non-numeric — coerce so the bar width is a real % and

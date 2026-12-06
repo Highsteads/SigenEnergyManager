@@ -4,14 +4,18 @@
 # Description: The VPP earnings ledger - what Axle has actually settled, held
 #              beside what we observed ourselves, and never merged into one
 #              ambiguous number.
-# Author:      CliveS & Claude Opus 5; 1.4 Claude Opus 5.5; 1.6 Claude Fable 5.2
-# Date:        02-10-2026; 1.4 01-11-2026; 1.5 06-11-2026; 1.6 06-12-2026
-# Version:     1.6 (06-12-2026, deep review: a stored `axle` block that is not an
+# Author:      CliveS & Claude Opus 5; 1.4 Claude Opus 5.5; 1.6 and 1.7 Claude Fable 5.2
+# Date:        02-10-2026; 1.4 01-11-2026; 1.5 06-11-2026; 1.6 and 1.7 06-12-2026
+# Version:     1.7 (06-12-2026, deep review batch H: a run whose export could not
+#              be measured is recorded with no figure, where it was recorded as a
+#              run that exported 0 kWh; with no figure at all the estimate is
+#              empty and its basis is "none")
+# Previous:    1.6 (06-12-2026, deep review: a stored `axle` block that is not an
 #              object is a load error, and a balance that is not an object is
 #              not known; an event Axle mark opted out is neither pending nor
 #              settled; the month to date files a row by its London month and
 #              leaves withdrawals out)
-# Previous:    1.5 (06-11-2026: unidentified_transactions, so a caller can say when
+#              1.5 (06-11-2026: unidentified_transactions, so a caller can say when
 #              the import left rows out for want of a transaction_id)
 #              1.4 (01-11-2026: load_ledger keeps axle.last_new_row_at, which every
 #              reload used to drop, so "when did Axle last send something new"
@@ -507,10 +511,13 @@ def record_local_event(ledger, start_time, end_time, export_kwh,
     if not key_start:
         raise ValueError("record_local_event needs a start time")
 
+    # None means the run's export is NOT KNOWN (the inverter's counter had no
+    # reading to measure it from), and it stays None: it used to become 0.0,
+    # which reads as a run that exported nothing (batch H, point 9).
     try:
-        kwh = float(export_kwh)
+        kwh = float(export_kwh) if export_kwh is not None else None
     except (TypeError, ValueError):
-        kwh = 0.0
+        kwh = None
     try:
         rate = float(rate_per_kwh)
     except (TypeError, ValueError):
@@ -535,15 +542,16 @@ def record_local_event(ledger, start_time, end_time, export_kwh,
     row = {
         "start_time":   key_start,
         "end_time":     key_end,
-        "export_kwh":   round(kwh, 3),
+        "export_kwh":   round(kwh, 3) if kwh is not None else None,
         # None means "not measured", never zero — an event whose snapshots we
         # do not have must not read as an hour that exported nothing.
         "window_kwh":   win,
         "rate_per_kwh": rate,
-        "estimate_gbp": round(basis_kwh * rate, 2),
+        "estimate_gbp": round(basis_kwh * rate, 2) if basis_kwh is not None else None,
         # Say which figure the money was priced off, so the row cannot be
         # misread the way the old one was.
-        "estimate_basis": "window" if win is not None else "run",
+        "estimate_basis": ("window" if win is not None
+                           else "run" if kwh is not None else "none"),
         "driver":       driver or "",
         "log_path":     log_path or "",
     }

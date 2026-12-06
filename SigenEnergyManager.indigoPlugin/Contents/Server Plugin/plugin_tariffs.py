@@ -722,8 +722,9 @@ class TariffsMixin:
         not on the half hour, so a slot beginning at 15:58 straddles the 16:00
         peak boundary and the two parts are worth very different money.
 
-        `slot_start`/`slot_end` are naive LOCAL wall time (`datetime.now()` in
-        _log_halfhourly_to_db_impl), so they are localised, not stamped as UTC.
+        `slot_start`/`slot_end` are naive LONDON wall time (`_london_wall_clock()`
+        in _log_halfhourly_to_db_impl), so _weigh_day_by_own_record reads them
+        back as London times; they are never stamped as UTC.
         """
         if not self._tariff_is_banded(side):
             return None, "not banded"
@@ -738,6 +739,16 @@ class TariffsMixin:
             return None, "bad date"
         if self._day_is_before_agreement(side, date_str):
             return None, "before agreement"
+        return self._weigh_day_by_own_record(side, date_str, spans)
+
+    def _weigh_day_by_own_record(self, side, date_str, spans):
+        """(weighted pence, reason): the plugin's own half-hour record for one day
+        and side, each slot priced across `spans`. The second half of
+        _banded_rate_for_day, by itself so that a past day can be weighed against
+        the prices of the agreement that was in force then (audit of batch E).
+        The refusals are the same: no record, an unreadable row, a slot the
+        prices do not fully cover, nothing flowed."""
+        column  = self._BAND_SIDES[side][1]
         db_path = os.path.join(self.data_dir, "energy_timeseries.db")
         if not os.path.exists(db_path):
             return None, "no series"
@@ -788,6 +799,108 @@ class TariffsMixin:
             return None, "nothing flowed"
         return round(total_p / total_kwh, 4), "weighted"
 
+    def _agreement_rate_for_day(self, date_str, rec):
+        """(pence, basis, how) for a past day's IMPORTS, priced on the agreement
+        that was in force on that day; (None, "", why) when it cannot be done.
+
+        For a day recorded "estimated" with no import price that the ordinary
+        weighing will never clear (audit of batch E, 06-12-2026): the last day on
+        the tariff before this one, which is "before agreement" for ever, and a
+        day whose half-hour record is missing. Such a day stayed unpriced and
+        unsettled, though Octopus knows both what it charged and when the
+        energy was used.
+
+        ASKS OCTOPUS, so the caller holds no lock. In order:
+          1. the prices of the agreement in force that day. One price all day is
+             the answer by itself (basis "agreement");
+          2. several prices: the plugin's own half-hour record weighed against
+             them (basis "agreement");
+          3. no usable record of our own: Octopus's own half-hourly readings for
+             the day, the ones the bill is worked out from, weighed the same way
+             (basis "agreement-metered"). None until all of them have arrived.
+        A day the row says imported nothing is the bands averaged by the hours
+        each ran ("time-average"), as on any other day. Anything else stays
+        unknown: never a part day, never one band for the whole day, never 0.
+        """
+        if not self.octopus or _flux_strategy is None:
+            return None, "", "no Octopus client"
+        try:
+            prices = self.octopus.get_import_prices_for_day(date_str)
+        except Exception as exc:                        # noqa: BLE001
+            self.logger.debug(f"[Economics] agreement prices for {date_str}: {exc!r}")
+            prices = None
+        if not prices:
+            return None, "", "the prices for that day are not known"
+        try:
+            spans = [_flux_strategy.RateSpan(start=a, end=b, p=float(p))
+                     for a, b, p in prices]
+        except (TypeError, ValueError):
+            return None, "", "the prices for that day could not be read"
+        if len({round(span.p, 4) for span in spans}) == 1:
+            return round(spans[0].p, 4), "agreement", "one price"
+
+        try:
+            weighted, reason = self._weigh_day_by_own_record("import", date_str, spans)
+        except Exception as exc:                        # noqa: BLE001
+            self.logger.debug(f"[Economics] agreement weighing {date_str}: {exc!r}")
+            weighted, reason = None, "error"
+        if weighted is not None:
+            return weighted, "agreement", "own record"
+        try:
+            imported = float((rec or {}).get("grid_import_kwh"))
+        except (TypeError, ValueError):
+            imported = None
+        if reason == "nothing flowed" and imported is not None and imported <= 0:
+            bounds = self._day_bounds_utc(date_str)
+            mean   = (self._export_price_over(bounds[0], bounds[1], spans)
+                      if bounds is not None else None)
+            if mean is not None:
+                return round(mean, 4), "time-average", "nothing imported"
+
+        try:
+            readings = self.octopus.get_import_halfhours_for_date(date_str)
+        except Exception as exc:                        # noqa: BLE001
+            self.logger.debug(f"[Economics] metered half hours for {date_str}: {exc!r}")
+            readings = None
+        if not readings:
+            return None, "", "Octopus's half-hour readings for that day are not all in"
+        total_kwh = 0.0
+        total_p   = 0.0
+        for a, b, kwh in readings:
+            if kwh <= 0:
+                continue
+            priced = self._export_price_over(a, b, spans)
+            if priced is None:
+                return None, "", "a half hour falls outside the prices for that day"
+            total_kwh += kwh
+            total_p   += kwh * priced
+        if total_kwh <= 0:
+            bounds = self._day_bounds_utc(date_str)
+            mean   = (self._export_price_over(bounds[0], bounds[1], spans)
+                      if bounds is not None else None)
+            if mean is None:
+                return None, "", "nothing was imported and the day's prices do not cover it"
+            return round(mean, 4), "time-average", "nothing imported"
+        return round(total_p / total_kwh, 4), "agreement-metered", "Octopus readings"
+
+    def _agreement_pricing_due(self, date_str):
+        """True when Octopus may be asked about this day now; marks it asked.
+
+        A day that cannot be priced this way is asked about again only after
+        AGREEMENT_PRICE_RETRY_S, and at most AGREEMENT_PRICE_DAYS_PER_RUN days
+        are asked about in one run: the caller runs at every price refresh, and
+        each day costs up to two requests.
+        """
+        asked = getattr(self, "_agreement_price_asked", None)
+        if asked is None:
+            asked = self._agreement_price_asked = {}
+        now  = time.monotonic()
+        last = asked.get(date_str)
+        if last is not None and now - last < self.AGREEMENT_PRICE_RETRY_S:
+            return False
+        asked[date_str] = now
+        return True
+
     def _reprice_provisional_days(self, max_days=62):
         """Put the published price in place of a provisional one (5.129.2).
 
@@ -807,8 +920,10 @@ class TariffsMixin:
             return 0
         if not isinstance(records, list):
             return 0
-        # 1. WEIGH THE DAYS, with no lock held (the half-hour record is read here).
-        found = []                    # (date, side, rate key, basis key, new rate)
+        # 1. WEIGH THE DAYS, with no lock held (the half-hour record is read here,
+        # and Octopus is asked about a day only it can price).
+        found = []        # (date, side, rate key, basis key, new rate, basis, how)
+        asked = 0
         for rec in records[-max_days:]:
             if not isinstance(rec, dict):
                 continue
@@ -820,10 +935,29 @@ class TariffsMixin:
                     weighted, _why = self._banded_rate_for_day(side, date_str)
                 except Exception as exc:                # noqa: BLE001
                     self.logger.debug(f"[Economics] re-pricing {date_str}: {exc!r}")
-                    continue
+                    weighted = None
+                basis, how = "weighted", "own record"
+                # Audit of batch E: an import day with NO price that our own
+                # weighing cannot clear is priced on the agreement in force that
+                # day. Not a provisional day: that one carries a figure, and
+                # settles on it.
+                if (weighted is None and side == "import"
+                        and rec.get(basis_key) == "estimated"
+                        and asked < self.AGREEMENT_PRICE_DAYS_PER_RUN
+                        and self._agreement_pricing_due(date_str)):
+                    asked += 1
+                    try:
+                        weighted, basis, how = self._agreement_rate_for_day(date_str, rec)
+                    except Exception as exc:            # noqa: BLE001
+                        self.logger.debug(f"[Economics] agreement pricing {date_str}: {exc!r}")
+                        weighted = None
+                    if weighted is None:
+                        self.logger.debug(f"[Economics] {date_str} still has no import "
+                                          f"price: {how}")
                 if weighted is None:
                     continue
-                found.append((date_str, side, rate_key, basis_key, round(float(weighted), 4)))
+                found.append((date_str, side, rate_key, basis_key,
+                              round(float(weighted), 4), basis, how))
         if not found:
             return 0
 
@@ -831,10 +965,10 @@ class TariffsMixin:
         # (review 06-12-2026): a row is changed only if it is still provisional,
         # and the settled money is worked out again from the fresh row, so a day
         # appended or settled since the read above is kept as it is.
-        done = []                     # (date, side, new rate, old rate)
+        done = []           # (date, side, new rate, old rate, basis, how)
 
         def _apply(fresh):
-            for date_str, side, rate_key, basis_key, weighted in found:
+            for date_str, side, rate_key, basis_key, weighted, basis, how in found:
                 for rec in fresh:
                     if not isinstance(rec, dict) or str(rec.get("date") or "") != date_str:
                         continue
@@ -844,9 +978,9 @@ class TariffsMixin:
                     if rec.get(basis_key) == "provisional":
                         rec[f"{rate_key}_provisional"] = old
                     rec[rate_key]  = weighted
-                    rec[basis_key] = "weighted"
+                    rec[basis_key] = basis
                     self._resettle_day_money(rec)
-                    done.append((date_str, side, weighted, old))
+                    done.append((date_str, side, weighted, old, basis, how))
             return len(done)
 
         try:
@@ -854,13 +988,30 @@ class TariffsMixin:
         except Exception as exc:                        # noqa: BLE001
             log(f"[Economics] Could not save the re-priced days: {exc}", level="WARNING")
             return 0
-        for date_str, side, weighted, old in done:
+        for date_str, side, weighted, old, basis, how in done:
             try:
                 shown = datetime.strptime(date_str, "%Y-%m-%d")
                 shown = f"{shown.day} {shown:%B}"
             except ValueError:
                 shown = date_str
-            if old is None:
+            if basis != "weighted":
+                # Priced on the agreement in force that day (audit of batch E).
+                source = {
+                    "one price":        "the single price of the tariff the account was "
+                                        "on that day",
+                    "own record":       "the prices of the tariff the account was on that "
+                                        "day, weighed by the plugin's own half-hour record",
+                    "Octopus readings": "the prices of the tariff the account was on that "
+                                        "day, weighed by Octopus's own half-hour readings",
+                    "nothing imported": "the prices of the tariff the account was on that "
+                                        "day, averaged by the hours each ran, because "
+                                        "nothing was imported",
+                }.get(how, "the prices of the tariff the account was on that day")
+                log(f"[Economics] {shown} now has an {side} price: {float(weighted):.2f}p "
+                    f"a kWh, from {source}. It was recorded with no price because the "
+                    f"day could not be weighed at the time. Its import cost now counts "
+                    f"in the week, month and year totals.")
+            elif old is None:
                 log(f"[Economics] {shown} now has an {side} price: {float(weighted):.2f}p "
                     f"a kWh, weighed from its half-hour record. It was recorded with "
                     f"no price because that record was missing at the time.")

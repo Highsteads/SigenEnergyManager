@@ -631,10 +631,21 @@ class TestFinding53TwoWindowsOnOneDate(unittest.TestCase):
         self.assertIn("2 events", got["note"])
         self.assertIn("2026-08-16T16:00 and 2026-08-16T19:00", got["note"])
 
-    def test_a_window_with_no_figure_of_our_own_cannot_be_chosen_between(self):
+    def test_a_window_with_no_figure_of_our_own_is_never_the_one_chosen(self):
+        """Edited in batch H (audit of batch E). This used to assert that a date
+        with one window of ours and one with no figure was refused whatever the
+        mail said, which left the mail for the window this plugin drove unfiled.
+        The window with no figure is still never chosen, by elimination or
+        otherwise: a mail whose figure fits ours is keyed to ours, and one whose
+        figure fits nothing we hold is refused. The rest is pinned in
+        test_review_2026_12_06_followup.py, point 4."""
         blind = [("2026-08-16T16:00:00+00:00", "2026-08-16T17:00:00+00:00", None),
                  ("2026-08-16T19:00:00+00:00", "2026-08-16T20:00:00+00:00", 3.997)]
-        self.assertIsNone(self._parse(3.87, blind)["payload"])
+        for kwh in (1.25, 2.6, 4.6, 9.0):
+            self.assertIsNone(self._parse(kwh, blind)["payload"], kwh)
+        fits = self._parse(3.87, blind)
+        self.assertEqual(fits["payload"]["transactions"][0]["start_time"],
+                         "2026-08-16T19:00:00+00:00")
 
     def test_one_window_is_keyed_as_it_always_was(self):
         got = self._parse(3.87, ("2026-08-16T19:00:00+00:00", "2026-08-16T20:00:00+00:00"))
@@ -1515,7 +1526,9 @@ class TestFinding63ABandedDayWithNoPriceOfItsOwn(unittest.TestCase):
         self.assertFalse(priced["rate_missing"])
 
     def test_the_week_and_the_year_leave_it_out_and_count_one_day_fewer(self):
-        """Today's price is not that day's price: the day is left out, and "days" says so."""
+        """Today's price is not that day's price: its import cost is left out, and "days"
+        says so. (Batch H keeps the day's export income and standing charge in the
+        totals; test_review_2026_12_06_followup pins that.)"""
         E, _, _ = self._econ([_hist_row(3, home_kwh=20.0),
                               _hist_row(2, home_kwh=20.0, rate_today_p=None,
                                         import_rate_basis="estimated")])
