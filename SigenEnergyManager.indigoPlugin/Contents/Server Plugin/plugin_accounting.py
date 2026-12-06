@@ -1122,9 +1122,14 @@ class AccountingMixin:
                 # it was written at the real boundary, from the live totals, and
                 # may since have been settled or re-priced. This second one was
                 # rebuilt from totals restored after a restart.
-                log(f"Daily history already holds a record for {date_str}; it is kept "
-                    f"and no second one is written (the midnight task ran again "
-                    f"after a restart).", level="WARNING")
+                # Said once for each date (audit of batch B): a midnight task
+                # that fails further on is run again, and repeated this line
+                # every time it came back here.
+                if self.store.get("history_duplicate_warned") != date_str:
+                    self.store["history_duplicate_warned"] = date_str
+                    log(f"Daily history already holds a record for {date_str}; it is kept "
+                        f"and no second one is written (the midnight task ran again "
+                        f"after a restart).", level="WARNING")
             elif records is not None:
                 records.append(record)
                 # Retention: keep every record indefinitely (v5.7).  Each record is
@@ -2050,6 +2055,9 @@ class AccountingMixin:
                 list(self.store.get("happy_hour_book_refused") or [])[-200:],
             "happy_hour_booked_codes":
                 list(self.store.get("happy_hour_booked_codes") or [])[-200:],
+            # Pushovers that did not go and cannot be written again (finding 77).
+            "unsent_pushes":
+                _unsent_pushes.clean(self.store.get("unsent_pushes")),
             "day_shapes_announced":
                 [int(x) for x in (self.store.get("day_shapes_announced") or [])],
             "happy_hour_used":           self.store.get("happy_hour_used") or {},
@@ -2128,6 +2136,8 @@ class AccountingMixin:
                        "happy_hour_booked_codes"):
                 if data.get(_k):
                     self.store[_k] = [str(x) for x in list(data[_k])[-200:]]
+            if data.get("unsent_pushes"):
+                self.store["unsent_pushes"] = _unsent_pushes.clean(data["unsent_pushes"])
             if isinstance(data.get("happy_hour_used"), dict):
                 self.store["happy_hour_used"] = data["happy_hour_used"]
             if isinstance(data.get("day_shapes_announced"), list):

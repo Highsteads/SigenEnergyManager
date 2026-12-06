@@ -132,6 +132,7 @@ class ImportControlMixin:
             self.store["import_active"]              = True
             self.store["cheap_window_import_active"] = True
             self.store["import_target_soc"]          = level
+            _note_export_stopped(self, self.store.get("export_active"))
             self.store["export_active"]              = False
             if level > soc + 0.5:
                 self.store["had_import_today"] = True
@@ -1026,6 +1027,7 @@ class ImportControlMixin:
             power_w = int(_as_float(self.pluginPrefs.get("inverterMaxKw"), 10.0) * 1000)
             if self.modbus and self._force_charge(power_w, cutoff):
                 self.store["import_active"]      = True
+                _note_export_stopped(self, self.store.get("export_active"))
                 self.store["export_active"]      = False  # as START_IMPORT does
                 self.store["import_target_soc"]  = target_soc
                 self.store["import_until"]       = self._import_window_end_utc(now_utc)
@@ -1149,8 +1151,10 @@ class ImportControlMixin:
         self._set_import_cutoff(None)
         self.store["vpp_cutoff_raised"] = False
         self.store["import_active"]     = False
+        was_exporting = bool(self.store.get("export_active"))
         self.store["export_active"]     = False
         self.store["import_until"]      = None
+        _note_export_stopped(self, was_exporting)
         # 3b. 5.141.0: and the three feature flags. Left set, a resume or wake
         #     inside the window found its own flag and never drove again: a free
         #     Happy Hour or the overnight cheap-window charge did not restart, and
@@ -1292,6 +1296,9 @@ class ImportControlMixin:
         wear eats the difference. Flux reads this and stands its peak export down
         for the rest of the day. Persisted to pluginPrefs as a local DATE, so a
         restart mid-afternoon cannot forget it and midnight clears it by itself.
+        Review 06-12-2026 (finding 88): the preferences are written to disk at
+        once. They used to reach it only at a clean stop, so a crash or a forced
+        kill before 4pm forgot the mark and Flux sold the day-rate energy.
         A cheap-window import (and a free Happy Hour, which never comes through
         here) leaves it alone: buying at 14.6p to sell at 27.7p is the trade.
         """
@@ -1308,6 +1315,7 @@ class ImportControlMixin:
         today = _local_today_str()
         if self.pluginPrefs.get("dayRateImportDate", "") != today:
             self.pluginPrefs["dayRateImportDate"] = today
+            _save_prefs_now(self, "Today's day-rate import mark")
             if self._flux_armed():
                 log("[Flux] Bought from the grid at the day rate, so nothing will be "
                     "exported in the 4pm to 7pm peak today. Selling day-rate energy "

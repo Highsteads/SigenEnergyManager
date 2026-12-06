@@ -129,8 +129,9 @@
 #              Claude Fable 5.2 (5.150.19 - deep review batch A: after-midnight import day, unknown forecast, pause hand-back, Flux restart bar, Kraken tariff fallback, settings range checks)
 #              Claude Fable 5.2 (5.150.20 - deep review batch B: tick isolation, history lock, half-hourly anchors)
 #              Claude Fable 5.2 (5.150.21 - deep review batch C: an unknown reading is not zero)
+#              Claude Fable 5.2 (5.150.22 - deep review batch D: messages kept and retried, plain alert text, export-stopped event)
 # Date:        06-12-2026 UK
-# Version:     5.150.21
+# Version:     5.150.22
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of
@@ -407,6 +408,7 @@ from economics     import Economics  # noqa: F401  (used by the methods in plugi
 from economics     import DAILY_HISTORY_LOCK as _DAILY_HISTORY_LOCK    # noqa: F401
 from economics     import update_daily_history as _update_daily_history  # noqa: F401
 import tick_stages as _tick_stages
+import unsent_pushes as _unsent_pushes
 from web_dashboard import (WebDashboard,
                            DASHBOARD_BIND_ALL,  # noqa: F401  (used by the methods in plugin_dashboard.py)
                            DASHBOARD_BIND_LOOPBACK)  # noqa: F401  (used by the methods in plugin_dashboard.py)
@@ -577,6 +579,11 @@ FLUX_OBSERVATION_MISS_LIMIT = 3
 FLUX_ACCOUNT_EVIDENCE_MAX_AGE_S = 6 * 3600
 FLUX_PREEMPT_COOLDOWN_S    = 300
 FLUX_RECLAIM_TICKS         = 3
+# Review 06-12-2026 (audit of batch B): a fault of the supervisor's own is not a
+# pre-emption, so it owes no five-minute stand-down. With none at all, a fault
+# after the claim made Flux claim and hand back on every 10 s tick. Flux now
+# waits this long after a fault before it claims again. Handing back never waits.
+FLUX_FAULT_BACKOFF_S       = 60
 # 5.144.0: an Axle window wholly inside the peak stays with a sale already at the
 # cap. The sale must stay within this fraction of the export limit, and a shortfall
 # has this long to clear before the driver takes the paid window over.
@@ -805,6 +812,10 @@ SAVING_SESSIONS_SOON_HOURS    = 2.0   # how far ahead counts as imminent
 # day"; four times a day costs two small requests each and means a credit posted
 # in the morning shows the same day.
 FREE_HOUR_CHECK_INTERVAL      = 6 * 3600
+# Review 06-12-2026 (finding 77): how often a Pushover that did not go is tried
+# again. Half an hour, so a message held through quiet hours arrives soon after
+# they end, and a Pushover plugin that is off logs two lines an hour, not 360.
+UNSENT_PUSH_RETRY_INTERVAL    = 1800
 FREE_HOUR_NOW_RATE_HOURS      = 3     # the rate in force now may price an hour this recent
 SESSION_HISTORY_DAYS          = 45    # how far back the Energy page lists results
 
@@ -881,6 +892,54 @@ def _fit_pushover_body(essential, optional, tail, cap=PUSHOVER_BODY_CAP):
     if "\n" in kept:
         kept = kept[:kept.rindex("\n")]
     return kept.rstrip() + "\n" + closing
+
+
+PUSHOVER_CUT_CLOSING = "The rest is in the event log."
+
+
+def _cap_pushover_body(text, cap=PUSHOVER_BODY_CAP):
+    """(body, was_cut): a Pushover body that fits the cap, cut at the end of a sentence.
+
+    Review 06-12-2026, finding 22. Pushover drops everything past 1024 characters
+    and says nothing, so a long body lost its end mid-word. A body that fits is
+    returned as it is. A longer one is cut back to the last whole sentence (or
+    line) that fits and ends with a sentence saying where the rest is; the caller
+    writes the full text to the event log so that sentence is true.
+    """
+    text = "" if text is None else str(text)
+    if len(text) <= cap:
+        return text, False
+    room = max(0, cap - len(PUSHOVER_CUT_CLOSING) - 1)
+    kept = text[:room]
+    if kept.endswith((".", "!", "?")) and text[room:room + 1] in (" ", "\n"):
+        cut = len(kept)
+    else:
+        # The end of the last whole sentence, or failing that the last whole line.
+        cut = max([kept.rfind(mark) + 1 for mark in
+                   (". ", ".\n", "! ", "!\n", "? ", "?\n")] + [kept.rfind("\n")])
+    if cut <= 0:
+        cut = kept.rfind(" ")           # no sentence fits: the last whole word
+    if cut <= 0:
+        cut = len(kept)                 # one unbroken run of characters
+    head = kept[:cut].rstrip()
+    return (head + " " + PUSHOVER_CUT_CLOSING if head else PUSHOVER_CUT_CLOSING), True
+
+
+def _remember_ids(existing, new, cap=200):
+    """The ids already remembered with the new ones added at the end, oldest dropped.
+
+    Review 06-12-2026, finding 80. The dedupe lists were kept as sets and trimmed
+    with list(a_set)[-200:], which drops ids in hash order: past the cap a recent
+    id could go and an old one stay, so an upcoming event was announced twice.
+    Order is kept here, so what goes is always what was remembered longest ago.
+    """
+    out, seen = [], set()
+    for item in list(existing or []) + list(new or []):
+        key = str(item)
+        if key not in seen:
+            seen.add(key)
+            out.append(key)
+    return out[-cap:] if cap and cap > 0 else out
 
 
 def _as_float(value, fallback):
@@ -1050,6 +1109,7 @@ def _parse_pv_string_labels(raw, count):
 
 
 ENERGY_VAR_INTERVAL  = 1800  # 30 minutes — write running totals to Indigo variables
+ENERGY_VARS_RETRY_INTERVAL = 60  # a failed variables write is tried again this soon
 
 # Storm-level hierarchy (mirrors storm_watch._LEVELS)
 STORM_LEVELS = ["none", "yellow", "amber", "red"]
@@ -1789,6 +1849,238 @@ def _session_span_words(start_local, end_local):
     return f"from {_clock_words(start_local)} to {_clock_words(end_local)}"
 
 
+def _duration_words(seconds):
+    """83 seconds, 4 minutes, 1 hour and 20 minutes: a length of time as a person
+    says it. "" when the figure is missing or makes no sense."""
+    try:
+        s = float(seconds)
+    except (TypeError, ValueError):
+        return ""
+    if not math.isfinite(s) or s < 0:
+        return ""
+    if s < 120:
+        n = int(round(s))
+        return f"{n} second{'' if n == 1 else 's'}"
+    minutes = int(round(s / 60.0))
+    if minutes < 60:
+        return f"{minutes} minutes"
+    hours, mins = divmod(minutes, 60)
+    text = f"{hours} hour{'' if hours == 1 else 's'}"
+    if mins:
+        text += f" and {mins} minute{'' if mins == 1 else 's'}"
+    return text
+
+
+# The inverter's own words for how it went off-grid, as a person would say them.
+# One it does not know is quoted, so a mode added later shows and is not dropped.
+_OFF_GRID_WORDS = {
+    "Off-grid (auto)":   "the inverter switched over by itself",
+    "Off-grid (manual)": "the inverter was switched over by hand",
+}
+
+
+def _off_grid_words(status):
+    text = "" if status is None else str(status).strip()
+    if not text:
+        return ""
+    return _OFF_GRID_WORDS.get(text, f'the inverter reports "{text}"')
+
+
+def _power_cut_alert_text(kind, when_local, off_grid_status="", outage_seconds=None):
+    """(title, first paragraph) of a power-cut alert.
+
+    Review 06-12-2026, findings 27 and 41. The title was "Power cut" with an em
+    dash and the first line carried a raw date and time to the second, the
+    inverter's own mode name and a duration written "(duration 83s)". The title
+    now carries the answer, the time is said as a person says it, and the
+    length of the cut is in words.
+    """
+    at = _clock_words(when_local)
+    if kind == "lost":
+        how = _off_grid_words(off_grid_status)
+        return ("Power cut: the house is running on the battery",
+                f"The mains power went off at {at}. The house is now running on the "
+                f"Sigenergy battery" + (f", and {how}." if how else "."))
+    lasted = _duration_words(outage_seconds)
+    return ("The mains power is back",
+            f"The mains power came back at {at}"
+            + (f", after a cut of {lasted}." if lasted else "."))
+
+
+def _log_session_once(owner, kind, event_id, message, level="INFO"):
+    """Write one log line about a Saving Session, once for that session. True if written.
+
+    Review 06-12-2026 (findings 76 and 79). A session that is not yet marked as
+    announced (its push did not go, or it is full just now) is looked at again
+    on every poll, and its log line must not be written again each time. Kept in
+    memory only: after a restart the line is said once more, which is harmless.
+    """
+    key  = f"{kind}:{event_id}"
+    said = [str(x) for x in (owner.store.get("saving_sessions_logged") or [])]
+    if key in said:
+        return False
+    owner.store["saving_sessions_logged"] = _remember_ids(said, [key])
+    log(message, level=level)
+    return True
+
+
+def _push_or_keep(owner, key, title, body, priority="0"):
+    """Send one Pushover; if it does not go, keep it to be tried again. True when sent.
+
+    Review 06-12-2026, finding 77. For a message that can be written only once
+    (a booking that has just been made, a credit already marked as told). The
+    sender's own "already told" mark stops a duplicate; this stops the loss. See
+    unsent_pushes.py. A function and not a method, so that every sender uses the
+    same code whatever object it runs on.
+    """
+    if owner._send_pushover(title, body, priority=priority):
+        return True
+    now = time.time()
+    owner.store["unsent_pushes"] = _unsent_pushes.add(
+        owner.store.get("unsent_pushes"), key, title, body, priority, now)
+    # The first retry is a whole interval away, not on the next tick.
+    owner.store["last_unsent_push_try"] = now
+    log(f"[Pushover] \"{title}\" did not go, so it is kept and tried again every "
+        f"half hour for a day.")
+    try:
+        owner._save_accumulators()      # so a restart does not lose it
+    except Exception as exc:                            # noqa: BLE001
+        log(f"[Pushover] The kept message could not be saved ({exc!r}); it is "
+            f"still held in memory.", level="WARNING")
+    return False
+
+
+def _save_prefs_now(owner, what):
+    """Write the plugin's preferences to disk now. True when it was done.
+
+    Review 06-12-2026, findings 81, 88 and 90. A preference changed while the
+    plugin runs reaches disk only at a clean stop, so a crash or a forced kill
+    loses it: the debug and timestamp toggles went back, and the mark that says
+    "bought at the day rate today, so no peak sale" was forgotten, letting Flux
+    sell that energy at 4pm. savePluginPrefs() writes them at once. A failure is
+    one WARNING and never an exception: nothing that calls this may be stopped
+    by it, and the change is still in memory and saved at the next clean stop.
+    """
+    try:
+        owner.savePluginPrefs()
+        return True
+    except Exception as exc:                            # noqa: BLE001
+        log(f"[Prefs] {what} could not be written to disk straight away "
+            f"({exc!r}). It is kept in memory and saved when the plugin next "
+            f"stops cleanly.", level="WARNING")
+        return False
+
+
+def _note_export_stopped(owner, was_exporting):
+    """Fire the exportStopped event when an export that was running has ended.
+
+    Review 06-12-2026, finding 87. exportStarted fires when an overnight export
+    or an Axle VPP export starts, but exportStopped fired on one path only (the
+    manager's "stop export" decision). An Axle window, a flood-prevention export
+    that reached its target, an import or a pause taking over all cleared
+    export_active and said nothing, so a pair of triggers that switch something
+    on at the start and off at the stop left it on. Every path that clears the
+    flag now calls this with the flag's value from BEFORE it was cleared.
+
+    A function and not a method so that it is the same code on every path. An
+    object with no trigger store (a part-built plugin) is passed over: firing a
+    trigger must never get in the way of handing the inverter back.
+    """
+    if not was_exporting:
+        return
+    try:
+        owner._trigger_event("exportStopped")
+    except AttributeError:
+        pass
+
+
+def _vpp_shortfall_alert_text(event, current_soc, current_kwh, required_kwh,
+                              shortfall, is_daytime, flux_armed, now_utc):
+    """(title, body) of the heads-up sent when the battery is short for an Axle window.
+
+    Review 06-12-2026, finding 47. This read "SOC 40% (14.0 kWh) against 18.2 kWh
+    needed" with em-dashes round it, under a title that named a category. The
+    title now says which window, and the body says what each figure is.
+    """
+    start = (event or {}).get("start_time")
+    end   = (event or {}).get("end_time")
+    which, when = "next", "The next Axle window"
+    if (isinstance(start, datetime) and start.tzinfo is not None
+            and _london_tz() is not None):
+        local_start = _to_london(start)
+        local_end   = (_to_london(end)
+                       if isinstance(end, datetime) and end.tzinfo is not None else None)
+        which = _clock_words(local_start)
+        when  = (f"The Axle window {_session_span_words(local_start, local_end)} "
+                 f"{_session_day_words(local_start, now_utc)}")
+    if flux_armed:
+        floor = "what is set aside for the Flux reserve and for later events"
+    elif is_daytime:
+        floor = "its health floor, and the sun refills it afterwards"
+    else:
+        floor = "the dawn reserve, which is kept back to last the night"
+    title = f"The battery is short for the {which} Axle window"
+    body  = (
+        f"{when} needs {_plain_number(required_kwh, 1)} kWh in the battery and it "
+        f"holds {_plain_number(current_kwh, 1)} kWh, which is "
+        f"{_plain_number(current_soc, 0)}% full, so it is short by "
+        f"{_plain_number(shortfall, 1)} kWh.\n\n"
+        f"The window still goes ahead. Export stops when the battery is down to "
+        f"{floor}. Nothing is bought from the grid to make up the difference."
+    )
+    return title, body
+
+
+_STORM_ARTICLE = {"yellow": "a yellow", "amber": "an amber", "red": "a red"}
+
+
+def _storm_alert_text(level, reason, loc_name, now_utc, reserve_pct):
+    """(title, body) of a storm escalation alert, built from the warning records.
+
+    Review 06-12-2026, findings 40 and 41. The body ended with the feeds' own
+    text, joined with " | " and with MeteoAlarm's start time in UTC, and said
+    "wind risk" whatever the hazard was. `reason` may carry the warnings as
+    records (storm_watch.StormReason.warnings); the hazard and the local start
+    time are read from those, and the reason text itself is never quoted. With
+    no records the message simply says less.
+    """
+    records = [w for w in (getattr(reason, "warnings", None) or ())
+               if isinstance(w, dict)]
+    at_level = [w for w in records if w.get("level") == level] or records
+    hazards = []
+    for w in at_level:
+        for word in (w.get("hazards") or ()):
+            if word not in hazards:
+                hazards.append(str(word))
+    starts = [w.get("start") for w in at_level
+              if isinstance(w.get("start"), datetime) and w.get("start").tzinfo is not None]
+    hazard = _join_and(hazards) if hazards else ""
+    what   = (f"{_STORM_ARTICLE.get(level, 'a')} warning for {hazard}" if hazard
+              else f"{_STORM_ARTICLE.get(level, 'a')} weather warning")
+    when = ""
+    # No time zone data means no local time to say: the start is left out, never
+    # shown in UTC as though it were local.
+    if starts and _london_tz() is not None:
+        start = min(starts)
+        local = _to_london(start)
+        day   = _session_day_words(local, now_utc)
+        if start > now_utc:
+            when = f", starting at {_clock_words(local)} {day}"
+        else:
+            when = f", in force since {_clock_words(local)} {day}"
+    risk = {"amber": " Power cuts are possible.",
+            "red":   " Power cuts are likely."}.get(level, "")
+    body = (f"There is {what} in {loc_name}{when}.{risk} The battery is being kept "
+            f"at {reserve_pct:.0f}% or more in case of a power cut, with nothing "
+            f"bought from the grid above that, and export waits until the battery "
+            f"is nearly full.")
+    colour = "RED" if level == "red" else str(level).capitalize()
+    title  = (f"{colour} {hazard} warning" if hazard else f"{colour} weather warning")
+    title += (": power cuts are likely" if level == "red"
+              else f": battery kept at {reserve_pct:.0f}% or more")
+    return title, body
+
+
 POUND = "\u00a3"
 
 
@@ -1800,7 +2092,8 @@ def _ascii_plain(text):
     every message that came through here read "GBP 1.74" while Pushover, Email+
     and the event log all carry the sign itself.
     """
-    for bad, good in (("\u2014", ", "), ("\u2013", " to "), ("\u2019", "'"),
+    for bad, good in ((" \u2014 ", ", "), ("\u2014", ", "),
+                      (" \u2013 ", " to "), ("\u2013", " to "), ("\u2019", "'"),
                       ("\u2018", "'"), ("\u201c", '"'), ("\u201d", '"'),
                       ("\u2026", "..."), ("\u00b0", " degrees")):
         text = text.replace(bad, good)
@@ -2252,6 +2545,8 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
         # Storm watch state
         self.store["last_storm_watch"]    = 0.0    # time.time() of last poll
         self.store["last_energy_var"]     = 0.0    # time.time() of last variable write
+        self.store["energy_vars_due"]      = False  # variables still to be written for this half hour
+        self.store["last_energy_vars_try"] = 0.0    # time.time() of the last variables attempt
         self._energy_var_ids: dict        = {}     # cached variable IDs by name
 
         # Saving Sessions — Phase 1 (notify-only, no dispatch changes)
@@ -2295,6 +2590,10 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
         self.store["happy_hour_booked_codes"]   = []     # slot codes THIS plugin booked (5.112.1)
         self.store["happy_hour_used"]           = {}     # {"day", "spans", "kwh"} for the result note
         self.store["happy_hour_book_warned"]    = ""     # warn-once day for "import is off"
+        # Pushovers that did not go and cannot be written again (unsent_pushes.py).
+        # Persisted (see _save_accumulators_locked).
+        self.store["unsent_pushes"]             = []
+        self.store["last_unsent_push_try"]      = 0.0
 
         # Half-hourly SQLite logging — delta anchors (reset each write)
         self.store["hh_anchor_pv_kwh"]     = None  # cumulative PV at last slot boundary
@@ -3383,9 +3682,20 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
                 self._check_free_hour_credits()
                 self.store["last_free_hour_check"] = now
 
+        # 10d. A Pushover that did not go (quiet hours, the Pushover plugin off)
+        # and cannot be written again is tried again here (review 06-12-2026,
+        # finding 77). Nothing to do, and nothing read, while the list is empty.
+        with stage("unsent Pushover retry", now, "last_unsent_push_try",
+                   UNSENT_PUSH_RETRY_INTERVAL):
+            if (self.store.get("unsent_pushes")
+                    and now - self.store.get("last_unsent_push_try", 0.0)
+                    >= UNSENT_PUSH_RETRY_INTERVAL):
+                self.store["last_unsent_push_try"] = now
+                self._retry_unsent_pushes(now)
+
         # 11. Write energy summary to Indigo variables + SQLite (every 30 min).
         # The half-hourly row has its own guard inside the stage, so a failed
-        # row still lets the variables be written and the stamp be set.
+        # row still lets the stamp be set and the variables (11b) be written.
         with stage("energy summary", now, "last_energy_var", ENERGY_VAR_INTERVAL):
             if now - self.store["last_energy_var"] >= ENERGY_VAR_INTERVAL:
                 with stage("half-hourly record", now):
@@ -3395,8 +3705,24 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
                     # anchors on disk beside a row already written from them.
                     if self._log_halfhourly_to_db() is True:
                         self._save_accumulators()
-                self._write_energy_summary_variables()
+                # Stamped HERE, before the variables are written (audit of batch
+                # B, 06-12-2026). The stamp came after them, so a variables
+                # write that raised left it unset: the stage back-off then ran
+                # this block again a minute later and wrote a one-minute row,
+                # about 29 short rows in each half hour.
                 self.store["last_energy_var"] = now
+                self.store["energy_vars_due"] = True
+        # 11b. The variables, as a stage of their own. A failed write is logged
+        # by the stage guard and tried again a minute later, and no half-hourly
+        # row is written on the way.
+        with stage("energy summary variables", now, "last_energy_vars_try",
+                   ENERGY_VARS_RETRY_INTERVAL):
+            if (self.store.get("energy_vars_due")
+                    and now - self.store.get("last_energy_vars_try", 0.0)
+                    >= ENERGY_VARS_RETRY_INTERVAL):
+                self.store["last_energy_vars_try"] = now
+                self._write_energy_summary_variables()
+                self.store["energy_vars_due"] = False
 
         # 12. Unconfirmed VPP hand-back — re-assert on the 10s tick (v5.64).
         # 5.142.0: a CONTROL stage, so it runs under the lock like the others; it
@@ -3537,6 +3863,7 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
             # Outage ended (we were genuinely off-grid and the grid is now back)
             started = self.store.get("power_cut_started_at")
             duration_str = ""
+            seconds = None      # unknown stays unknown: the alert then says no length
             if started:
                 seconds = (now_utc - started).total_seconds()
                 if seconds < 120:
@@ -3591,7 +3918,8 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
                 log("[PowerCut] Grid restored after outage (export disabled — "
                     "no export lockout needed)", level="WARNING")
                 self._save_accumulators()   # clear the persisted outage marker (export branch saved above)
-            self._send_power_cut_notification("restored", detail=duration_str)
+            self._send_power_cut_notification("restored", detail=duration_str,
+                                              outage_seconds=seconds)
         self.store["grid_status_prev"] = new_grid_status
 
         # Update daily energy accumulators
@@ -3647,39 +3975,55 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
         return now_min >= start_min or now_min < end_min
 
     def _send_pushover(self, title, message, priority="0"):
-        """Send a Pushover notification. Called from the main plugin thread.
+        """Send a Pushover notification. True only when it was handed to Pushover.
 
         Honours the configured sound (pluginPrefs.pushoverSound, default
         'vibrate') and quiet-hours window.  HIGH-priority alerts (priority>=1)
         always send regardless of quiet hours so storm amber/red and VPP
         release failures are never silenced.
+
+        Review 06-12-2026 (findings 22, 40, 76 and 77). Every message is made
+        ASCII here (the pound sign is kept) and a body over Pushover's 1024
+        characters is cut at the end of a sentence, with the full text written
+        to the event log. The return value says whether the message went:
+        False for no user key, quiet hours, a Pushover plugin that is off, or
+        an error, so a caller can keep its "already told" mark for a message
+        that was really sent.
         """
+        title = _ascii_plain("" if title is None else str(title))
+        body, was_cut = _cap_pushover_body(_ascii_plain("" if message is None else str(message)))
         user = self._resolve_pushover_user()
         if not user:
-            return
+            return False
         try:
             priority_int = int(priority)
         except (TypeError, ValueError):
             priority_int = 0
         if priority_int < 1 and self._is_in_quiet_hours():
             log(f"[Pushover] suppressed (quiet hours): {title}")
-            return
+            return False
         sound = self.pluginPrefs.get("pushoverSound", "vibrate") or "vibrate"
         try:
             pushover = indigo.server.getPlugin("io.thechad.indigoplugin.pushover")
             if pushover and pushover.isEnabled():
                 pushover.executeAction("send", props={
                     "msgTitle":    title,
-                    "msgBody":     message,
+                    "msgBody":     body,
                     "msgUser":     user,
                     "msgPriority": str(priority),
                     "msgSound":    sound,
                 })
                 log(f"[Pushover] sent: {title}")
-            else:
-                log("[Pushover] plugin not enabled — alert not sent", level="ERROR")
+                if was_cut:
+                    full = " ".join(_ascii_plain(str(message)).split())
+                    log(f"[Pushover] The message \"{title}\" was too long for one "
+                        f"Pushover and was cut short. In full: {full}")
+                return True
+            log("[Pushover] The Pushover plugin is not running, so the alert "
+                f"\"{title}\" was not sent.", level="ERROR")
         except Exception as exc:
             log(f"[Pushover] send failed: {exc}", level="ERROR")
+        return False
 
 
 

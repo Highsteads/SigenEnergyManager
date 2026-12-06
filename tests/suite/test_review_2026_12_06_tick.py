@@ -8,10 +8,11 @@
 #              stopping at a failed fetch (8), the midnight network calls outside the
 #              state lock (10), the half-hourly record (9, 66, 68, 69), the midnight
 #              append by date (67), the shutdown order (28, 104) and the Flux
-#              supervisor's error and disabled paths (36, 37, 141).
+#              supervisor's error and disabled paths (36, 37, 141). Then the four
+#              points and the lesser ones from the independent audit of that batch.
 # Author:      CliveS & Claude Fable 5.2
 # Date:        06-12-2026
-# Version:     1.0
+# Version:     1.1
 
 import json
 import os
@@ -29,6 +30,7 @@ import test_device_lifecycle as DL         # noqa: E402  (its indigo stand-ins)
 import test_flux_supervisor as FS          # noqa: E402  (its supervisor harness)
 import plugin                              # noqa: E402
 import economics                           # noqa: E402
+import tick_stages                         # noqa: E402
 from london_time import london_tz          # noqa: E402
 
 NOW = 1_800_000_000.0
@@ -420,12 +422,16 @@ class TestShutdownClosesItsOwnLogLast(unittest.TestCase):
         calls = []
 
         def save():
-            calls.append(1)
+            # Still open, and not yet closed, when each save runs. Without this
+            # the test passed on the fault itself: a file closed BEFORE the
+            # hand-back and the last save is also "closed once" at the end.
+            calls.append((plugin._plugin_log_fh is self.fh, self.fh.close.called))
             if len(calls) == 2:
                 raise OSError("disk full")
         p._save_accumulators = save
         with patch.object(plugin, "log"), self.assertRaises(OSError):
             p.shutdown()
+        self.assertEqual(calls, [(True, False), (True, False)])
         self.fh.close.assert_called_once()
         self.assertIsNone(plugin._plugin_log_fh)
 
@@ -457,11 +463,19 @@ class TestWakeStopsADashboardStillHeld(unittest.TestCase):
         p._resolve_dashboard_bind  = lambda: plugin.DASHBOARD_BIND_LOOPBACK
         p._resolve_dashboard_token = lambda: "t"
         made = MagicMock(name="WebDashboard")
-        with patch.object(plugin, "log"), \
+        with patch.object(plugin, "log") as logged, \
                 patch.object(plugin.indigo.PluginBase, "wake_up", create=True), \
                 patch.object(plugin, "WebDashboard", made):
             p.wake_up()
+        # The stop was tried. Without this the test passed on code that never
+        # stopped the old dashboard at all, where nothing could raise.
+        old.stop.assert_called_once()
         made.return_value.start.assert_called_once()
+        self.assertIs(p.web_dashboard, made.return_value)
+        warned = [c.args[0] for c in logged.call_args_list
+                  if c.kwargs.get("level") == "WARNING"]
+        self.assertEqual(len(warned), 1)
+        self.assertIn("already gone", warned[0])
 
 
 # ================================================================
@@ -490,7 +504,14 @@ class TestASupervisorFaultIsNotAPreemption(unittest.TestCase):
                 p.logger.exception.assert_called_once()
                 self.assertEqual(p.store["flux_preempted_at"], 0.0)
                 self.assertEqual(p.store["flux_clear_ticks"], 99)
-                self.assertTrue(p._flux_may_claim())          # free to claim next tick
+                # Audit of batch B: no five-minute stand-down, but a minute's
+                # wait before the next claim (this asserted that Flux could
+                # claim again on the very next tick, which let a fault after
+                # the claim repeat every tick).
+                self.assertFalse(p._flux_may_claim())
+                later = time.time() + plugin.FLUX_FAULT_BACKOFF_S + 1
+                with patch.object(plugin.time, "time", return_value=later):
+                    self.assertTrue(p._flux_may_claim())      # not five minutes
                 self.assertFalse(ex.owns_control)             # and nothing left forced
 
     def test_an_unconfirmed_hand_back_keeps_the_claim(self):
@@ -992,6 +1013,31 @@ class TestMidnightAsksOctopusWithTheLockFree(unittest.TestCase):
 # Finding 26 - the Flux rate store is written under the state lock
 # ================================================================
 
+class _CountingLock:
+    """Wraps a real lock and counts each time it is taken from free, so a test
+    can tell one hold of the lock from several."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.depth = 0
+        self.holds = 0
+
+    def __enter__(self):
+        self.inner.acquire()
+        if self.depth == 0:
+            self.holds += 1
+        self.depth += 1
+        return self
+
+    def __exit__(self, *exc):
+        self.depth -= 1
+        self.inner.release()
+        return False
+
+    def _is_owned(self):
+        return self.inner._is_owned()
+
+
 class _WatchedStore(dict):
     """A store that notes, for each Flux rate key written, whether the state
     lock was held by the writer."""
@@ -1053,11 +1099,28 @@ class TestTheFluxRateStoreIsWrittenUnderTheLock(unittest.TestCase):
         p.store["flux_import_slots"] = ["old import"]
         p.store["flux_export_slots"] = ["old export"]
         p.store.writes.clear()
-        p._refresh_flux_rates()
-        order = [k for k, _ in p.store.writes]
-        i = order.index("flux_import_slots")
-        self.assertEqual(order[i:i + 4], ["flux_import_slots", "flux_export_slots",
-                                          "flux_rates_at", "flux_rates_problem"])
+        lock = _CountingLock(p._state_lock)
+        p._state_lock = lock
+        holds = []
+        real_set = p.store.__class__.__setitem__
+
+        def note(store, key, value):
+            if key in _WatchedStore.KEYS:
+                holds.append((key, lock.holds, lock.depth > 0))
+            real_set(store, key, value)
+        with patch.object(_WatchedStore, "__setitem__", note):
+            p._refresh_flux_rates()
+        i = [k for k, _, _ in holds].index("flux_import_slots")
+        four = holds[i:i + 4]
+        self.assertEqual([k for k, _, _ in four],
+                         ["flux_import_slots", "flux_export_slots",
+                          "flux_rates_at", "flux_rates_problem"])
+        # One hold of the lock for all four. The order alone said nothing: four
+        # writes each under a lock of its own are in the same order, and a
+        # reader can still get in between them.
+        self.assertTrue(all(held for _, _, held in four))
+        self.assertEqual(len({hold for _, hold, _ in four}), 1,
+                         f"the lock was let go between the writes: {four}")
 
     def test_every_failure_path_writes_its_problem_under_the_lock(self):
         no_export = FS._evidence()
@@ -1389,6 +1452,474 @@ class TestTheTickSavesTheAnchorsItJustMoved(_TickBase):
             self.assertIs(moved._log_halfhourly_to_db(), True)
             still = _hh_plugin(_tmpdirs.mkdtemp(), _ago(minutes=30), soc=None)
             self.assertIsNot(still._log_halfhourly_to_db(), True)
+
+
+# ================================================================
+# Audit of batch B, point 1 - every writer of the history holds its lock
+# ================================================================
+
+def _lock_noting_writer(module, held, state_lock=None):
+    """A stand-in for a module's _atomic_write_json that notes whether the
+    history lock (and, if given, a plugin's state lock) is held by the writer,
+    then writes as the real one does."""
+    real = module._atomic_write_json
+
+    def write(path, data, *a, **k):
+        if os.path.basename(path) == "daily_history.json":
+            held.append((economics.DAILY_HISTORY_LOCK._is_owned(),
+                         state_lock._is_owned() if state_lock is not None else None))
+        return real(path, data, *a, **k)
+    return write
+
+
+class TestEveryHistoryWriteHoldsTheHistoryLock(unittest.TestCase):
+    """The lock was pinned for the midnight append only. With it taken out of
+    economics.update_daily_history the suite stayed green, because every other
+    test of the three workers drives them on one thread."""
+
+    def test_the_cost_settle_writes_with_the_lock_held(self):
+        folder = _tmpdirs.mkdtemp()
+        _write_history(folder, [_settle_row(1)])
+        E = economics.Economics(folder, octopus=_Octo(), now_fn=lambda: SETTLE_NOW)
+        held = []
+        with patch.object(economics, "_atomic_write_json",
+                          _lock_noting_writer(economics, held)):
+            E._settle_whole_house_costs()
+        self.assertEqual(held, [(True, None)])
+        self.assertTrue(_read_history(folder)[0]["cost_settled"])
+        self.assertFalse(economics.DAILY_HISTORY_LOCK._is_owned())
+
+    def test_the_re_pricing_writes_with_the_lock_held(self):
+        p = DE._mk(_tmpdirs.mkdtemp())
+        _write_history(p.data_dir, [{"date": "2026-12-03", "grid_export_kwh": 4.0,
+                                     "export_rate_p": 9.0,
+                                     "export_rate_basis": "provisional"}])
+        p._banded_rate_for_day = lambda side, date_str, spans=None: (15.0, "weighted")
+        held = []
+        with patch.object(plugin, "log"), \
+                patch.object(plugin, "_atomic_write_json", _lock_noting_writer(plugin, held)):
+            self.assertEqual(p._reprice_provisional_days(), 1)
+        self.assertEqual(held, [(True, None)])
+        self.assertEqual(_read_history(p.data_dir)[0]["export_rate_p"], 15.0)
+        self.assertFalse(economics.DAILY_HISTORY_LOCK._is_owned())
+
+    def test_the_grid_only_backfill_writes_with_the_lock_held(self):
+        p = DE._mk(_tmpdirs.mkdtemp())
+        _write_history(p.data_dir, [{"date": "2026-12-03", "home_kwh": 20.0}])
+        p._banded_rate_for_day = lambda side, date_str, spans=None: (24.4, "weighted")
+        held = []
+        with patch.object(plugin, "log"), \
+                patch.object(plugin, "_atomic_write_json", _lock_noting_writer(plugin, held)):
+            self.assertEqual(p._backfill_grid_only_rates(), 1)
+        self.assertEqual(held, [(True, None)])
+        self.assertEqual(_read_history(p.data_dir)[0]["grid_only_rate_p"], 24.4)
+
+
+class TestTheMidnightRolloverRunsUnderTheStateLock(unittest.TestCase):
+    """_check_midnight reads the network with the lock free and must then take
+    it for the rollover itself. Nothing pinned the second half."""
+
+    D1, D2 = DE.D1, DE.D2
+
+    def _plugin(self):
+        p = DE._mk(_tmpdirs.mkdtemp(), store={"pv_daily_kwh": 9.0})
+        del p.daily_energy
+        p._log_halfhourly_to_db = MagicMock()
+        return p
+
+    def _run(self, p):
+        with patch.object(plugin, "_local_today_str", return_value=self.D2), \
+                patch.object(plugin, "log"), patch.object(plugin, "vpp_log"):
+            return p._check_midnight()
+
+    def test_the_rollover_itself_is_entered_with_the_lock_held(self):
+        p = self._plugin()
+        entered = []
+        real = p._check_midnight_impl
+
+        def impl(prefetched=None):
+            entered.append(p._state_lock._is_owned())
+            return real(prefetched=prefetched)
+        p._check_midnight_impl = impl
+        self.assertTrue(self._run(p))
+        self.assertEqual(entered, [True])
+        self.assertFalse(p._state_lock._is_owned())
+
+    def test_the_day_is_written_and_the_date_moved_with_the_lock_held(self):
+        p = self._plugin()
+        held, moved = [], []
+
+        class _Store(dict):
+            def __setitem__(store, key, value):
+                if key == "today_date":
+                    moved.append(p._state_lock._is_owned())
+                dict.__setitem__(store, key, value)
+        p.store = _Store(p.store)
+        with patch.object(plugin, "_atomic_write_json",
+                          _lock_noting_writer(plugin, held, p._state_lock)):
+            self.assertTrue(self._run(p))
+        self.assertEqual(held, [(True, True)])            # history lock, state lock
+        self.assertEqual(moved, [True])
+        self.assertEqual(p.store["today_date"], self.D2)
+        self.assertEqual(_read_history(p.data_dir)[-1]["date"], self.D1)
+
+
+# ================================================================
+# Audit of batch B, point 2 - a failed variables write adds no half-hourly rows
+# ================================================================
+
+class TestAFailedVariablesWriteAddsNoRows(_TickBase):
+    """The half-hourly row and the summary variables shared one stamp, which
+    was set last. A variables write that raised left it unset, the guard put
+    the stage back a minute, and each retry wrote another half-hourly row: one
+    a minute, each a minute long, for as long as the write kept failing."""
+
+    def _half_an_hour_of_ticks(self, start=10, end=1800, step=10):
+        for seconds in range(start, end, step):
+            self.p._tick(NOW + seconds)
+
+    def test_no_extra_row_is_written_while_the_variables_fail(self):
+        p = self.p
+        p._write_energy_summary_variables.side_effect = RuntimeError("no variable server")
+        p._tick(NOW)
+        self._half_an_hour_of_ticks()
+        self.assertEqual(p._log_halfhourly_to_db.call_count, 1)
+        self.assertEqual(p.store["last_energy_var"], NOW)
+
+    def test_the_variables_are_tried_again_each_minute_until_they_are_written(self):
+        p = self.p
+        write = p._write_energy_summary_variables
+        write.side_effect = RuntimeError("no variable server")
+        p._tick(NOW)
+        self.assertEqual(write.call_count, 1)
+        p._tick(NOW + 30.0)
+        self.assertEqual(write.call_count, 1)             # not on every tick
+        p._tick(NOW + plugin.ENERGY_VARS_RETRY_INTERVAL)
+        self.assertEqual(write.call_count, 2)             # a minute on, not half an hour
+        write.side_effect = None
+        p._tick(NOW + 2 * plugin.ENERGY_VARS_RETRY_INTERVAL)
+        self.assertEqual(write.call_count, 3)             # written this time
+        self._half_an_hour_of_ticks(start=130)
+        self.assertEqual(write.call_count, 3)             # and then left alone
+        self.assertEqual(p._log_halfhourly_to_db.call_count, 1)
+
+    def test_the_failure_is_logged(self):
+        p = self.p
+        p._write_energy_summary_variables.side_effect = RuntimeError("no variable server")
+        p._tick(NOW)
+        self._half_an_hour_of_ticks(end=300)
+        lines = _errors(p.logger, "energy summary variables")
+        self.assertEqual(len(lines), 1)                   # one traceback, not one a minute
+        self.assertIsNotNone(p.logger.error.call_args.kwargs.get("exc_info"))
+
+    def test_the_next_half_hour_is_an_ordinary_one(self):
+        p = self.p
+        p._write_energy_summary_variables.side_effect = RuntimeError("no variable server")
+        p._tick(NOW)
+        self._half_an_hour_of_ticks()
+        p._write_energy_summary_variables.side_effect = None
+        p._tick(NOW + plugin.ENERGY_VAR_INTERVAL)
+        self.assertEqual(p._log_halfhourly_to_db.call_count, 2)
+        self.assertEqual(p.store["last_energy_var"], NOW + plugin.ENERGY_VAR_INTERVAL)
+        self.assertFalse(p.store["energy_vars_due"])
+
+    def test_a_working_pair_runs_once_each_per_half_hour(self):
+        p = self.p
+        p._tick(NOW)
+        self._half_an_hour_of_ticks()
+        self.assertEqual(p._log_halfhourly_to_db.call_count, 1)
+        self.assertEqual(p._write_energy_summary_variables.call_count, 1)
+
+
+# ================================================================
+# Audit of batch B, point 3 - a stage that mends says so, with the count
+# ================================================================
+
+class _Owner:
+    """The least a TickStages needs of a plugin."""
+
+    class StopThread(Exception):
+        pass
+
+    def __init__(self):
+        self.logger = MagicMock()
+        self.store  = {}
+
+
+def _said(logger, needle):
+    """The logger.info lines that hold `needle`."""
+    return [c.args[0] for c in logger.info.call_args_list if needle in str(c.args[0])]
+
+
+def _plain_sentence(case, line):
+    """What every line written for a person must be."""
+    case.assertTrue(line.rstrip().endswith("."), line)
+    case.assertNotIn("|", line)
+    case.assertNotIn("=", line)
+    case.assertTrue(line.isascii(), line)
+
+
+class TestAStageThatMendsSaysSo(unittest.TestCase):
+
+    def _fail(self, stages, name, now, **kw):
+        with stages.guard(name, now, **kw):
+            raise RuntimeError("broke")
+
+    def _ok(self, stages, name, now, **kw):
+        with stages.guard(name, now, **kw):
+            pass
+
+    def test_the_recovery_line_gives_the_count_of_failures_not_yet_reported(self):
+        owner  = _Owner()
+        stages = tick_stages.TickStages(owner)
+        for second in range(0, 50, 10):                   # five failures, one traceback
+            self._fail(stages, "hand-back retry", NOW + second)
+        self.assertEqual(owner.logger.error.call_count, 1)
+        self._ok(stages, "hand-back retry", NOW + 50)
+        lines = _said(owner.logger, "working again")
+        self.assertEqual(len(lines), 1)
+        self.assertIn("hand-back retry", lines[0])
+        self.assertIn("4 more times", lines[0])
+        _plain_sentence(self, lines[0])
+        self._ok(stages, "hand-back retry", NOW + 60)     # said once only
+        self.assertEqual(len(_said(owner.logger, "working again")), 1)
+
+    def test_one_failure_not_reported_is_said_in_the_singular(self):
+        owner  = _Owner()
+        stages = tick_stages.TickStages(owner)
+        self._fail(stages, "hand-back retry", NOW)
+        self._fail(stages, "hand-back retry", NOW + 10)
+        self._ok(stages, "hand-back retry", NOW + 20)
+        line = _said(owner.logger, "working again")[0]
+        self.assertIn("1 more time after", line)
+        _plain_sentence(self, line)
+
+    def test_a_single_failure_already_reported_needs_no_second_line(self):
+        owner  = _Owner()
+        stages = tick_stages.TickStages(owner)
+        self._fail(stages, "hand-back retry", NOW)        # its traceback said it
+        self._ok(stages, "hand-back retry", NOW + 10)
+        self.assertEqual(_said(owner.logger, "working again"), [])
+
+    def test_a_stage_that_was_only_skipped_has_not_mended(self):
+        owner  = _Owner()
+        stages = tick_stages.TickStages(owner)
+        owner.store["last_thing"] = 0.0
+        self._fail(stages, "thing", NOW, stamp="last_thing", interval=3600)
+        self._fail(stages, "thing", NOW + 60, stamp="last_thing", interval=3600)
+        # The next ticks find the stage not yet due: its body does nothing and
+        # its stamp does not move. That is not a recovery.
+        for second in (70, 80, 90):
+            self._ok(stages, "thing", NOW + second, stamp="last_thing", interval=3600)
+        self.assertEqual(_said(owner.logger, "working again"), [])
+        with stages.guard("thing", NOW + 120, stamp="last_thing", interval=3600):
+            owner.store["last_thing"] = NOW + 120         # it ran, and wrote its stamp
+        self.assertEqual(len(_said(owner.logger, "working again")), 1)
+
+    def test_there_is_still_one_traceback_in_ten_minutes_after_a_recovery(self):
+        owner  = _Owner()
+        stages = tick_stages.TickStages(owner)
+        self._fail(stages, "hand-back retry", NOW)
+        self._fail(stages, "hand-back retry", NOW + 10)
+        self._ok(stages, "hand-back retry", NOW + 20)
+        for second in range(30, 600, 10):                 # it breaks again straight away
+            self._fail(stages, "hand-back retry", NOW + second)
+        self.assertEqual(owner.logger.error.call_count, 1)
+        self._fail(stages, "hand-back retry", NOW + 600)
+        self.assertEqual(owner.logger.error.call_count, 2)
+        self.assertIn("57 more times", owner.logger.error.call_args.args[0])
+
+    def test_a_recovery_line_that_cannot_be_written_does_not_fail_the_stage(self):
+        owner  = _Owner()
+        stages = tick_stages.TickStages(owner)
+        self._fail(stages, "hand-back retry", NOW)
+        self._fail(stages, "hand-back retry", NOW + 10)
+        owner.logger.info.side_effect = RuntimeError("log file gone")
+        self._ok(stages, "hand-back retry", NOW + 20)     # must not raise
+
+
+class TestATickStageThatMendsSaysSo(_TickBase):
+
+    def test_the_tick_writes_the_recovery_line(self):
+        p = self.p
+        p._refresh_forecast.side_effect = RuntimeError("bad forecast")
+        for minute in range(5):                           # five failures, a minute apart
+            p._tick(NOW + 60.0 * minute)
+        self.assertEqual(len(_errors(p.logger, "solar forecast")), 1)
+        p._refresh_forecast.side_effect = None
+        for second in (250.0, 270.0):                     # not due yet: no claim of recovery
+            p._tick(NOW + second)
+        self.assertEqual(_said(p.logger, "working again"), [])
+        p._tick(NOW + 300.0)
+        lines = _said(p.logger, "working again")
+        self.assertEqual(len(lines), 1)
+        self.assertIn("solar forecast", lines[0])
+        self.assertIn("4 more times", lines[0])
+        p._tick(NOW + 310.0)
+        self.assertEqual(len(_said(p.logger, "working again")), 1)
+
+
+# ================================================================
+# Audit of batch B, point 4 - a minute's wait after a fault, for claiming only
+# ================================================================
+
+class TestAFaultWaitsAMinuteBeforeTheNextClaim(unittest.TestCase):
+
+    def _plugin(self, owns=False, release_ok=True):
+        ex = FS._FakeExecutor(owns=owns)
+        ex.release_ok = release_ok
+        p = FS._mk_plugin(FS._flux_prefs(), executor=ex)
+        p._flux_baseline = MagicMock(return_value={})
+        p._policy_discharge_floor_pct = lambda dispatch_event=None: 15.0
+        p._flux_supervisor_step = MagicMock(side_effect=RuntimeError("boom"))
+        return p, ex
+
+    def _at(self, when):
+        return patch.object(plugin.time, "time", return_value=when)
+
+    def test_no_claim_for_a_minute_and_then_a_claim(self):
+        p, ex = self._plugin()
+        with self._at(NOW), patch.object(plugin, "log"):
+            self.assertTrue(p._flux_may_claim())
+            p._flux_supervisor_tick()
+            self.assertFalse(p._flux_may_claim())
+        with self._at(NOW + plugin.FLUX_FAULT_BACKOFF_S - 1):
+            self.assertFalse(p._flux_may_claim())
+        with self._at(NOW + plugin.FLUX_FAULT_BACKOFF_S):
+            self.assertTrue(p._flux_may_claim())
+        self.assertLess(plugin.FLUX_FAULT_BACKOFF_S, plugin.FLUX_PREEMPT_COOLDOWN_S)
+
+    def test_it_is_not_a_pre_emption(self):
+        p, ex = self._plugin(owns=True)
+        with self._at(NOW), patch.object(plugin, "log"):
+            p._flux_supervisor_tick()
+        self.assertEqual(p.store["flux_preempted_at"], 0.0)
+        self.assertEqual(p.store["flux_clear_ticks"], 99)
+        self.assertFalse(any(c["supervisor_owns"] for c in ex.calls))
+
+    def test_the_hand_back_is_tried_on_every_tick_of_the_wait(self):
+        p, ex = self._plugin(owns=True, release_ok=False)
+        with patch.object(plugin, "log"):
+            for second in (0, 10, 20):
+                with self._at(NOW + second):
+                    p._flux_supervisor_tick()
+            self.assertEqual(len([c for c in ex.calls if c["target"] is None]), 3)
+            self.assertTrue(ex.owns_control)              # not confirmed: the claim is kept
+            ex.release_ok = True
+            with self._at(NOW + 30):                      # still inside the minute
+                self.assertGreater(p._flux_fault_backoff_left(), 0.0)
+                p._flux_supervisor_tick()
+        self.assertFalse(ex.owns_control)                 # handed back, not waited for
+
+    def test_a_working_step_by_the_owner_is_not_held_up_by_the_wait(self):
+        p, ex = self._plugin(owns=True, release_ok=False)
+        with self._at(NOW), patch.object(plugin, "log"):
+            p._flux_supervisor_tick()                     # fault; the claim is kept
+        p._flux_supervisor_step = MagicMock()
+        with self._at(NOW + 10), patch.object(plugin, "log"):
+            p._flux_supervisor_tick()
+        p._flux_supervisor_step.assert_called_once()      # the step still runs each tick
+
+    def test_a_stamp_from_the_future_or_a_damaged_one_never_blocks(self):
+        p, ex = self._plugin()
+        for stamp in (NOW + 3600.0, "not a time", None, 0.0, -5.0):
+            with self.subTest(stamp=stamp), self._at(NOW):
+                p.store["flux_fault_at"] = stamp
+                self.assertEqual(p._flux_fault_backoff_left(), 0.0)
+                self.assertTrue(p._flux_may_claim())
+
+    def test_a_plugin_with_no_stamp_at_all_can_claim(self):
+        p, ex = self._plugin()
+        p.store.pop("flux_fault_at", None)
+        self.assertTrue(p._flux_may_claim())
+
+
+# ================================================================
+# Audit of batch B, lesser points
+# ================================================================
+
+class TestTheSupervisorsOwnErrorLineIsLimited(unittest.TestCase):
+    """The supervisor catches its own faults and logged a traceback for each:
+    one every tick, which is one every ten seconds, for as long as it lasted."""
+
+    def _plugin(self, enabled=True):
+        ex = FS._FakeExecutor(owns=False)
+        p = FS._mk_plugin(FS._flux_prefs(fluxEnabled=enabled), executor=ex)
+        p._flux_baseline = MagicMock(return_value={})
+        p._policy_discharge_floor_pct = lambda dispatch_event=None: 15.0
+        if enabled:
+            p._flux_supervisor_step = MagicMock(side_effect=RuntimeError("boom"))
+        else:
+            p._flux_recover_while_disabled = MagicMock(side_effect=RuntimeError("boom"))
+        return p
+
+    def _ticks(self, p, seconds):
+        with patch.object(plugin, "log"):
+            for second in seconds:
+                with patch.object(plugin.time, "time", return_value=NOW + second):
+                    p._flux_supervisor_tick()
+
+    def test_the_first_fault_is_logged_and_the_repeats_are_counted(self):
+        for enabled, words in ((True, "Supervisor raised"),
+                               (False, "Recovery while switched off raised")):
+            with self.subTest(enabled=enabled):
+                p = self._plugin(enabled)
+                self._ticks(p, range(0, 600, 10))         # sixty faults in ten minutes
+                self.assertEqual(p.logger.exception.call_count, 1)
+                first = p.logger.exception.call_args.args[0]
+                self.assertIn(words, first)
+                self.assertNotIn("more time", first)
+                self._ticks(p, [600])
+                self.assertEqual(p.logger.exception.call_count, 2)
+                second = p.logger.exception.call_args.args[0]
+                self.assertIn(words, second)
+                self.assertIn("59 more times", second)
+                _plain_sentence(self, second)
+
+    def test_a_supervisor_that_mends_says_so(self):
+        for enabled, who in ((True, "The supervisor"),
+                             (False, "Recovery while switched off")):
+            with self.subTest(enabled=enabled):
+                p = self._plugin(enabled)
+                self._ticks(p, (0, 10, 20))
+                if enabled:
+                    p._flux_supervisor_step = MagicMock()
+                else:
+                    p._flux_recover_while_disabled = MagicMock()
+                self._ticks(p, (30, 40))
+                lines = _said(p.logger, "working again")
+                self.assertEqual(len(lines), 1)
+                self.assertTrue(lines[0].startswith(f"[Flux] {who} is working again."))
+                self.assertIn("2 more times", lines[0])
+                _plain_sentence(self, lines[0])
+
+    def test_a_clean_supervisor_says_nothing(self):
+        p = self._plugin()
+        p._flux_supervisor_step = MagicMock()
+        self._ticks(p, (0, 10, 20))
+        p.logger.exception.assert_not_called()
+        self.assertEqual(_said(p.logger, "working again"), [])
+
+
+class TestTheDuplicateDayWarningIsSaidOnce(unittest.TestCase):
+
+    def _warned(self, logged, date_str):
+        return [c for c in logged.call_args_list
+                if f"already holds a record for {date_str}" in c.args[0]]
+
+    def test_a_date_met_again_and_again_is_warned_about_once(self):
+        p = DE._mk(_tmpdirs.mkdtemp())
+        with patch.object(plugin, "log") as logged:
+            p._write_daily_history("2026-12-04")
+            for _again in range(4):
+                p._write_daily_history("2026-12-04")
+            self.assertEqual(len(self._warned(logged, "2026-12-04")), 1)
+            # A different day met twice is its own warning.
+            p._write_daily_history("2026-12-05")
+            p._write_daily_history("2026-12-05")
+            self.assertEqual(len(self._warned(logged, "2026-12-05")), 1)
+        self.assertEqual([r["date"] for r in _read_history(p.data_dir)],
+                         ["2026-12-04", "2026-12-05"])
 
 
 if __name__ == "__main__":

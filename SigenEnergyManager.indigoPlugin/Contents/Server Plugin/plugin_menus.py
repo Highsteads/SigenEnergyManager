@@ -79,6 +79,35 @@ class MenusActionsMixin:
     # Indigo Action Callbacks
     # ================================================================
 
+    # The three store keys _flux_preempt writes. A force action that then fails
+    # puts them back (review 06-12-2026, finding 127).
+    _FLUX_PREEMPT_KEYS = ("flux_manual_preempt", "flux_manual_preempt_at",
+                          "flux_preempted_at")
+
+    def _flux_preempt_before(self):
+        """What the Flux stand-down keys hold now, for _manual_force_failed."""
+        return {key: self.store.get(key) for key in self._FLUX_PREEMPT_KEYS}
+
+    def _manual_force_failed(self, what, before):
+        """A manual force action that did not take: say so, and let Flux back in.
+
+        Review 06-12-2026, finding 127. The action stood Flux down BEFORE its
+        write (it must: see _flux_preempt) and, when the write then failed, said
+        nothing and left Flux out for the five-minute stand-down with nothing in
+        its place. The stand-down is put back as it was. Flux still waits its
+        usual few clear ticks before it claims, and the manager has the inverter
+        meanwhile, as it would have had anyway.
+        """
+        for key, value in before.items():
+            if value is None:
+                self.store.pop(key, None)
+            else:
+                self.store[key] = value
+        why = ("the inverter refused the command or did not answer"
+               if self.modbus else "the plugin has no connection to the inverter")
+        log(f"[Action] {what} did not take effect: {why}. Nothing was changed, and "
+            f"the Flux controller is not held back by it.", level="WARNING")
+
     def actionForceGridImport(self, action):
         """Action: Force immediate grid import. Clamps to the bounds the ConfigUI
         labels promise (power 0..inverterMaxKw, target SOC 10..100%)."""
@@ -100,6 +129,7 @@ class MenusActionsMixin:
             # after. See _flux_preempt: discovering the manual action on the next
             # supervisor pass would mean reading back registers this action had
             # just set and "correcting" them.
+            flux_before = self._flux_preempt_before()
             self._flux_preempt("a Force Grid Import action")
             props      = action.props
             inv_max_kw = _as_float(self.pluginPrefs.get("inverterMaxKw"), 10.0)
@@ -108,10 +138,14 @@ class MenusActionsMixin:
             log(f"[Action] Force grid import: {power_kw:.1f}kW to {target_soc:.0f}% SOC")
             cutoff = min(target_soc + 3.0, 100.0)
             if self.modbus and self._force_charge(int(power_kw * 1000), cutoff):
+                was_exporting = bool(self.store.get("export_active"))
                 self.store["import_active"]     = True
                 self.store["import_target_soc"] = target_soc
                 self.store["export_active"]     = False
                 self._set_import_cutoff(cutoff)
+                _note_export_stopped(self, was_exporting)
+            else:
+                self._manual_force_failed("Force Grid Import", flux_before)
 
     def actionForceExport(self, action):
         """Action: Force immediate grid export at the DNO cap (test).
@@ -123,6 +157,7 @@ class MenusActionsMixin:
         limits how hard the battery can discharge (grid export then = headroom minus
         house load). The field used to be ignored entirely (always inverter max)."""
         with self._state_lock:
+            flux_before = self._flux_preempt_before()
             self._flux_preempt("a Force Grid Export action")
             inv_max_kw  = _as_float(self.pluginPrefs.get("inverterMaxKw"), 10.0)
             power_kw    = min(max(0.0, _as_float(action.props.get("powerKw"), inv_max_kw)),
@@ -135,6 +170,8 @@ class MenusActionsMixin:
                     self._restore_import_cutoff()          # v5.100.0
                 self.store["export_active"]  = True
                 self.store["import_active"]  = False
+            else:
+                self._manual_force_failed("Force Grid Export", flux_before)
 
     def actionForceDaytimeExport(self, action):
         """Action: Force PV-first grid export (mode 0x05) for hardware validation.
@@ -147,12 +184,15 @@ class MenusActionsMixin:
         (or the manager's next tick) — pause the manager first to hold it.
         """
         with self._state_lock:
+            flux_before = self._flux_preempt_before()
             self._flux_preempt("a Force Daytime Export action")
             inv_max_w = int(_as_float(self.pluginPrefs.get("inverterMaxKw"), 10.0) * 1000)
             log("[Action] Force daytime export: mode 0x05 (Discharge PV First) — test")
             if self.modbus and self.modbus.daytime_export(inv_max_w):
                 self.store["export_active"] = True
                 self.store["import_active"] = False
+            else:
+                self._manual_force_failed("Force Daytime Export", flux_before)
 
     def actionSetSelfConsumption(self, action):
         """Action: Return to self-consumption mode."""
@@ -160,11 +200,26 @@ class MenusActionsMixin:
             self._flux_preempt("a Set Self-Consumption action")
             log("[Action] Set self-consumption mode")
             if self.modbus:
-                self.modbus.set_self_consumption()
+                # The answer is read (review 06-12-2026, finding 78). It was thrown
+                # away and the flags cleared whatever it was, so a write that failed
+                # left a forced import or export running with nothing at action
+                # level to say so. The flags are still cleared, which is what lets
+                # the per-tick hand-back retry and the verify pass put it right.
+                confirmed = bool(self.modbus.set_self_consumption())
                 if self.store.get("import_active"):
                     self._restore_import_cutoff()          # v5.100.0
+                was_exporting = bool(self.store.get("export_active"))
                 self.store["import_active"] = False
                 self.store["export_active"] = False
+                if not confirmed:
+                    self.store["vpp_handback_pending"] = True
+                    log("[Action] Set Self-Consumption was not confirmed by the "
+                        "inverter, so it may still be in the mode it was in. It is "
+                        "asked again on every tick until it answers.", level="WARNING")
+                _note_export_stopped(self, was_exporting)
+            else:
+                log("[Action] Set Self-Consumption was not sent: the plugin has no "
+                    "connection to the inverter.", level="WARNING")
 
     def actionReturnToLocalEms(self, action):
         """Action: Disable Remote EMS and return to local inverter control."""
@@ -174,11 +229,21 @@ class MenusActionsMixin:
             self._flux_preempt("a Return to Local EMS action")
             log("[Action] Return to local EMS control")
             if self.modbus:
-                self.modbus.return_to_local()
+                confirmed = bool(self.modbus.return_to_local())   # finding 78
                 if self.store.get("import_active"):
                     self._restore_import_cutoff()          # v5.100.0
+                was_exporting = bool(self.store.get("export_active"))
                 self.store["import_active"] = False
                 self.store["export_active"] = False
+                if not confirmed:
+                    log("[Action] Return to Local EMS was not confirmed by the "
+                        "inverter, so remote control may still be switched on. Run "
+                        "the action again once the inverter is answering.",
+                        level="WARNING")
+                _note_export_stopped(self, was_exporting)
+            else:
+                log("[Action] Return to Local EMS was not sent: the plugin has no "
+                    "connection to the inverter.", level="WARNING")
 
     def actionPauseManager(self, action):
         """Action: Pause battery manager (hands the inverter back to
@@ -648,6 +713,7 @@ class MenusActionsMixin:
         """Menu: Toggle debug logging on/off."""
         self.debug = not self.debug
         self.pluginPrefs["showDebugInfo"] = self.debug
+        _save_prefs_now(self, "The debug logging setting")   # findings 81 and 90
         state = "ENABLED" if self.debug else "disabled"
         log(f"[Menu] Debug logging {state}")
         return True
@@ -808,6 +874,7 @@ class MenusActionsMixin:
     def menuToggleTimestamps(self, valuesDict=None, typeId=None):
         self.timestamp_enabled = not self.timestamp_enabled
         self.pluginPrefs["timestampEnabled"] = self.timestamp_enabled
+        _save_prefs_now(self, "The log timestamp setting")   # findings 81 and 90
         if self._ts_filter:
             self._ts_filter.enabled = self.timestamp_enabled
         state = "ON" if self.timestamp_enabled else "OFF"

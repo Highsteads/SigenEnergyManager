@@ -16,7 +16,7 @@
     <Event id="exportStopped">
         <Name>Grid Export Stopped</Name>
         <TriggerLabel>Battery export to grid stopped</TriggerLabel>
-        <Description>Fires when grid export stops and the inverter returns to self-consumption mode.</Description>
+        <Description>Fires when an export that fired Grid Export Started ends, whatever ended it: it reached its target, the Axle VPP window finished, or a grid import or a manual action took its place.</Description>
     </Event>
 
     <Event id="vppAnnounced">

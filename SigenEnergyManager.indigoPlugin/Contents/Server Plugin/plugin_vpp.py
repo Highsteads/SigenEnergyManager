@@ -1879,19 +1879,12 @@ class VppMixin:
         to describe the shortfall must never stop the window being driven.
         """
         try:
-            window = self._vpp_event_str() or "the next window"
-            floor = ("health floor (daytime — solar will recharge)" if is_daytime
-                     else "dawn reserve (night event)")
-            if self._flux_armed():
-                floor = "Flux reserve and later event allocations"
-            body = (
-                f"Battery short for the {window} VPP window.\n\n"
-                f"SOC {current_soc:.0f}% ({current_kwh:.1f} kWh) against "
-                f"{required_kwh:.1f} kWh needed — short by {shortfall:.1f} kWh.\n\n"
-                f"The window will still be driven; export simply stops when the "
-                f"battery reaches its {floor}. No grid import is used to cover it."
-            )
-            self._send_pushover("Sigen VPP — battery low for event", body, priority="0")
+            # Review 06-12-2026 (finding 47): whole sentences, no em-dashes and
+            # no "SOC"; the title says which window, the body what short means.
+            title, body = _vpp_shortfall_alert_text(
+                event, current_soc, current_kwh, required_kwh, shortfall,
+                is_daytime, self._flux_armed(), datetime.now(timezone.utc))
+            self._send_pushover(title, body, priority="0")
         except Exception as exc:
             vpp_log(f"[VPP] shortfall alert failed: {exc}", level="ERROR")
 
@@ -2032,6 +2025,7 @@ class VppMixin:
         if not carried:
             self._restore_discharge_cutoff()
 
+        was_exporting = bool(self.store.get("export_active"))
         self.store["export_active"]        = False
         self.store["vpp_active"]           = False
         self.store["vpp_export_submode"]   = None
@@ -2043,6 +2037,9 @@ class VppMixin:
         if released and not carried:
             self._flux_window_ended()
         self._trigger_event("vppEnded")
+        # The export this window started has stopped too (finding 87). A window
+        # the Flux sale carried started no export of its own, so it stops none.
+        _note_export_stopped(self, was_exporting)
 
         # Wrap-up record in the per-event JSONL file (best-effort)
         try:
@@ -2182,11 +2179,13 @@ class VppMixin:
                 self._restore_discharge_cutoff()
             except Exception as exc:
                 vpp_log(f"[VPP] Restart cleanup failed: {exc}", level="WARNING")
+            was_exporting = bool(self.store.get("export_active"))
             self.store["vpp_event"]         = None
             self.store["vpp_active"]        = False
             self.store["export_active"]     = False
             self.store["vpp_cutoff_raised"] = False
             self._vpp_transition(VPP_IDLE)   # re-persists, clearing the window
+            _note_export_stopped(self, was_exporting)
             return
 
         # decision == "resume" — the window is still open. Restore the state

@@ -5,7 +5,7 @@
 #              stage that raises cannot stop the stages after it. Indigo-free.
 # Author:      CliveS & Claude Fable 5.2
 # Date:        06-12-2026
-# Version:     1.0
+# Version:     1.1
 #
 # WHY THIS MODULE EXISTS (review 06-12-2026, findings 1, 25, 92, 93 and 136)
 # ---------------------------------------------------------------------------
@@ -32,6 +32,18 @@
 #
 # Nothing here changes WHEN a stage runs while it is working: the guard only
 # acts once an exception has left the stage.
+#
+# A STAGE THAT RECOVERS SAYS SO (audit of batch B, 06-12-2026). A failure inside
+# the ten-minute window was only counted, and the count was printed only by the
+# next LOGGED failure. A stage that failed five times and then mended therefore
+# left one traceback and nothing else: the log could not tell one failure from
+# five, or say that it had stopped. When a stage next runs cleanly and failures
+# went unreported, one line says it is working again and how many there were.
+# The limit of one traceback per stage per ten minutes is unchanged.
+#
+# The same count-and-limit is offered to callers that catch their own
+# exceptions (note_failure / recovered), so the Flux supervisor's own error
+# line is limited in the same way.
 
 TRACEBACK_EVERY_S = 600.0   # at most one traceback per stage in this long
 MAX_BACKOFF_S     = 60.0    # a failed stage waits this long, or its own interval if shorter
@@ -40,20 +52,26 @@ MAX_BACKOFF_S     = 60.0    # a failed stage waits this long, or its own interva
 class _Guard:
     """One `with` block around one stage. Built by TickStages.guard()."""
 
-    __slots__ = ("_stages", "_name", "_now", "_stamp", "_interval")
+    __slots__ = ("_stages", "_name", "_now", "_stamp", "_interval", "_stamp_was")
 
     def __init__(self, stages, name, now, stamp, interval):
-        self._stages   = stages
-        self._name     = name
-        self._now      = now
-        self._stamp    = stamp
-        self._interval = interval
+        self._stages    = stages
+        self._name      = name
+        self._now       = now
+        self._stamp     = stamp
+        self._interval  = interval
+        self._stamp_was = None
 
     def __enter__(self):
+        # Only a stage with unreported failures needs to know whether it ran.
+        if self._stamp and self._stages.has_unreported(self._name):
+            self._stamp_was = self._stages.stamp_value(self._stamp)
         return self
 
     def __exit__(self, exc_type, exc, tb):
         if exc_type is None:
+            if self._stages.has_unreported(self._name) and self._ran():
+                self._stages.recovered(self._name)
             return False
         stop = self._stages.stop_exception()
         if stop is not None and issubclass(exc_type, stop):
@@ -63,6 +81,18 @@ class _Guard:
         self._stages.failed(self._name, self._now, (exc_type, exc, tb),
                             stamp=self._stamp, interval=self._interval)
         return True                         # swallowed: the next stage runs
+
+    def _ran(self):
+        """True when a clean exit means the stage did its work.
+
+        A stage with no stamp runs on every tick, so a clean exit is a clean
+        run. A stage with a stamp is skipped on most ticks; it ran only when
+        its stamp moved inside the block (every stamped stage writes its stamp
+        when it runs).
+        """
+        if not self._stamp:
+            return True
+        return self._stages.stamp_value(self._stamp) != self._stamp_was
 
 
 class TickStages:
@@ -94,25 +124,72 @@ class TickStages:
         """How many times this stage has failed since the plugin started."""
         return int((self._faults.get(name) or {}).get("total", 0))
 
-    def failed(self, name, now, exc_info, stamp=None, interval=None):
-        """Record one failure of a stage: log it (rate-limited) and back it off."""
+    def has_unreported(self, name):
+        """True when this stage has failures that no log line has counted yet."""
+        return bool((self._faults.get(name) or {}).get("unreported"))
+
+    def stamp_value(self, stamp):
+        """The store's value for a stamp key, or None when it cannot be read."""
+        try:
+            return self._owner.store.get(stamp)
+        except Exception:                               # noqa: BLE001
+            return None
+
+    def note_failure(self, name, now):
+        """Count one failure of `name` and say whether to log it.
+
+        Returns None when this failure is inside the ten-minute window and must
+        not be logged (it is counted, and reported later). Otherwise returns how
+        many failures went unreported since the last logged one: 0 for the first.
+        """
         state = self._faults.setdefault(name, {"last_log": None, "unreported": 0, "total": 0})
         state["total"] += 1
         last = state["last_log"]
         if last is None or now - last >= TRACEBACK_EVERY_S or now < last:
             unreported = state["unreported"]
-            more = ""
-            if unreported:
-                more = (f" It also failed {unreported} more "
-                        f"{'time' if unreported == 1 else 'times'} since the last report.")
-            self._owner.logger.error(
-                f"[Tick] The {name} stage raised; the stages after it still run and it "
-                f"is tried again shortly.{more}",
-                exc_info=exc_info)
             state["last_log"]   = now
             state["unreported"] = 0
-        else:
-            state["unreported"] += 1
+            return unreported
+        state["unreported"] += 1
+        return None
+
+    @staticmethod
+    def more_words(unreported):
+        """The sentence saying how many failures went unreported, or ""."""
+        if not unreported:
+            return ""
+        return (f" It also failed {unreported} more "
+                f"{'time' if unreported == 1 else 'times'} since the last report.")
+
+    def recovered(self, name, what=None, tag="[Tick]"):
+        """Say once that `name` is working again, if failures went unreported.
+
+        Returns how many there were (0 when there is nothing to say). The time
+        of the last traceback is kept, so a stage that fails again straight
+        away is still held to one traceback in ten minutes.
+        """
+        state = self._faults.get(name)
+        if not state or not state.get("unreported"):
+            return 0
+        unreported = state["unreported"]
+        state["unreported"] = 0
+        try:
+            self._owner.logger.info(
+                f"{tag} {what or f'The {name} stage'} is working again. It failed "
+                f"{unreported} more {'time' if unreported == 1 else 'times'} after "
+                f"the last report.")
+        except Exception:                               # noqa: BLE001
+            pass                                        # a log line must never fail a stage
+        return unreported
+
+    def failed(self, name, now, exc_info, stamp=None, interval=None):
+        """Record one failure of a stage: log it (rate-limited) and back it off."""
+        unreported = self.note_failure(name, now)
+        if unreported is not None:
+            self._owner.logger.error(
+                f"[Tick] The {name} stage raised; the stages after it still run and it "
+                f"is tried again shortly.{self.more_words(unreported)}",
+                exc_info=exc_info)
         self._back_off(now, stamp, interval)
 
     def _back_off(self, now, stamp, interval):

@@ -2,7 +2,7 @@
 
 **Runs a Sigenergy solar battery from Indigo, so the house buys as little from the grid as it can.**
 
-**Version:** 5.150.21 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
+**Version:** 5.150.22 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
 
 **[Read the full guide](https://highsteads.github.io/SigenEnergyManager/)** — setting up, how it decides what the battery does, and what to do when something goes wrong.
 
@@ -54,6 +54,8 @@ The [full guide](https://highsteads.github.io/SigenEnergyManager/) goes through 
 
 ## What's new
 
+**5.150.22 (6 December 2026)** - Deep review, fourth batch: messages, events and menus. A Pushover that could not be sent is now kept and tried again every half hour for a day, where a once-only message such as a Happy Hour note used to be lost. The power cut, storm and Axle shortfall alerts are rewritten as plain sentences that say what happened and what it means. A Saving Session that was full is no longer refused for good, and is announced once it is joined. The Export Stopped event now fires whatever stopped the export. A force action from the menu that fails says so and lets the Flux controller back in. A part of the main loop that mends itself now says so, with how many more times it failed.
+
 **5.150.21 (6 December 2026)** - Deep review, third batch: a reading the plugin could not take is no longer treated as zero. One missed inverter reading no longer ends a running Flux sale, an Axle pre-charge no longer reads an unknown battery level as empty, and a forecast that does not cover today is no longer read as a dark day. The energy held under the reserve is no longer counted as available for tomorrow, a day's total can never be the size of the inverter's lifetime counter, and the status page shows a dash where it has no reading. A silent inverter can no longer hold the plugin for forty seconds, a busy reply is no longer taken for a missing register, and a scheduled import that will not start is tried again and then said plainly. After midnight the reason line says "today" where it used to say "tomorrow".
 
 **5.150.20 (6 December 2026)** - Deep review, second batch: the manager's main loop and its background work. One part of the loop failing no longer stops the rest, a failing part is retried after a short wait and logged sparingly, and a fault in the Flux supervisor is no longer treated as someone else taking control. The daily history file can no longer lose a day when two parts of the plugin write it at once, the midnight roll-over no longer waits on Octopus, and the half-hourly record keeps its place across a restart and never invents a row from a missing battery reading. Start-up and shutdown steps now fail one at a time, each with its own message.
@@ -67,8 +69,6 @@ The [full guide](https://highsteads.github.io/SigenEnergyManager/) goes through 
 **5.150.16 (4 December 2026)** - Nothing changes in what the plugin does. The code that updates the plugin's Indigo devices and variables moves into a file of its own, plugin_devices.py, word for word. This is the eleventh of several such moves.
 
 **5.150.15 (4 December 2026)** - Nothing changes in what the plugin does. The home consumption profile, away detection and solar tracking code moves into a file of its own, plugin_profile.py, word for word. This is the tenth of several such moves.
-
-**5.150.14 (4 December 2026)** - Nothing changes in what the plugin does. The cheap-window charge, cold warm-up, scheduled import and inverter register code moves into a file of its own, plugin_import.py, word for word. This is the ninth of several such moves.
 
 Every version is listed in the [version history](https://highsteads.github.io/SigenEnergyManager/changelog.html).
 

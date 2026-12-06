@@ -2384,6 +2384,7 @@ class TestApplyStormResultLocName(unittest.TestCase):
 
         def _send_pushover(self, title, body, priority="0"):
             self.sent.append((title, body, priority))
+            return True     # as the real one does when the message went (5.150.22)
 
         def _save_accumulators(self):
             pass
@@ -2405,7 +2406,7 @@ class TestApplyStormResultLocName(unittest.TestCase):
                           {"siteLocationName": "York"})
         self._apply(stub, "none")
         self.assertEqual(len(stub.sent), 1)
-        self.assertIn("Cleared", stub.sent[0][0])
+        self.assertIn("cleared", stub.sent[0][0].lower())
         # The latch MUST reset, or the next storm is judged already-alerted.
         self.assertEqual(stub.store["storm_alerted_level"], "none")
 
@@ -2444,6 +2445,7 @@ class TestCheckSavingSessions(unittest.TestCase):
 
         def _send_pushover(self, title, body, priority="0"):
             self.sent.append((title, body, priority))
+            return True     # as the real one does when the message went (5.150.22)
 
         def _save_accumulators(self):
             self.saved += 1
@@ -2710,13 +2712,16 @@ class TestSavingSessionPushoverWording(unittest.TestCase):
                 self.assertTrue(body.endswith("."))
 
     def test_a_session_this_account_cannot_join_is_not_pushed(self):
-        for kw in ({"store": {"saving_sessions_notified": [],
-                              "saving_sessions_join_refused": ["E7"]}},
-                   {"capacity": "FULL"}):
+        for kw, marked in (({"store": {"saving_sessions_notified": [],
+                                       "saving_sessions_join_refused": ["E7"]}}, True),
+                           # Review 06-12-2026, finding 79: a full session is not
+                           # pushed, but it is not marked as announced either, so
+                           # it is told if places come free and it is joined.
+                           ({"capacity": "FULL"}, False)):
             with self.subTest(kw=kw):
                 stub = self._run(**kw)
                 self.assertEqual(stub.sent, [])
-                self.assertIn("7", stub.store["saving_sessions_notified"])
+                self.assertEqual("7" in stub.store["saving_sessions_notified"], marked)
 
     def test_auto_join_that_failed_briefly_does_not_send_him_to_the_app(self):
         stub = self._run(prefs={"savingSessionAutoJoin": True}, join_result={
@@ -3110,11 +3115,13 @@ class TestVppShortfallAlert(unittest.TestCase):
         p = self._p(soc_pct=5.0)
         p._start_vpp_precharge(self._event())
         body = p._send_pushover.call_args.args[1]
-        self.assertIn("21:00-22:00", body)
+        # Review 06-12-2026, finding 47: the window is said in words built from
+        # the event itself ("from 9pm to 10pm tonight"), not "21:00-22:00".
+        self.assertRegex(body, r"The Axle window from \d{1,2}(:\d\d)?[ap]m to ")
         self.assertIn("5%", body)
         self.assertIn("short by", body)
         # It must say the window is still driven, or the reader assumes it isn't.
-        self.assertIn("still be driven", body)
+        self.assertIn("still goes ahead", body)
 
     def test_night_and_day_name_different_floors(self):
         """The floor decides where export stops, so the message must not
@@ -7580,7 +7587,10 @@ class TestAutoJoinSavingSessions(unittest.TestCase):
     def test_does_not_attempt_a_full_event(self):
         stub = self._run([self._event(capacity="FULL")])
         stub.octopus.join_saving_session_event.assert_not_called()
-        self.assertIn("E1", stub.store["saving_sessions_join_refused"])
+        # Review 06-12-2026, finding 79: full is how the session is now, not a
+        # refusal for good. This asserted the fault itself, that a full session
+        # went on the permanent list and was never tried again.
+        self.assertNotIn("E1", stub.store.get("saving_sessions_join_refused") or [])
 
     # ---- what a result does to the state -----------------------------
     def test_success_marks_the_event_joined_in_place(self):
@@ -8117,6 +8127,7 @@ class TestUpcomingSessionsForDisplay(unittest.TestCase):
 
         def _send_pushover(self, title, body, priority="0"):
             self.sent.append((title, body, priority))
+            return True     # as the real one does when the message went (5.150.22)
 
         def _save_accumulators(self):
             self.saved += 1

@@ -16,8 +16,9 @@
 #              Returns a severity string: "none", "yellow", "amber", or "red".
 # Author:      CliveS & Claude Fable 5; v1.7, v1.9 Claude Opus 5.5
 # Date:        27-09-2026; v1.7 02-10-2026; v1.9 01-11-2026
-# Version:     1.9 (01-11-2026: a Met Office window over New Year is dated correctly)
-# Previous:    1.8 (Met Office RSS as a second source, check_met_office_level; RSS times are UTC)
+# Version:     1.10 (06-12-2026: an active warning's reason also carries the warnings as records)
+# Previous:    1.9 (01-11-2026: a Met Office window over New Year is dated correctly)
+#              1.8 (Met Office RSS as a second source, check_met_office_level; RSS times are UTC)
 #              1.7 (a non-Atom body is unknown, not all-clear; CAP "Minor" is green, not yellow)
 #              1.6 (no built-in site: lat/lon are required, the caller skips the check without them)
 #              1.5 (failure paths return None — caller holds previous level, no false all-clear)
@@ -50,6 +51,33 @@ def _level_max(a, b):
     ia = _LEVELS.index(a) if a in _LEVELS else 0
     ib = _LEVELS.index(b) if b in _LEVELS else 0
     return _LEVELS[max(ia, ib)]
+
+
+class StormReason(str):
+    """The reason text of an active warning, carrying the warnings as records.
+
+    Review 06-12-2026, findings 40 and 41. The reason is source text joined with
+    " | " and, for MeteoAlarm, a start time in UTC. It was pasted into the
+    Pushover as it stood. It is still the same string, so every reader of the
+    text is unchanged, but it now also holds `warnings`: one dict per warning
+    with "source", "level", "hazards" (the hazard words found, in order) and
+    "start" (a timezone-aware datetime, or None when the feed gave no time).
+    A notifier builds its sentences from those and never quotes the text.
+    """
+
+    def __new__(cls, text, warnings=()):
+        obj = super().__new__(cls, text)
+        obj.warnings = tuple(warnings)
+        return obj
+
+
+def _hazard_words(hazard_lower):
+    """The power-cut hazard words in a normalised hazard text, each once, in order."""
+    words = []
+    for word in _HAZARD_RE.findall(hazard_lower or ""):
+        if word not in words:
+            words.append(word)
+    return words
 
 
 # ============================================================
@@ -235,6 +263,7 @@ def check_storm_level(lat, lon, location_name="your location"):
     horizon_utc   = now_utc + timedelta(hours=STORM_ACTIVATE_HOURS)
     highest       = "none"
     reasons       = []
+    warnings      = []   # the same warnings as records (see StormReason)
     pending       = []   # warnings that exist but are beyond the activation horizon
     entries_total = 0    # CAP entries seen
     entries_known = 0    # entries whose schema we could read (cap:event or awareness_type)
@@ -347,6 +376,8 @@ def check_storm_level(lat, lon, location_name="your location"):
 
         # Storm is imminent (onset within 24h, or onset unknown — conservative)
         highest = _level_max(highest, level)
+        warnings.append({"source": "MeteoAlarm", "level": level,
+                         "hazards": _hazard_words(hazard_lower), "start": onset_dt})
         if onset_dt is not None:
             onset_str = onset_dt.strftime("%a %d %b %H:%M UTC")
             reasons.append(f"MeteoAlarm {level.upper()} onset {onset_str}: {title}")
@@ -376,7 +407,7 @@ def check_storm_level(lat, lon, location_name="your location"):
             base += (f" | {len(ignored)} non-power-cut event(s) ignored: "
                      + ", ".join(sorted(set(ignored))[:3]))
         return "none", base
-    return highest, " | ".join(reasons[:3])
+    return highest, StormReason(" | ".join(reasons[:3]), warnings)
 
 
 # ============================================================
@@ -466,6 +497,7 @@ def check_met_office_level(region, now_utc=None, xml_bytes=None):
     wanted      = region.strip().lower()
     highest     = "none"
     reasons     = []
+    warnings    = []   # the same warnings as records (see StormReason)
     pending     = []
 
     for item in channel.findall("item"):
@@ -487,6 +519,9 @@ def check_met_office_level(region, now_utc=None, xml_bytes=None):
             continue
 
         highest = _level_max(highest, colour)
+        warnings.append({"source": "Met Office", "level": colour,
+                         "hazards": _hazard_words(_normalise_hazard(hazard)),
+                         "start": start_utc})
         if start_utc is not None:
             reasons.append(f"Met Office {colour.upper()} {hazard} from "
                            f"{start_utc.astimezone(ZoneInfo('Europe/London')):%a %d %b %H:%M}: {title}")
@@ -498,4 +533,4 @@ def check_met_office_level(region, now_utc=None, xml_bytes=None):
         if pending:
             base += " | " + " | ".join(pending[:2])
         return "none", base
-    return highest, " | ".join(reasons[:3])
+    return highest, StormReason(" | ".join(reasons[:3]), warnings)

@@ -7,6 +7,10 @@ nav_order: 9
 
 The newest version is at the top. A fuller, technical record of the recent versions is in the [developer changelog](plugin-changelog.md).
 
+## 5.150.22 - 6 December 2026
+
+Deep review, fourth batch: messages, events and menus. A Pushover that could not be sent is now kept and tried again every half hour for a day, where a once-only message such as a Happy Hour note used to be lost. The power cut, storm and Axle shortfall alerts are rewritten as plain sentences that say what happened and what it means. A Saving Session that was full is no longer refused for good, and is announced once it is joined. The Export Stopped event now fires whatever stopped the export. A force action from the menu that fails says so and lets the Flux controller back in. A part of the main loop that mends itself now says so, with how many more times it failed.
+
 ## 5.150.21 - 6 December 2026
 
 Deep review, third batch: a reading the plugin could not take is no longer treated as zero. One missed inverter reading no longer ends a running Flux sale, an Axle pre-charge no longer reads an unknown battery level as empty, and a forecast that does not cover today is no longer read as a dark day. The energy held under the reserve is no longer counted as available for tomorrow, a day's total can never be the size of the inverter's lifetime counter, and the status page shows a dash where it has no reading. A silent inverter can no longer hold the plugin for forty seconds, a busy reply is no longer taken for a missing register, and a scheduled import that will not start is tried again and then said plainly. After midnight the reason line says "today" where it used to say "tomorrow".

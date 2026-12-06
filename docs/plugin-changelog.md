@@ -21,6 +21,20 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.150.22 - 6 December 2026
+
+Deep review 06-Dec-2026, batch D (notifications, events and menus): findings 22, 27, 40, 41, 47, 76, 77, 78, 79, 80, 81, 87, 88, 90, 127, and the four points from the audit of batch B.
+
+- `_send_pushover` returns True only when the message was handed to Pushover, makes the text ASCII and caps the body at 1024 characters (22). New `unsent_pushes.py`: a message that did not go is kept (20 messages, 24 hours) and retried every 30 minutes; the list is saved with the accumulators (77).
+- Alert text built by `_power_cut_alert_text`, `_storm_alert_text` (`storm_watch.StormReason`) and `_vpp_shortfall_alert_text`: whole sentences, times as spoken, singular and plural right (27, 41, 47). The storm "already told" mark and the Saving Session marks move only when the message went (40, 76).
+- Saving Sessions: a full session is not remembered as refused and is announced once joined (79); remembered ids keep their order (80).
+- `actionSetSelfConsumption` and `actionReturnToLocalEms` read the answer of the write (78); the debug and timestamp toggles write the prefs at once (81, 90); the day-rate import mark is written at once (88).
+- `_note_export_stopped`: the `exportStopped` event fires on every path that clears `export_active`; the `Events.xml` description says so, no id changed (87).
+- A force action that fails says so and restores the Flux pre-emption marks (127).
+- Batch B audit: tests pin `DAILY_HISTORY_LOCK` on the cost settle, the re-pricing and the grid-only backfill, and `_state_lock` on the midnight rollover; the half-hourly row and the variables write are separate tick stages; `tick_stages` says once when a stage has recovered and how many more failures there were; a Flux supervisor fault waits 60 s before the next claim (`flux_fault_at`, `_flux_fault_backoff_left`) and never delays a hand-back; the supervisor's own error line and the duplicate-day warning are limited.
+- Tests: `tests/suite/test_review_2026_12_06_notify.py` (104), 27 more in `test_review_2026_12_06_tick.py`. Suite 3335 to 3466.
+- Left: the 3-hour half-hourly gap still uses naive local time.
+
 ## v5.150.21 - 6 December 2026
 
 Deep review 06-Dec-2026, batch C (unknown is not zero, and control lows): findings 29, 30, 31, 32, 35, 42, 43, 44, 45, 46, 54, 65, 72, 73, 84, 120, 121, 122, 123, 124, 125, the free-hour credit item, and the batch A audit notes. Finding 33 is a comment correction only. The S32 sentinel and phase-current signedness item is left: nothing in the repo settles it.

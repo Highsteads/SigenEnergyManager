@@ -289,6 +289,7 @@ class OctopusEventsMixin:
             return
 
         refused = {str(x) for x in (self.store.get("saving_sessions_join_refused") or [])}
+        newly_refused = []      # in the order they were refused (finding 80)
         joined_any = False
 
         for event in data.get("events") or []:
@@ -308,10 +309,17 @@ class OctopusEventsMixin:
                 continue                      # Octopus already said no, permanently
             # A full event cannot be joined, and trying earns a refusal that would
             # then be remembered as permanent. Skip it and say so instead.
+            #
+            # NOT REMEMBERED AS REFUSED (review 06-12-2026, finding 79). The code
+            # did the very thing the comment above warns of: it added a full
+            # session to the permanent list, so one that had places again an hour
+            # later was never tried. Full is how it is now, not for good. The
+            # warning is said once for each session through a list of its own.
             if event.get("capacity") == "FULL":
-                log(f"[SavingSessions] {code} is full, so it cannot be joined.",
-                    level="WARNING")
-                refused.add(str(code))
+                _log_session_once(
+                    self, "full-join", code,
+                    f"[SavingSessions] {code} is full, so it cannot be joined just "
+                    f"now. It is tried again if places come free.", level="WARNING")
                 continue
 
             # v5.107.0: would the token this earns ever be usable? A Power Down is
@@ -354,6 +362,7 @@ class OctopusEventsMixin:
                         f"bonus) automatically.")
             elif result.get("permanent"):
                 refused.add(str(code))
+                newly_refused.append(str(code))
                 if "region" in str(result.get("reason", "")).lower():
                     # Octopus says it is not for us, although the event's own region
                     # list said it was. Remember it so nothing announces it, and say
@@ -373,8 +382,11 @@ class OctopusEventsMixin:
                 log(f"[SavingSessions] Opting in to {code} failed, will retry: "
                     f"{result.get('reason')}", level="WARNING")
 
-        if refused != {str(x) for x in (self.store.get("saving_sessions_join_refused") or [])}:
-            self.store["saving_sessions_join_refused"] = list(refused)[-200:]
+        if newly_refused:
+            # Kept in order, so the cap drops the oldest (finding 80): trimming a
+            # set dropped ids in hash order, and a recent one could go.
+            self.store["saving_sessions_join_refused"] = _remember_ids(
+                self.store.get("saving_sessions_join_refused"), newly_refused)
             self._save_accumulators()
         if (joined_any and not self._flux_armed()
                 and not _as_bool(self.pluginPrefs.get("savingSessionExport"), False)):
@@ -479,7 +491,7 @@ class OctopusEventsMixin:
         per_hour = min(_as_float(self.pluginPrefs.get("inverterMaxKw"), 10.0),
                        HAPPY_HOUR_FAIR_USE_KWH)
         refused  = {str(x) for x in (self.store.get("happy_hour_book_refused") or [])}
-        refused_before = set(refused)
+        newly_refused = []      # in the order they were refused (finding 80)
         site  = self._flux_site()
         pv    = self._flux_pv_forecast(include_ahead=True)
         house = None
@@ -540,6 +552,7 @@ class OctopusEventsMixin:
                             + (" (already booked)" if result.get("already") else ""))
                     elif result.get("permanent"):
                         refused.add(slot.code)
+                        newly_refused.append(slot.code)
                         log(f"[HappyHour] Octopus would not book {slot.code}, so another "
                             f"slot will be tried: {result.get('reason')}", level="WARNING")
                     else:
@@ -580,8 +593,9 @@ class OctopusEventsMixin:
                         f"{'' if plan.hours_held == 1 else 's'} cannot all wait for a "
                         f"later Sunday.", level="WARNING")
 
-        if refused != refused_before:
-            self.store["happy_hour_book_refused"] = list(refused)[-200:]
+        if newly_refused:
+            self.store["happy_hour_book_refused"] = _remember_ids(
+                self.store.get("happy_hour_book_refused"), newly_refused)
             self._save_accumulators()
 
     def _apply_local_happy_hour_bookings(self, data):
@@ -610,12 +624,50 @@ class OctopusEventsMixin:
         return True
 
     def _send_happy_hour_note(self, key, title, body):
-        """One Pushover per key, ever. The log carries the same words."""
+        """One Pushover per key, ever. The log carries the same words.
+
+        Review 06-12-2026 (finding 77): the key is still marked first, which is
+        what stops a restart sending the note twice, but a push that does not
+        go (quiet hours, Pushover switched off) is now kept and tried again.
+        It was lost for good: most of these notes are written once only.
+        """
         if not self._mark_happy_hour_note_sent(key):
             return
         body = _ascii_plain(body)
         log(f"[HappyHour] {title}. {body}")
-        self._send_pushover(_ascii_plain(title), body, priority="0")
+        _push_or_keep(self, f"happyhour:{key}", _ascii_plain(title), body, priority="0")
+
+    def _retry_unsent_pushes(self, now=None):
+        """Try again every Pushover that did not go the first time (finding 77).
+
+        Run from the tick every half hour while the list holds anything. A
+        normal-priority message is left alone in quiet hours, with no log line:
+        it goes on the first pass after they end. A message a day old is
+        dropped, once, with a WARNING that carries its words.
+        """
+        queue = _unsent_pushes.clean(self.store.get("unsent_pushes"))
+        if not queue:
+            if self.store.get("unsent_pushes"):
+                self.store["unsent_pushes"] = []
+            return
+        now = time.time() if now is None else now
+        live, expired = _unsent_pushes.split(queue, now)
+        for item in expired:
+            log(f"[Pushover] \"{item['title']}\" could not be sent in a day of "
+                f"trying and has been dropped. It said: "
+                f"{' '.join(item['body'].split())}", level="WARNING")
+        quiet = self._is_in_quiet_hours()
+        still = []
+        for item in live:
+            if quiet and not _unsent_pushes.is_high_priority(item):
+                still.append(item)
+                continue
+            if not self._send_pushover(item["title"], item["body"],
+                                       priority=item["priority"]):
+                still.append(item)
+        if still != queue:
+            self.store["unsent_pushes"] = still
+            self._save_accumulators()
 
     def _happy_hour_morning_note(self, data, now_utc):
         """The morning reminder on a day with booked free hours. v5.112.0.
@@ -902,7 +954,9 @@ class OctopusEventsMixin:
         self.store["free_hour_credits"] = display
         for title, body in messages:
             log(f"[FreeHour] {title}. {body}")
-            self._send_pushover(title, body)
+            # The ledger has already marked these as told, so one that does not
+            # go is kept and tried again (review 06-12-2026, finding 77).
+            _push_or_keep(self, f"freehour:{title}", title, body, priority="0")
 
     def _check_saving_sessions(self):
         """Notify on newly-announced Octopus Saving Sessions events.
@@ -1074,11 +1128,20 @@ class OctopusEventsMixin:
                     _sd = (start_local.date() if hasattr(start_local, "date") else start_local)
                     _ok, _why = self._session_join_verdict(event, _sd)
                     skip_why = "" if _ok else _why
-                if not joined and (refused or event.get("capacity") == "FULL"):
+                if not joined and refused:
                     # Cannot be joined at all, so it does not concern us: no push.
                     log(f"[SavingSessions] {code or event_id} ({when}) cannot be joined "
                         f"by this account, so it is not announced.")
                     new_ids.append(event_id)
+                    continue
+                if not joined and event.get("capacity") == "FULL":
+                    # Full just now (finding 79). Not announced, and NOT marked as
+                    # announced either: if places come free and the plugin joins
+                    # it, that is news and it is told then. Said once in the log.
+                    _log_session_once(
+                        self, "full", event_id,
+                        f"[SavingSessions] {code or event_id} ({when}) is full, so "
+                        f"it is not announced unless places come free.")
                     continue
                 day   = _session_day_words(start_local, now_utc)
                 span  = _session_span_words(start_local, end_local)
@@ -1144,13 +1207,21 @@ class OctopusEventsMixin:
                     parts.append(f"The Octopoints are change on top, about {bonus_p:.0f}p "
                                  "a unit added to what the export itself earns.")
                 body = _ascii_plain(" ".join(parts))
-            self._send_pushover(title, body, priority="0")
-            log(f"[SavingSessions] New event {event.get('code') or event_id}: {when}, "
+            # MARKED ONLY WHEN IT WENT (review 06-12-2026, finding 76). The id
+            # was added whatever _send_pushover did, and it returned nothing, so
+            # an announcement dropped in quiet hours or by a Pushover plugin that
+            # was off was never sent. It is built again on the next poll until
+            # it goes; the log line below is written once for each session.
+            sent = self._send_pushover(title, body, priority="0")
+            _log_session_once(
+                self, "new", event_id,
+                f"[SavingSessions] New event {event.get('code') or event_id}: {when}, "
                 f"{direction}, {points} pts/kWh (~{_points_to_pence(points):.1f}p/kWh), "
                 f"opted in: {'YES' if joined else 'NO'}"
                 + ("" if turn_down else " — battery NOT driven (not a turn-down)"),
                 level="WARNING" if title.endswith("join it in the Octopus app") else "INFO")
-            new_ids.append(event_id)
+            if sent:
+                new_ids.append(event_id)
 
         # Cache the JOINED upcoming/live windows for the manager cycle. The manager
         # runs every 60s and must never do network I/O (one slow call there stalls
@@ -1207,10 +1278,12 @@ class OctopusEventsMixin:
         ]
 
         if new_ids:
-            notified.update(new_ids)
             # Cap it — this only needs to remember enough to dedupe recent
-            # announcements, not the account's whole history.
-            self.store["saving_sessions_notified"] = list(notified)[-200:]
+            # announcements, not the account's whole history. Kept in order, so
+            # the cap drops the oldest (finding 80): trimming a set dropped ids
+            # in hash order, and an upcoming session could be announced twice.
+            self.store["saving_sessions_notified"] = _remember_ids(
+                self.store.get("saving_sessions_notified"), new_ids)
             self._save_accumulators()   # persist now so a restart can't re-send these
 
     def _saving_sessions_interval(self):

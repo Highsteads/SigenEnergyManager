@@ -1119,6 +1119,7 @@ class ManagerMixin:
                     self.store["import_until"]      = self._import_window_end_utc(
                         datetime.now(timezone.utc))
                     self.store["export_active"]     = False
+                    _note_export_stopped(self, prev_export)   # an import took over
                     self.store["had_import_today"]  = True   # daily history flag
                     self._note_day_rate_import()
                     self._set_import_cutoff(cutoff)
@@ -1356,6 +1357,7 @@ class ManagerMixin:
                 self.store["solar_overflow_charge_cap_w"] = cap_w
                 self.store["export_active"]               = False
                 self.store["import_active"]               = False
+                _note_export_stopped(self, prev_export)   # dawn ended a night export
             elif abs(prev_cap - cap_w) > SOLAR_OVERFLOW_CAP_DEADBAND_W:
                 # Cap has shifted by more than deadband — update inverter register silently.
                 # No log here: Indigo shows all indigo.server.log() calls regardless of
@@ -1435,6 +1437,9 @@ class ManagerMixin:
                     log(f"[Manager] Discharge cutoff reset to {floor:.0f}% (policy floor)")
                     self._trigger_event("floodPreventionStopped")
                 self.store["export_active"] = False
+                # This is how most night exports end (the target was reached),
+                # and it fired nothing (finding 87).
+                _note_export_stopped(self, prev_export)
             elif self.store.get("solar_overflow_active"):
                 # SOC dropped below release threshold — restore full charge rate
                 log("[Manager] Solar overflow released — restoring full charge limit")

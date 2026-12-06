@@ -1058,9 +1058,31 @@ class FluxMixin:
         self._flux_clear_preempt()
         self.store["flux_preempted_at"] = 0.0
 
+    def _flux_fault_backoff_left(self):
+        """Seconds left of the wait after a fault of the supervisor's own, or 0.
+
+        Audit of batch B, 06-12-2026. A fault is not a pre-emption and owes no
+        five-minute stand-down, but with no wait at all a fault after the claim
+        made Flux claim and hand back on every tick. Only claiming waits: every
+        hand-back path runs whatever this says. A stamp from the future (the
+        clock was set back) counts as lapsed, so it can never block for ever.
+        """
+        try:
+            at = float(self.store.get("flux_fault_at") or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+        if at <= 0.0:
+            return 0.0
+        since = time.time() - at
+        if since < 0.0 or since >= FLUX_FAULT_BACKOFF_S:
+            return 0.0
+        return FLUX_FAULT_BACKOFF_S - since
+
     def _flux_may_claim(self):
         """True when the stand-down has expired and the coast has been clear for
         several consecutive ticks. One clear reading is not evidence."""
+        if self._flux_fault_backoff_left() > 0.0:
+            return False
         since = time.time() - float(self.store.get("flux_preempted_at") or 0.0)
         if since < FLUX_PREEMPT_COOLDOWN_S:
             return False
@@ -1075,15 +1097,26 @@ class FluxMixin:
                 # Guarded like the enabled branch (review 06-12-2026): building
                 # the executor, the owner check and the owner-branch step could
                 # raise out of here and into the tick.
+                # The traceback is limited as a tick stage's is (audit of batch
+                # B): the first at once, then one in ten minutes with a count,
+                # and one line when it mends. It was one traceback every tick.
+                faults = _tick_stages.for_plugin(self)
                 try:
                     self._flux_recover_while_disabled()
                 except self.StopThread:
                     raise
                 except Exception:
-                    self.logger.exception(
-                        "[Flux] Recovery while switched off raised — trying again next tick")
+                    unreported = faults.note_failure("Flux recovery while off", time.time())
+                    if unreported is not None:
+                        self.logger.exception(
+                            "[Flux] Recovery while switched off raised, so it is tried "
+                            "again on the next tick." + faults.more_words(unreported))
+                else:
+                    faults.recovered("Flux recovery while off", tag="[Flux]",
+                                     what="Recovery while switched off")
             return
         with self._state_lock:
+            faults = _tick_stages.for_plugin(self)
             try:
                 self._flux_supervisor_step()
             except self.StopThread:
@@ -1091,8 +1124,15 @@ class FluxMixin:
                 # normal stop, not a fault, so no release path and no traceback.
                 raise
             except Exception:
-                self.logger.exception(
-                    "[Flux] Supervisor raised — releasing control and continuing")
+                # A SHORT WAIT BEFORE THE NEXT CLAIM (audit of batch B). Read by
+                # _flux_may_claim only, so the hand-back below and every later
+                # one are never delayed by it.
+                self.store["flux_fault_at"] = time.time()
+                unreported = faults.note_failure("Flux supervisor", time.time())
+                if unreported is not None:
+                    self.logger.exception(
+                        "[Flux] Supervisor raised, so control is handed back and it "
+                        "carries on." + faults.more_words(unreported))
                 # NOT A PRE-EMPTION (review 06-12-2026). This passed
                 # preempted=True, which told the release that somebody else had
                 # taken the inverter: a five-minute stand-down after any fault of
@@ -1106,6 +1146,8 @@ class FluxMixin:
                     raise
                 except Exception:
                     pass
+            else:
+                faults.recovered("Flux supervisor", tag="[Flux]", what="The supervisor")
 
     def _flux_recover_while_disabled(self):
         """Reconcile a claim left behind, without arming any trading.
@@ -1291,6 +1333,8 @@ class FluxMixin:
 
         if not ex.owns_control and not self._flux_may_claim():
             self.store["flux_status"] = (
+                "waiting a minute after an error of its own before taking control again"
+                if self._flux_fault_backoff_left() > 0.0 else
                 "waiting out the stand-down period after being pre-empted")
             return
 

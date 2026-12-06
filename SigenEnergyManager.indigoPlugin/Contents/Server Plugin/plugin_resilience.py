@@ -277,9 +277,13 @@ class ResilienceMixin:
         # Battery + load + how long that lasts.
         if soc is not None:
             stored = soc / 100.0 * capacity
-            bits   = [f"Battery {soc:.0f}% ({stored:.1f} kWh stored)"]
+            # Whole sentences (review 06-12-2026, finding 41): this read
+            # "Battery 74% (25.9 kWh stored), the house is drawing 647 W, ...".
+            line = (f"The battery is at {soc:.0f}%, which is "
+                    f"{_plain_number(stored, 1)} kWh stored")
             if home_w is not None:
-                bits.append(f"the house is drawing {home_w:.0f} W")
+                line += f", and the house is drawing {home_w:.0f} W"
+            line += "."
             runtime = _format_runtime(
                 _backup_runtime_hours(soc, floor, capacity, home_w))
             if runtime:
@@ -287,11 +291,11 @@ class ResilienceMixin:
                 # moves the moment anything switches on, and on a sunny day the
                 # panels stretch it a long way further.
                 if kind == "lost":
-                    bits.append(f"enough to carry it for about {runtime} at that load")
+                    line += f" That is enough to carry it for about {runtime} at that load."
                 else:
-                    bits.append(f"about {runtime} of backup at that load "
-                                f"if the power goes again")
-            lines.append(", ".join(bits) + ".")
+                    line += (f" That would give about {runtime} of backup at that "
+                             f"load if the power goes again.")
+            lines.append(line)
 
         # What export is doing now the grid is back, and which way the solar rule
         # is currently pointing. Worked out here rather than left as a conditional
@@ -307,14 +311,15 @@ class ResilienceMixin:
                 lines.append(lockout)
         return lines
 
-    def _send_power_cut_notification(self, kind, detail=""):
+    def _send_power_cut_notification(self, kind, detail="", outage_seconds=None):
         """Alert on a grid-status transition via Pushover + email.
 
         kind     — "lost" when mains power drops (house islands onto the battery)
                    or "restored" when it returns.
-        detail   — the off-grid mode string on loss (e.g. "Off-grid (auto)"), or
-                   the pre-formatted duration suffix on restoration (e.g.
-                   " (duration 83s)") as built by the caller.
+        detail   — the off-grid mode string on loss (e.g. "Off-grid (auto)"). On
+                   a restore it is the caller's log suffix and is not used here.
+        outage_seconds — how long the cut lasted, on a restore; None when the
+                   start was not recorded, and the message then gives no length.
 
         Both channels carry the SAME full body: battery level, what the house is
         drawing, how long the battery would carry it, and — on a restore — what
@@ -334,14 +339,12 @@ class ResilienceMixin:
         if not self.pluginPrefs.get("powerCutNotify", True):
             return
 
-        local_now = datetime.now().strftime("%d-%b-%Y %H:%M:%S")
-        if kind == "lost":
-            title = "Power cut — grid lost"
-            head  = (f"Mains power lost at {local_now}. The house is now running "
-                     f"on the Sigenergy battery ({detail}).")
-        else:
-            title = "Power restored"
-            head  = f"Mains power restored at {local_now}{detail}."
+        # Review 06-12-2026 (findings 27 and 41): the title carries the answer,
+        # the time is said as a person says it and the text is ASCII.
+        title, head = _power_cut_alert_text(
+            kind, _london_now(),
+            off_grid_status=detail if kind == "lost" else "",
+            outage_seconds=outage_seconds)
 
         paragraphs = [head]
         try:
@@ -351,7 +354,8 @@ class ResilienceMixin:
             # or a bad pref stop the alert going out.
             log(f"[PowerCut] Could not build notification detail: {exc!r}",
                 level="WARNING")
-        message = "\n\n".join(paragraphs)
+        message = _ascii_plain("\n\n".join(paragraphs))
+        title   = _ascii_plain(title)
 
         # Pushover — normal priority, so quiet hours are respected.
         try:
@@ -463,15 +467,18 @@ class ResilienceMixin:
                 )
                 self.store["storm_level"] = "none"
                 if alerted_level != "none":
-                    self._send_pushover(
-                        "Storm Watch - Feed Lost",
-                        f"MeteoAlarm has been unreachable for ~24 hours; the held "
-                        f"'{prev_level}' storm reserve has been released. Check "
-                        f"the Met Office directly if storms are still forecast.",
+                    # The mark moves only when the message went (finding 40). Left
+                    # where it is, the all-clear below sends once the feed is back.
+                    if self._send_pushover(
+                        "Storm feed lost: the battery reserve is released",
+                        f"The storm warning feeds have not answered for about a day, "
+                        f"so the battery reserve kept for the {prev_level} warning has "
+                        f"been released. Check the Met Office yourself if storms are "
+                        f"still forecast.",
                         priority="0",
-                    )
-                    self.store["storm_alerted_level"] = "none"
-                    self._save_accumulators()
+                    ):
+                        self.store["storm_alerted_level"] = "none"
+                        self._save_accumulators()
             else:
                 held = (f" — holding level '{prev_level}'"
                         if prev_level != "none" else "")
@@ -486,60 +493,57 @@ class ResilienceMixin:
         # heartbeat lines/day.  The reason line goes through log() (not raw
         # indigo.server.log) so it keeps the timestamp/file-mirror convention.
         if new_level != prev_level:
-            log(f"[Storm] Level={new_level}  prev={prev_level}")
-            log(f"[Storm]   {reason}")
+            log(f"[Storm] The storm warning level is now {new_level}; it was {prev_level}.")
+            log(f"[Storm] The feed says: {reason}")
         elif new_level != "none":
             # Active warning — keep the reason visible on each poll so an
             # in-progress storm still leaves a trail, without the 'none' noise.
-            log(f"[Storm] Level={new_level}  {reason}")
+            log(f"[Storm] The storm warning level is still {new_level}. "
+                f"The feed says: {reason}")
 
         # Severity indices for comparison
         new_idx     = STORM_LEVELS.index(new_level)    if new_level    in STORM_LEVELS else 0
         alerted_idx = STORM_LEVELS.index(alerted_level) if alerted_level in STORM_LEVELS else 0
 
+        # A NEW WARNING AFTER AN ALL-CLEAR THAT NEVER WENT (finding 40). The mark
+        # now moves only when a message is sent, so an all-clear held back by
+        # quiet hours leaves it at the old level. If a new warning starts before
+        # that all-clear goes, the old mark describes a warning that has ended:
+        # left standing, a yellow after an unannounced end of an amber would be
+        # judged already told. The mark is dropped, and the all-clear with it,
+        # because it is no longer true.
+        if prev_level == "none" and new_idx > 0 and alerted_idx > 0:
+            self.store["storm_alerted_level"] = "none"
+            alerted_idx = 0
+
         # Escalation: new level is more severe than the last alert sent
         if new_idx > alerted_idx:
-            if new_level == "yellow":
-                title = "Storm Watch - Yellow"
-                body  = (
-                    f"A yellow-level wind risk is forecast for {loc_name}. "
-                    f"Battery held at a {STORM_SOC_YELLOW:.0f}% minimum reserve "
-                    f"(no grid charging above that); export held off until the "
-                    f"battery is nearly full, as a precaution.\n\n{reason}"
-                )
-                priority = "0"
-            elif new_level == "amber":
-                title = "Storm Warning - Amber"
-                body  = (
-                    f"An amber-level wind/storm warning is active for your area. "
-                    f"Battery held at a {STORM_SOC_AMBER:.0f}% minimum reserve "
-                    f"(no grid charging above that); export held off until the "
-                    f"battery is nearly full, against power cuts.\n\n{reason}"
-                )
-                priority = "1"   # high priority
-            else:  # red
-                title = "Storm Warning - RED"
-                body  = (
-                    f"A RED storm warning is active for your area. Power cut risk "
-                    f"is high. Battery held at a {STORM_SOC_AMBER:.0f}% minimum "
-                    f"reserve (no grid charging above that); export held off until "
-                    f"the battery is nearly full.\n\n{reason}"
-                )
-                priority = "1"   # high priority
-            self._send_pushover(title, body, priority)
-            self.store["storm_alerted_level"] = new_level
-            self._save_accumulators()   # persist NOW so a restart can't re-send this alert
+            # Built from the warning records, never from the feed text (review
+            # 06-12-2026, findings 40 and 41): the level, the hazard and the
+            # start in local time, in sentences.
+            reserve = STORM_SOC_YELLOW if new_level == "yellow" else STORM_SOC_AMBER
+            title, body = _storm_alert_text(
+                new_level, reason, loc_name, datetime.now(timezone.utc), reserve)
+            priority = "0" if new_level == "yellow" else "1"   # amber and red: high
+            # ONLY AFTER IT WENT (finding 40). _send_pushover returned nothing,
+            # so a yellow first seen in quiet hours, or while Pushover was off,
+            # was marked as told and never sent. The mark now moves only on a
+            # send, so the next two-hourly poll tries again; the reserve itself
+            # is engaged above whatever happens to the message.
+            if self._send_pushover(title, body, priority):
+                self.store["storm_alerted_level"] = new_level
+                self._save_accumulators()   # persist NOW so a restart can't re-send this alert
 
         # De-escalation: level dropped back to none after an alert was sent
         elif new_level == "none" and alerted_idx > 0:
-            self._send_pushover(
-                "Storm Watch Cleared",
-                f"Storm/wind risk has passed for {loc_name}. "
-                "Normal battery management and export schedule resumed.",
+            if self._send_pushover(
+                "The weather warning has cleared",
+                f"The weather warning for {loc_name} has ended. The battery and "
+                f"export are back to their normal running.",
                 priority="0",
-            )
-            self.store["storm_alerted_level"] = "none"
-            self._save_accumulators()
+            ):
+                self.store["storm_alerted_level"] = "none"
+                self._save_accumulators()
 
     def _storm_active(self):
         """True while any Met Office or MeteoAlarm warning (yellow, amber or red) stands."""
