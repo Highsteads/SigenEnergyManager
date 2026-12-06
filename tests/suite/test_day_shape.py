@@ -718,13 +718,17 @@ class TestRecorderIsHonestAtMidnight(unittest.TestCase):
             self.assertEqual(gap, timedelta(seconds=plugin.ENERGY_VAR_INTERVAL))
 
     def test_a_stale_anchor_time_is_not_trusted(self):
+        # Review 06-12-2026, finding 69: five hours of energy is no longer written
+        # as one row under a thirty-minute label. No row is written and the
+        # record starts again from now (the full pins are in
+        # test_review_2026_12_06_tick.TestALongGapIsNotShownAsOneHalfHour).
         with tempfile.TemporaryDirectory() as tmp:
             anchor = (datetime.now() - timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M:%S")
             p = self._plugin_with_anchor(tmp, anchor)
-            p._log_halfhourly_to_db_impl()
-            start, end, _home = self._row(tmp)
-            gap = datetime.fromisoformat(end) - datetime.fromisoformat(start)
-            self.assertEqual(gap, timedelta(seconds=plugin.ENERGY_VAR_INTERVAL))
+            with unittest.mock.patch.object(plugin, "log"):
+                p._log_halfhourly_to_db_impl()
+            self.assertIsNone(self._row(tmp))
+            self.assertNotEqual(p.store["hh_anchor_at"], anchor)
 
     def test_the_seed_records_its_time(self):
         with tempfile.TemporaryDirectory() as tmp:

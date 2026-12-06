@@ -21,6 +21,21 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.150.20 - 6 December 2026
+
+Deep review 06-Dec-2026, batch B (tick and threads): findings 1, 2, 8, 9, 10, 13, 14, 25, 26, 28, 36, 37, 61, 66, 67, 68, 69, 92, 104, 136, 141.
+
+- New `tick_stages.py`: each `_tick` stage runs in its own guard (StopThread and non-Exception errors pass through), a failing stage logs one traceback then at most one per 10 minutes with a count, and is retried after min(its interval, 60 s). `startup_step` gives each start-up step its own ERROR.
+- `_ensure_plugin_log` never raises; `_write_site_config` falls back to stock uplifts and the blended profile so the file is always written.
+- `shutdown` closes the plugin log last; `wake_up` stops a dashboard still held before starting a new one.
+- Flux: a supervisor exception releases with `preempted=False` (no 5-minute stand-down, claim kept if the hand-back is unconfirmed); `_flux_recover_while_disabled` is guarded; `flux_manual_preempt` expires after the cooldown while Flux is off.
+- `economics.DAILY_HISTORY_LOCK`: held only around re-read, merge by date and atomic write, never across a network call; order is `_state_lock` then the history lock. Flux rate keys are written in one block under `_state_lock`.
+- `_settle_whole_house_costs` stops at the first failed fetch, 2 days per 6-hour cycle taking turns; gas asked only when a gas meter is configured.
+- Midnight: the Kraken read happens before `_state_lock` and the export sync after it (`_midnight_task_due`, `_check_midnight_impl`, `_write_daily_history`); the append is by date and keeps an existing record.
+- Half-hourly record: `hh_anchor_*` saved and restored as a complete set and saved at once after a row; anchors advance only after the commit; no battery reading means no row; a gap over 3 hours writes no row and logs one WARNING; restored anchors older than the last database row are not used.
+- Tests: `tests/suite/test_review_2026_12_06_tick.py` (80). Three existing tests changed to match (a BaseException sentinel, the stale-anchor case, a battery reading in two half-hourly harnesses). Suite 3136 to 3216.
+- Not changed: the export sync still makes up to seven fetches on the tick thread after the lock.
+
 ## v5.150.19 - 6 December 2026
 
 Deep review of 06-Dec-2026 (143 confirmed findings, none high), batch A: findings 3, 4, 5, 6, 7 and 11. battery_manager: `_calculate_24h_balance` takes its solar and need pair from `_refill_day_view`, and a new `_forecast_day_kwh` maps the forecast totals by date, so the half hour after midnight (forecast still dated yesterday) is right too and the flood gate judges the same day. New snapshot fields `forecast_date`, `forecast_valid`, `recent_pv_mean_kwh`; `ProfileMixin._forecast_validity` and `_recent_pv_mean_kwh` (mean of at least four settled days from daily_history.json); an unknown or partial forecast is no longer zero sun, and a Saving Session export is refused on one. `_disengage_to_safe_baseline` keeps the result of `set_self_consumption()` and sets `vpp_handback_pending` when it failed or Modbus is offline; `_retry_vpp_handback` stands down while Flux holds its claim. The Flux supervisor clears `flux_sale_paused_at` once an export decision is applied on the inverter. `_detect_tariff_from_kraken` asks for `meterPoint { mpan }`, skips another meter's agreement and an unclassifiable one, and returns None when nothing classifies. `validatePrefsConfigUi` gains `PREF_RANGE_CHECKS` (efficiency 50-100, export cap, reserve, site import limit and the SOC percentages); blank still passes. Tests: tests/suite/test_review_2026_12_06_decisions.py (63), suite 3073 to 3136.

@@ -448,7 +448,11 @@ class TariffsMixin:
         tried = getattr(self, "_grid_only_tried", None)
         if tried is None:
             tried = self._grid_only_tried = set()
-        changed = fetches = 0
+        # 1. WORK THE RATES OUT, with no lock held: this part asks Octopus (up to
+        # GRID_ONLY_BACKFILL_FETCHES requests of 15 s) and reads the half-hour
+        # record. The list read above is only a list of days to look at.
+        found = {}                                      # date -> grid-only rate
+        fetches = 0
         for rec in reversed(records[-max_days:]):       # newest first: the pages show those
             if not isinstance(rec, dict) or rec.get("grid_only_rate_p") is not None:
                 continue
@@ -473,15 +477,32 @@ class TariffsMixin:
             tried.add(date_str)
             if weighted is None:
                 continue
-            rec["grid_only_rate_p"]     = round(float(weighted), 4)
-            rec["grid_only_rate_basis"] = "weighted"
-            changed += 1
+            found[date_str] = round(float(weighted), 4)
+        if not found:
+            return 0
+
+        # 2. WRITE THEM, under the history lock, into the file as it stands NOW
+        # (review 06-12-2026). This wrote back the list read before the fetches,
+        # so a day the midnight task appended in between was lost for good.
+        def _apply(fresh):
+            done = 0
+            for rec in fresh:
+                if not isinstance(rec, dict) or rec.get("grid_only_rate_p") is not None:
+                    continue
+                rate = found.get(str(rec.get("date") or ""))
+                if rate is None:
+                    continue
+                rec["grid_only_rate_p"]     = rate
+                rec["grid_only_rate_basis"] = "weighted"
+                done += 1
+            return done
+
+        try:
+            changed = _update_daily_history(path, _apply, write=_atomic_write_json) or 0
+        except Exception as exc:                        # noqa: BLE001
+            log(f"[Economics] Could not save the grid-only rates: {exc}", level="WARNING")
+            return 0
         if changed:
-            try:
-                _atomic_write_json(path, records)
-            except Exception as exc:                    # noqa: BLE001
-                log(f"[Economics] Could not save the grid-only rates: {exc}", level="WARNING")
-                return 0
             self.logger.info(
                 f"[Economics] {changed} past {'day' if changed == 1 else 'days'} now "
                 f"{'has' if changed == 1 else 'have'} a grid-only price worked out half hour by half hour.")
@@ -755,7 +776,8 @@ class TariffsMixin:
             return 0
         if not isinstance(records, list):
             return 0
-        changed = 0
+        # 1. WEIGH THE DAYS, with no lock held (the half-hour record is read here).
+        found = []                    # (date, side, rate key, basis key, new rate)
         for rec in records[-max_days:]:
             if not isinstance(rec, dict):
                 continue
@@ -770,26 +792,45 @@ class TariffsMixin:
                     continue
                 if weighted is None:
                     continue
-                old = rec.get(rate_key)
-                rec[rate_key]  = round(float(weighted), 4)
-                rec[basis_key] = "weighted"
-                rec[f"{rate_key}_provisional"] = old
-                self._resettle_day_money(rec)
-                changed += 1
-                try:
-                    shown = datetime.strptime(date_str, "%Y-%m-%d")
-                    shown = f"{shown.day} {shown:%B}"
-                except ValueError:
-                    shown = date_str
-                log(f"[Economics] {shown} re-priced at the {side} prices Octopus has now "
-                    f"published: {float(weighted):.2f}p a kWh, in place of the provisional "
-                    f"{float(old or 0):.2f}p.")
-        if changed:
+                found.append((date_str, side, rate_key, basis_key, round(float(weighted), 4)))
+        if not found:
+            return 0
+
+        # 2. WRITE THEM, under the history lock, into the file as it stands NOW
+        # (review 06-12-2026): a row is changed only if it is still provisional,
+        # and the settled money is worked out again from the fresh row, so a day
+        # appended or settled since the read above is kept as it is.
+        done = []                     # (date, side, new rate, old rate)
+
+        def _apply(fresh):
+            for date_str, side, rate_key, basis_key, weighted in found:
+                for rec in fresh:
+                    if not isinstance(rec, dict) or str(rec.get("date") or "") != date_str:
+                        continue
+                    if rec.get(basis_key) != "provisional":
+                        continue
+                    old = rec.get(rate_key)
+                    rec[rate_key]  = weighted
+                    rec[basis_key] = "weighted"
+                    rec[f"{rate_key}_provisional"] = old
+                    self._resettle_day_money(rec)
+                    done.append((date_str, side, weighted, old))
+            return len(done)
+
+        try:
+            changed = _update_daily_history(path, _apply, write=_atomic_write_json) or 0
+        except Exception as exc:                        # noqa: BLE001
+            log(f"[Economics] Could not save the re-priced days: {exc}", level="WARNING")
+            return 0
+        for date_str, side, weighted, old in done:
             try:
-                _atomic_write_json(path, records)
-            except Exception as exc:                    # noqa: BLE001
-                log(f"[Economics] Could not save the re-priced days: {exc}", level="WARNING")
-                return 0
+                shown = datetime.strptime(date_str, "%Y-%m-%d")
+                shown = f"{shown.day} {shown:%B}"
+            except ValueError:
+                shown = date_str
+            log(f"[Economics] {shown} re-priced at the {side} prices Octopus has now "
+                f"published: {float(weighted):.2f}p a kWh, in place of the provisional "
+                f"{float(old or 0):.2f}p.")
         return changed
 
     @staticmethod
@@ -849,6 +890,17 @@ class TariffsMixin:
         """
         if not self.octopus or _flux_strategy is None:
             return
+
+        # EVERY STORE WRITE BELOW IS MADE UNDER _state_lock (review 06-12-2026).
+        # This runs on the Octopus worker, or on Indigo's thread from a menu, and
+        # wrote the evidence, the two schedules and the stamp as separate
+        # unlocked assignments, so the supervisor (which reads them under the
+        # lock) could see new import prices beside old export ones for a tick.
+        # The network calls stay outside the lock: fetch unlocked, merge locked.
+        def _problem(text):
+            with self._state_lock:
+                self.store["flux_rates_problem"] = text
+
         try:
             # FAIL CLOSED. A failed account read CLEARS the evidence rather than
             # leaving the last one standing: keeping stale proof while stamping
@@ -865,11 +917,13 @@ class TariffsMixin:
                 # holds to FLUX_ACCOUNT_EVIDENCE_MAX_AGE_S, and nothing here
                 # re-stamps it or the prices. A read that SUCCEEDS and says the
                 # house is not on Flux still replaces it at once.
-                self.store["flux_rates_problem"] = (
-                    "the account's agreements could not be read this time; the last "
-                    "proof stands until it is too old")
+                _problem("the account's agreements could not be read this time; the last "
+                         "proof stands until it is too old")
                 return
-            self.store["flux_account_evidence"] = evidence
+            # The proof is published at once, ahead of the prices: a read that
+            # says the house has left Flux must not wait for six rate fetches.
+            with self._state_lock:
+                self.store["flux_account_evidence"] = evidence
             imp_agreement = evidence.get("import") or {}
             exp_agreement = evidence.get("export") or {}
             # THE BILLED PRODUCT, never a probe. `_probe_product_by_prefix`
@@ -882,9 +936,8 @@ class TariffsMixin:
             imp_tariff = imp_agreement.get("tariff_code")
             exp_tariff = exp_agreement.get("tariff_code")
             if not (imp_code and exp_code and imp_tariff and exp_tariff):
-                self.store["flux_rates_problem"] = (
-                    "the account's own Flux import and export products could not both "
-                    "be identified, and no probed product may stand in for them")
+                _problem("the account's own Flux import and export products could not both "
+                         "be identified, and no probed product may stand in for them")
                 return
             # YESTERDAY, today and tomorrow. Yesterday is not optional: the
             # daily history is written just after midnight for the day that has
@@ -915,15 +968,17 @@ class TariffsMixin:
                            + "; keeping the last good schedule")
                 if self.store.get("flux_rates_problem") != problem:
                     log(f"[Flux] {problem[0].upper()}{problem[1:]}", level="WARNING")
-                self.store["flux_rates_problem"] = problem
+                _problem(problem)
                 return
             if not imp or not exp:
-                self.store["flux_rates_problem"] = "the Flux rate schedules came back empty"
+                _problem("the Flux rate schedules came back empty")
                 return
-            self.store["flux_import_slots"]  = imp
-            self.store["flux_export_slots"]  = exp
-            self.store["flux_rates_at"]      = time.time()
-            self.store["flux_rates_problem"] = ""
+            # Both schedules, the stamp and the cleared problem in ONE step.
+            with self._state_lock:
+                self.store["flux_import_slots"]  = imp
+                self.store["flux_export_slots"]  = exp
+                self.store["flux_rates_at"]      = time.time()
+                self.store["flux_rates_problem"] = ""
             # 5.129.2: a day valued on carried prices gets the published ones now.
             try:
                 self._reprice_provisional_days()
@@ -934,7 +989,7 @@ class TariffsMixin:
             except Exception as exc:                    # noqa: BLE001
                 self.logger.debug(f"[Economics] grid-only backfill failed: {exc!r}")
         except Exception as exc:                        # noqa: BLE001
-            self.store["flux_rates_problem"] = f"{type(exc).__name__}: {exc}"
+            _problem(f"{type(exc).__name__}: {exc}")
             self.logger.debug(f"[Flux] rate refresh failed: {exc!r}")
 
     def _log_tariff_override_setting(self):

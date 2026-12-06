@@ -27,6 +27,7 @@ rates, so an absent field is the normal case rather than an edge one.
 import json
 import logging
 import os
+import threading
 from datetime import datetime, timedelta, timezone   # noqa: F401  (used by moved code)
 
 import london_time
@@ -46,6 +47,52 @@ def _atomic_write_json(path, data, indent=2):
     os.replace(tmp, path)
 
 
+# ONE LOCK FOR daily_history.json (review 06-12-2026, findings 2 and 61).
+#
+# Four writers each read the whole file, changed it in memory and wrote the whole
+# list back: the midnight append and the cost settle on the tick thread, and the
+# re-pricing and the grid-only backfill on the Octopus worker (or on Indigo's
+# thread, from a menu refresh). Nothing serialised them. The atomic replace
+# stopped a torn file but not a lost update: a worker that read before the
+# midnight append and wrote after it removed the day just ended, for good.
+#
+# The rules every writer follows:
+#   * the lock is held only to re-read the file, change it and write it back,
+#     never across a network call or a long calculation;
+#   * the change is worked out beforehand and applied BY DATE to the list read
+#     inside the lock, so a row another writer added or changed in between is
+#     kept;
+#   * the plugin's _state_lock may be held when this lock is taken (the midnight
+#     task does), and is NEVER taken while this one is held.
+#
+# Re-entrant, and module-level: every Plugin and every Economics object in one
+# process writes the same file.
+DAILY_HISTORY_LOCK = threading.RLock()
+
+
+def update_daily_history(path, apply, write=None):
+    """Change daily_history.json under DAILY_HISTORY_LOCK.
+
+    Reads the file afresh, hands the list to `apply(records)`, and writes the
+    list back when apply returns a true value. Returns what apply returned, or
+    None when the file is missing or is not a JSON list (nothing is written).
+    A write that fails raises to the caller, which has its own words for it.
+    `write` is the caller's own atomic writer; the default is this module's.
+    """
+    with DAILY_HISTORY_LOCK:
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                records = json.load(fh)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(records, list):
+            return None
+        changed = apply(records)
+        if changed:
+            (write or _atomic_write_json)(path, records)
+        return changed
+
+
 class Economics:
     """Cost settlement and the economics summaries, over a daily-history file.
 
@@ -56,6 +103,13 @@ class Economics:
     """
 
     COST_SETTLE_WINDOW_DAYS = 14   # settle whole-house cost for the last N days
+    # At most this many days are asked of Octopus in one settle cycle (review
+    # 06-12-2026, finding 8). The settle runs on the plugin's 10-second tick, and
+    # each day costs up to two requests of up to 15 s: fourteen days in one pass
+    # could hold the Modbus poll and the Flux supervisor for minutes. Two days is
+    # at most four requests a cycle; the days not asked this time go first next
+    # time, so a backlog still clears, two days every six hours.
+    COST_SETTLE_MAX_DAYS_PER_CYCLE = 2
     COST_SETTLE_MIN_SLOTS   = 46   # require a (near-)complete electricity day (of 48)
     COST_SETTLE_MAX_MISSING = 2    # ...i.e. at most 2 half-hours short of the real day
 
@@ -797,6 +851,17 @@ class Economics:
         gating signal — a day only settles once Octopus has its gas data.  Export
         revenue uses the Sigen-measured daily export (final at midnight, ~0.02%
         accurate) so it needs no settlement wait.
+
+        Review 06-12-2026, in two parts so that no lock is held across the network:
+          1. ASK (no lock): read the file, pick the days to ask about, fetch their
+             consumption. The loop stops at the first fetch that FAILS (None or an
+             exception: Octopus is down or slow, and each further day would cost
+             another timeout on the tick thread), and asks about at most
+             COST_SETTLE_MAX_DAYS_PER_CYCLE days.
+          2. WRITE (DAILY_HISTORY_LOCK): read the file again, and settle each
+             fetched day on the row as it stands NOW, by date. A row another
+             writer added or re-priced in between is kept, and the money is worked
+             out from the fresh row.
         """
         if not self.octopus:
             return
@@ -806,7 +871,7 @@ class Economics:
                 records = json.load(f)
         except (OSError, ValueError):
             return
-        if not records:
+        if not records or not isinstance(records, list):
             return
 
         try:
@@ -819,30 +884,58 @@ class Economics:
             self.logger.debug("[CostSettle] No ledger rates yet — skipping this cycle")
             return
         elec_standing_p = fin["elec"].get("standing_p")
-        fin_elec_unit_p = fin["elec"].get("unit_p")
         gas_unit_p      = (fin.get("gas") or {}).get("unit_p")     if has_gas_meter else 0.0
         gas_standing_p  = (fin.get("gas") or {}).get("standing_p") if has_gas_meter else 0.0
-        fin_export_p    = (fin.get("export") or {}).get("unit_p")
         # Electricity rates are always required; gas rates only when a gas meter exists.
         if elec_standing_p is None or (has_gas_meter and None in (gas_unit_p, gas_standing_p)):
             self.logger.debug("[CostSettle] Ledger missing standing/gas rates — skipping")
             return
+        ledger = {
+            "elec_standing_p": elec_standing_p,
+            "elec_unit_p":     fin["elec"].get("unit_p"),
+            "gas_unit_p":      gas_unit_p,
+            "gas_standing_p":  gas_standing_p,
+            "export_p":        (fin.get("export") or {}).get("unit_p"),
+        }
 
-        by_date = {r.get("date"): r for r in records if r.get("date")}
+        by_date = {r.get("date"): r for r in records
+                   if isinstance(r, dict) and r.get("date")}
         today   = self._today()
 
-        settled_n = 0
+        # The days still to settle, newest first, then the ones asked about
+        # longest ago first. Without that turn-taking the cap would be spent on
+        # the newest day or two every cycle (Octopus settles a day or more in
+        # arrears, so they are always unsettled) and an older day would wait
+        # for ever.
+        waiting = []
         for offset in range(1, self.COST_SETTLE_WINDOW_DAYS + 1):
             date_str = (today - timedelta(days=offset)).strftime("%Y-%m-%d")
             rec = by_date.get(date_str)
             if rec is None or rec.get("cost_settled"):
                 continue
+            waiting.append(date_str)
+        asked = getattr(self, "_settle_asked", None)
+        if asked is None:
+            asked = self._settle_asked = {}
+        for gone in [d for d in asked if d not in waiting]:
+            del asked[gone]
+        self._settle_cycle = getattr(self, "_settle_cycle", 0) + 1
+        waiting.sort(key=lambda d: asked.get(d, 0))            # stable: newest first within a turn
+
+        fetched = []                                           # (date, import kWh, gas kWh, gas m3)
+        for date_str in waiting[:self.COST_SETTLE_MAX_DAYS_PER_CYCLE]:
             try:
                 imp = self.octopus.get_import_kwh_for_date(date_str)
-                gas = self.octopus.get_gas_kwh_for_date(date_str)
             except Exception as exc:
                 self.logger.debug(f"[CostSettle] consumption fetch error {date_str}: {exc}")
-                continue
+                imp = None
+            if imp is None:
+                # The fetch itself failed. "No readings yet" is a dict with kwh
+                # None, handled below; None means Octopus did not answer.
+                self.logger.debug(f"[CostSettle] import fetch failed for {date_str} — "
+                                  f"leaving the other days for the next cycle")
+                break
+            asked[date_str] = self._settle_cycle
             # Import (electricity) must be present and is the DAY-COMPLETENESS signal:
             # a smart electricity meter always reports half-hourly, so 46+ of 48 slots
             # means the day is whole. Octopus settles ~a day in arrears, so the most
@@ -859,6 +952,11 @@ class Economics:
                 continue
             if imp.get("complete") is False:
                 continue
+            try:
+                import_kwh = float(imp["kwh"])
+            except (TypeError, ValueError):
+                self.logger.debug(f"[CostSettle] non-numeric import kWh for {date_str}; skipping")
+                continue
 
             # Gas: gate on FULL-DAY COVERAGE, not a 46-slot half-hourly count.
             # Many SMETS1 / daily-read gas meters report ONE reading per day (slots=1),
@@ -869,9 +967,19 @@ class Economics:
             # The `complete` flag (readings reach the end of the local day) is true
             # for a whole half-hourly day AND for a daily meter's single 24h reading,
             # but false for a partial day. A user with no gas meter settles on
-            # electricity alone.
+            # electricity alone, and is not asked about gas at all.
             if has_gas_meter:
-                if not gas or gas.get("kwh") is None:
+                try:
+                    gas = self.octopus.get_gas_kwh_for_date(date_str)
+                except Exception as exc:
+                    self.logger.debug(f"[CostSettle] consumption fetch error {date_str}: {exc}")
+                    gas = None
+                if gas is None:
+                    self.logger.debug(f"[CostSettle] gas fetch failed for {date_str} — "
+                                      f"leaving the other days for the next cycle")
+                    del asked[date_str]                        # not answered: first again next time
+                    break
+                if gas.get("kwh") is None:
                     continue   # gas meter configured but not settled yet — wait
                 if not gas.get("complete", False):
                     self.logger.debug(
@@ -887,70 +995,92 @@ class Economics:
             else:
                 gas_kwh = 0.0
                 gas_m3  = None
+            fetched.append((date_str, import_kwh, gas_kwh, gas_m3))
 
-            # Elec unit rate that applied on this day (saved at midnight); fall
-            # back to the current ledger rate only if the row never captured one.
-            try:
-                elec_unit_p = float(rec.get("rate_today_p"))
-            except (TypeError, ValueError):
-                elec_unit_p = fin_elec_unit_p
-            if elec_unit_p is None:
-                continue
-            try:
-                export_rate_p = float(rec.get("export_rate_p"))
-            except (TypeError, ValueError):
-                export_rate_p = fin_export_p if fin_export_p is not None else DEFAULT_EXPORT_RATE_P
+        if not fetched:
+            return
 
-            try:
-                import_kwh = float(imp["kwh"])
-            except (TypeError, ValueError):
-                self.logger.debug(f"[CostSettle] non-numeric import kWh for {date_str}; skipping")
-                continue
-            try:
-                export_kwh = float(rec.get("grid_export_kwh", 0.0))
-            except (TypeError, ValueError):
-                export_kwh = 0.0
+        def _apply(fresh):
+            rows = {r.get("date"): r for r in fresh
+                    if isinstance(r, dict) and r.get("date")}
+            done = 0
+            for date_str, import_kwh, gas_kwh, gas_m3 in fetched:
+                rec = rows.get(date_str)
+                if rec is None or rec.get("cost_settled"):
+                    continue
+                fields = self._settled_cost_fields(rec, import_kwh, gas_kwh, gas_m3, ledger)
+                if fields is None:
+                    continue
+                rec.update(fields)
+                done += 1
+            return done
 
-            # Standing charges + gas unit rate: prefer the value saved on the
-            # day (tariff-change-proof); fall back to the current ledger only for
-            # older / backfilled rows that predate per-day capture.
-            def _day_rate(key, fallback):
-                v = rec.get(key)
-                try:
-                    return float(v) if v is not None else fallback
-                except (TypeError, ValueError):
-                    return fallback
-            day_elec_standing_p = _day_rate("elec_standing_p_day", elec_standing_p)
-            day_gas_unit_p      = _day_rate("gas_unit_p_day",      gas_unit_p)
-            day_gas_standing_p  = _day_rate("gas_standing_p_day",  gas_standing_p)
-
-            elec_unit_cost = import_kwh * elec_unit_p / 100.0
-            elec_standing  = day_elec_standing_p / 100.0
-            gas_unit_cost  = gas_kwh * day_gas_unit_p / 100.0
-            gas_standing   = day_gas_standing_p / 100.0
-            bill           = elec_unit_cost + elec_standing + gas_unit_cost + gas_standing
-            export_rev     = export_kwh * export_rate_p / 100.0
-            net            = export_rev - bill
-
-            rec.update({
-                "import_kwh_octo":      round(import_kwh, 3),
-                "gas_m3":               round(gas_m3, 3) if gas_m3 is not None else None,
-                "gas_kwh":              round(gas_kwh, 3),
-                "elec_unit_cost_gbp":   round(elec_unit_cost, 2),
-                "elec_standing_gbp":    round(elec_standing, 2),
-                "gas_unit_cost_gbp":    round(gas_unit_cost, 2),
-                "gas_standing_gbp":     round(gas_standing, 2),
-                "whole_house_bill_gbp": round(bill, 2),
-                "export_revenue_gbp":   round(export_rev, 2),
-                "wh_net_gbp":           round(net, 2),
-                "covered":              bool(export_rev >= bill),
-                "cost_settled":         True,
-            })
-            settled_n += 1
-
+        try:
+            settled_n = update_daily_history(path, _apply)
+        except Exception as e:
+            self.logger.error(f"[CostSettle] Cannot write daily history: {e}")
+            return
         if settled_n:
+            self.logger.info(f"[CostSettle] Settled whole-house cost for {settled_n} day(s)")
+
+    @staticmethod
+    def _settled_cost_fields(rec, import_kwh, gas_kwh, gas_m3, ledger):
+        """The settled-cost fields for one history row, or None when the row has no
+        electricity unit rate to value it at. Pure: the row is read, not changed.
+
+        `ledger` holds the current Kraken rates, used only where the row did not
+        capture its own on the day.
+        """
+        # Elec unit rate that applied on this day (saved at midnight); fall
+        # back to the current ledger rate only if the row never captured one.
+        try:
+            elec_unit_p = float(rec.get("rate_today_p"))
+        except (TypeError, ValueError):
+            elec_unit_p = ledger.get("elec_unit_p")
+        if elec_unit_p is None:
+            return None
+        try:
+            export_rate_p = float(rec.get("export_rate_p"))
+        except (TypeError, ValueError):
+            fin_export_p  = ledger.get("export_p")
+            export_rate_p = fin_export_p if fin_export_p is not None else DEFAULT_EXPORT_RATE_P
+        try:
+            export_kwh = float(rec.get("grid_export_kwh", 0.0))
+        except (TypeError, ValueError):
+            export_kwh = 0.0
+
+        # Standing charges + gas unit rate: prefer the value saved on the
+        # day (tariff-change-proof); fall back to the current ledger only for
+        # older / backfilled rows that predate per-day capture.
+        def _day_rate(key, fallback):
+            v = rec.get(key)
             try:
-                _atomic_write_json(path, records)
-                self.logger.info(f"[CostSettle] Settled whole-house cost for {settled_n} day(s)")
-            except Exception as e:
-                self.logger.error(f"[CostSettle] Cannot write daily history: {e}")
+                return float(v) if v is not None else fallback
+            except (TypeError, ValueError):
+                return fallback
+        day_elec_standing_p = _day_rate("elec_standing_p_day", ledger.get("elec_standing_p"))
+        day_gas_unit_p      = _day_rate("gas_unit_p_day",      ledger.get("gas_unit_p"))
+        day_gas_standing_p  = _day_rate("gas_standing_p_day",  ledger.get("gas_standing_p"))
+
+        elec_unit_cost = import_kwh * elec_unit_p / 100.0
+        elec_standing  = day_elec_standing_p / 100.0
+        gas_unit_cost  = gas_kwh * day_gas_unit_p / 100.0
+        gas_standing   = day_gas_standing_p / 100.0
+        bill           = elec_unit_cost + elec_standing + gas_unit_cost + gas_standing
+        export_rev     = export_kwh * export_rate_p / 100.0
+        net            = export_rev - bill
+
+        return {
+            "import_kwh_octo":      round(import_kwh, 3),
+            "gas_m3":               round(gas_m3, 3) if gas_m3 is not None else None,
+            "gas_kwh":              round(gas_kwh, 3),
+            "elec_unit_cost_gbp":   round(elec_unit_cost, 2),
+            "elec_standing_gbp":    round(elec_standing, 2),
+            "gas_unit_cost_gbp":    round(gas_unit_cost, 2),
+            "gas_standing_gbp":     round(gas_standing, 2),
+            "whole_house_bill_gbp": round(bill, 2),
+            "export_revenue_gbp":   round(export_rev, 2),
+            "wh_net_gbp":           round(net, 2),
+            "covered":              bool(export_rev >= bill),
+            "cost_settled":         True,
+        }

@@ -288,9 +288,15 @@ class TestSleepLatch(unittest.TestCase):
         p = _mk()
         p.store["mac_asleep_at"]  = 100000.0
         p.store["last_log_check"] = 0.0
+        # The marker is a BaseException: since the review of 06-12-2026 the tick
+        # runs each stage by itself and swallows an ordinary Exception, so a
+        # RuntimeError from the first stage no longer leaves _tick.
+        class _Ran(BaseException):
+            pass
+
         with patch.object(plugin, "log"), \
-                patch.object(plugin, "_ensure_plugin_log", side_effect=RuntimeError("ran")):
-            with self.assertRaises(RuntimeError):      # the tick went on to real work
+                patch.object(plugin, "_ensure_plugin_log", side_effect=_Ran("ran")):
+            with self.assertRaises(_Ran):              # the tick went on to real work
                 p._tick(100000.0 + p.SLEEP_LATCH_MAX_S + 1)
         self.assertIsNone(p.store["mac_asleep_at"])
 

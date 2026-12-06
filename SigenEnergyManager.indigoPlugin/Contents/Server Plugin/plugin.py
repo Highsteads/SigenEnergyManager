@@ -127,8 +127,9 @@
 #              Claude Sonnet 5.5 (5.150.17 - the battery decision engine moves to plugin_manager.py, unchanged)
 #              Claude Sonnet 5.5 (5.150.18 - the last VPP, ledger and Flux helpers move to their mixins, unchanged)
 #              Claude Fable 5.2 (5.150.19 - deep review batch A: after-midnight import day, unknown forecast, pause hand-back, Flux restart bar, Kraken tariff fallback, settings range checks)
+#              Claude Fable 5.2 (5.150.20 - deep review batch B: tick isolation, history lock, half-hourly anchors)
 # Date:        06-12-2026 UK
-# Version:     5.150.19
+# Version:     5.150.20
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of
@@ -399,6 +400,11 @@ from battery_manager  import (
 from axle_api      import AxleAPI
 from storm_watch   import check_storm_level, check_met_office_level  # noqa: F401  (used by the methods in plugin_resilience.py)
 from economics     import Economics  # noqa: F401  (used by the methods in plugin_accounting.py)
+# One lock for daily_history.json, shared by every writer (review 06-12-2026).
+# Used by the methods in plugin_accounting.py and plugin_tariffs.py.
+from economics     import DAILY_HISTORY_LOCK as _DAILY_HISTORY_LOCK    # noqa: F401
+from economics     import update_daily_history as _update_daily_history  # noqa: F401
+import tick_stages as _tick_stages
 from web_dashboard import (WebDashboard,
                            DASHBOARD_BIND_ALL,  # noqa: F401  (used by the methods in plugin_dashboard.py)
                            DASHBOARD_BIND_LOOPBACK)  # noqa: F401  (used by the methods in plugin_dashboard.py)
@@ -1470,13 +1476,28 @@ def _ensure_plugin_log(data_dir):
             _plugin_log_fh.close()
         except Exception:
             pass
-    log_dir  = os.path.join(data_dir, "logs")
-    os.makedirs(log_dir, exist_ok=True)
-    log_path = os.path.join(log_dir, f"{today}.log")
+    # The plugin's own log file is a convenience, and nothing that goes wrong
+    # with it may raise (review 06-12-2026): this is the first line of startup()
+    # and the first stage of every tick, so a logs folder that could not be made
+    # (a file of that name, a lost permission) stopped the plugin starting, or
+    # stopped every control stage. Without the file, log() still writes to the
+    # Indigo event log, and the tick tries the folder again in an hour.
+    _plugin_log_fh = None
     try:
+        log_dir  = os.path.join(data_dir, "logs")
+        os.makedirs(log_dir, exist_ok=True)
+        log_path = os.path.join(log_dir, f"{today}.log")
         _plugin_log_fh = open(log_path, "a", encoding="utf-8")  # noqa: SIM115
-    except Exception:
+    except Exception as exc:                            # noqa: BLE001
         _plugin_log_fh = None
+        try:
+            indigo.server.log(
+                f"[Log] The plugin's own log file could not be opened ({exc!r}); "
+                f"lines go to the event log only until it can be",
+                level=logging.WARNING)
+        except Exception:                               # noqa: BLE001
+            pass
+        return
     _plugin_log_date = today
     # Purge log files older than 14 days
     cutoff = datetime.now() - timedelta(days=14)
@@ -2425,7 +2446,13 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
         self._load_home_profile()   # restore accumulated inverter profile from disk
 
     def startup(self):
-        _ensure_plugin_log(self.data_dir)
+        # EACH STEP FAILS BY ITSELF (review 06-12-2026). Most steps had no guard,
+        # so one exception skipped everything after it: the flood-prevention
+        # rehydrate, the web dashboard, the pause variable, the settings file.
+        # A step that raises now logs one ERROR naming it and the rest carry on.
+        step = _tick_stages.startup_step
+        with step(self, "plugin log file"):
+            _ensure_plugin_log(self.data_dir)
         log(f"{PLUGIN_NAME} v{self.pluginVersion} starting")
 
         # ── Pref migrations ──────────────────────────────────────────────────
@@ -2433,13 +2460,14 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
         # above the 10% health floor on poor solar days.  Direct file edits are
         # overwritten by Indigo on shutdown, so we correct the value here and
         # let Indigo persist it naturally.
-        _dawn_target = _as_float(self.pluginPrefs.get("dawnSocTarget"), "10")
-        if _dawn_target < 15.0:
-            self.pluginPrefs["dawnSocTarget"] = "15"
-            log(
-                f"[Migration] dawnSocTarget raised from {_dawn_target:.0f}% to 15% "
-                f"(minimum recommended to buffer above 10% health floor)"
-            )
+        with step(self, "dawn target migration"):
+            _dawn_target = _as_float(self.pluginPrefs.get("dawnSocTarget"), "10")
+            if _dawn_target < 15.0:
+                self.pluginPrefs["dawnSocTarget"] = "15"
+                log(
+                    f"[Migration] dawnSocTarget raised from {_dawn_target:.0f}% to 15% "
+                    f"(minimum recommended to buffer above 10% health floor)"
+                )
         # v5.104.0: the single `weekendKwh` override becomes one per weekend day.
         # Carried over here rather than left to the fallback in
         # _build_manager_snapshot, because the field is gone from PluginConfig.xml
@@ -2449,25 +2477,26 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
         # v5.105.0: `weekdayKwh` now means Tue-Fri, and Monday has its own field.
         # An existing weekday override is carried onto Monday so the upgrade does
         # not quietly hand Monday back to auto-calibration.
-        if not self.pluginPrefs.get("mondayKwh"):
-            _wd = self.pluginPrefs.get("weekdayKwh")
-            if _wd not in (None, "") and abs(_as_float(_wd, 22.0) - 22.0) > 1.0:
-                self.pluginPrefs["mondayKwh"] = str(_wd)
-                log(f"[Migration] weekdayKwh {_wd} carried over to mondayKwh — Monday is "
-                    f"its own figure now, so set it apart in Configure if your Monday differs")
+        with step(self, "daily use migration"):
+            if not self.pluginPrefs.get("mondayKwh"):
+                _wd = self.pluginPrefs.get("weekdayKwh")
+                if _wd not in (None, "") and abs(_as_float(_wd, 22.0) - 22.0) > 1.0:
+                    self.pluginPrefs["mondayKwh"] = str(_wd)
+                    log(f"[Migration] weekdayKwh {_wd} carried over to mondayKwh — Monday is "
+                        f"its own figure now, so set it apart in Configure if your Monday differs")
 
-        if not self.pluginPrefs.get("saturdayKwh") and not self.pluginPrefs.get("sundayKwh"):
-            _legacy = self.pluginPrefs.get("weekendKwh")
-            # Only a real override is worth carrying. The stored default means the
-            # user never touched it, auto-calibration owns the figure either way,
-            # and copying it across would only produce a startup line telling
-            # someone to reconsider a setting they have never set.
-            if _legacy not in (None, "") and abs(_as_float(_legacy, 30.0) - 30.0) > 1.0:
-                self.pluginPrefs["saturdayKwh"] = str(_legacy)
-                self.pluginPrefs["sundayKwh"]   = str(_legacy)
-                log(f"[Migration] weekendKwh {_legacy} carried over to both "
-                    f"saturdayKwh and sundayKwh — set them apart in Configure if "
-                    f"your Saturday and Sunday differ (they usually do)")
+            if not self.pluginPrefs.get("saturdayKwh") and not self.pluginPrefs.get("sundayKwh"):
+                _legacy = self.pluginPrefs.get("weekendKwh")
+                # Only a real override is worth carrying. The stored default means the
+                # user never touched it, auto-calibration owns the figure either way,
+                # and copying it across would only produce a startup line telling
+                # someone to reconsider a setting they have never set.
+                if _legacy not in (None, "") and abs(_as_float(_legacy, 30.0) - 30.0) > 1.0:
+                    self.pluginPrefs["saturdayKwh"] = str(_legacy)
+                    self.pluginPrefs["sundayKwh"]   = str(_legacy)
+                    log(f"[Migration] weekendKwh {_legacy} carried over to both "
+                        f"saturdayKwh and sundayKwh — set them apart in Configure if "
+                        f"your Saturday and Sunday differ (they usually do)")
 
         # (The v5.9 pollInterval 60/120 -> 10s migration was DELETED in v5.43:
         # it had no one-shot gate, so a user deliberately choosing the
@@ -2475,8 +2504,10 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
         # on every restart, forever. Anyone on the pre-5.9 legacy default has
         # long since been migrated — ~30 versions have passed.)
 
-        self._init_modules()
-        self._init_timeseries_db()
+        with step(self, "module set-up"):
+            self._init_modules()
+        with step(self, "half-hourly database"):
+            self._init_timeseries_db()
         if self.forecast:
             # (The bias correction is loaded in _init_modules, review 02-10-2026.)
             # v5.106.0: reconstruct any accuracy record whose actual PV was lost to
@@ -2490,8 +2521,9 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
         # Pre-populate latest_forecast_data from disk cache so the first manager
         # evaluation has forecast data available (disk cache was loaded in
         # OpenMeteoForecast.__init__; this propagates it into plugin.py's dict).
-        self._refresh_forecast()
-        self.store["last_forecast"] = time.time()
+        with step(self, "first solar forecast"):
+            self._refresh_forecast()
+            self.store["last_forecast"] = time.time()
 
         # Rehydrate flood prevention target SOC from pluginPrefs.
         # If the plugin restarts mid-pre-drain, the inverter still has its
@@ -2501,35 +2533,40 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
         # Clear any stale persisted import charge-cutoff: the backstop does not
         # survive a restart (register parked at 100% by _init_modules above) so a
         # leftover pref would make _verify_ems_registers expect the wrong value.
-        if self.pluginPrefs.get("importChargeCutoffPct", ""):
-            self._set_import_cutoff(None)
+        with step(self, "import charge limit reset"):
+            if self.pluginPrefs.get("importChargeCutoffPct", ""):
+                self._set_import_cutoff(None)
 
-        _flood_prev_str = self.pluginPrefs.get("floodPrevTargetSoc", "")
-        if _flood_prev_str:
-            try:
-                _flood_prev_val = float(_flood_prev_str)
-                if _flood_prev_val > 0:
-                    self.store["flood_prev_target_soc"] = _flood_prev_val
-                    self.store["export_active"]         = True
-                    # 5.141.0: shutdown now lowers 40048, so the floor is put back
-                    # by the first connected verify pass.
-                    self.store["raised_floor_unconfirmed"] = True
-                    log(
-                        f"[Manager] Flood prevention rehydrated from prefs: "
-                        f"target {_flood_prev_val:.0f}% — pre-drain still in progress"
-                    )
-            except (ValueError, TypeError):
-                pass
+        with step(self, "flood prevention rehydrate"):
+            _flood_prev_str = self.pluginPrefs.get("floodPrevTargetSoc", "")
+            if _flood_prev_str:
+                try:
+                    _flood_prev_val = float(_flood_prev_str)
+                    if _flood_prev_val > 0:
+                        self.store["flood_prev_target_soc"] = _flood_prev_val
+                        self.store["export_active"]         = True
+                        # 5.141.0: shutdown now lowers 40048, so the floor is put back
+                        # by the first connected verify pass.
+                        self.store["raised_floor_unconfirmed"] = True
+                        log(
+                            f"[Manager] Flood prevention rehydrated from prefs: "
+                            f"target {_flood_prev_val:.0f}% — pre-drain still in progress"
+                        )
+                except (ValueError, TypeError):
+                    pass
 
         # Resume an in-progress Axle VPP window if the plugin restarted mid-event.
         # The window was restored from accumulators.json by _load_accumulators;
         # this makes the time-based resume/cleanup decision now modbus is up.
-        self._rehydrate_vpp_state()
+        with step(self, "Axle window resume"):
+            self._rehydrate_vpp_state()
 
         # Set initial state images for all devices that already exist
         # (deviceStartComm handles newly created devices; this handles existing ones on reload)
-        for dev in indigo.devices.iter("self"):
-            self._set_device_initial_state(dev)
+        with step(self, "device states"):
+            for dev in indigo.devices.iter("self"):
+                with step(self, "one device's state"):
+                    self._set_device_initial_state(dev)
         log(f"{PLUGIN_NAME} ready")
 
         try:
@@ -2554,17 +2591,21 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
 
         # Write the shared site_config.json so the companion optimiser script
         # always uses the same numbers as the plugin (no constant drift).
-        self._write_site_config()
+        with step(self, "site_config.json"):
+            self._write_site_config()
 
         # 5.147.6: the bank-first ON/OFF line is no longer logged at start-up
         # (CliveS, 25-Nov-2026); it still is on a settings save. Only the
         # warning for a threshold above the clamp can speak here.
-        self._log_bank_first_setting(at_startup=True)
-        self._log_tariff_override_setting()
+        with step(self, "bank-first setting check"):
+            self._log_bank_first_setting(at_startup=True)
+        with step(self, "tariff override check"):
+            self._log_tariff_override_setting()
         # 5.147.7: the Saving Sessions, Happy Hour and Axle account "is ON"
         # lines are logged on a settings save only (CliveS, 25-Nov-2026). The
         # warnings stay: a forced tariff above, a Happy Hour mismatch here.
-        self._log_saving_session_auto_join_setting(at_startup=True)
+        with step(self, "Saving Sessions setting check"):
+            self._log_saving_session_auto_join_setting(at_startup=True)
 
         # Auto-update check (best-effort, daily-cached, fully silent on failure).
         try:
@@ -2663,11 +2704,18 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
             # so the week still averages the profile. v5.90.0 published the raw sum
             # as the weekday and sum x uplift as the weekend, so the optimiser's
             # need figure sat 0.9 kWh above the plugin's own in the same message.
+            # Review 06-12-2026: neither helper below may stop the file being
+            # written. A failure falls back to the stock uplifts, or to the
+            # blended profile, and says so.
+            _mon_u = MONDAY_UPLIFT_DEFAULT
+            _sat_u, _sun_u = SATURDAY_UPLIFT_DEFAULT, SUNDAY_UPLIFT_DEFAULT
             if hasattr(self, "store"):
-                _mon_u, _sat_u, _sun_u = self._measured_day_uplifts()
-            else:
-                _mon_u = MONDAY_UPLIFT_DEFAULT
-                _sat_u, _sun_u = SATURDAY_UPLIFT_DEFAULT, SUNDAY_UPLIFT_DEFAULT
+                try:
+                    _mon_u, _sat_u, _sun_u = self._measured_day_uplifts()
+                except Exception as exc:                # noqa: BLE001
+                    self.logger.warning(
+                        f"[SiteConfig] Measured day uplifts unavailable ({exc!r}); "
+                        f"the shared file carries the stock ones")
             _tf_scale, _mon_scale, _sat_scale, _sun_scale = _need_scales(
                 _mon_u, _sat_u, _sun_u)
             _total = sum(profile_48)
@@ -2696,7 +2744,14 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
             hourly_sun = _hourly(_sun_scale)
             # 5.118.0/5.119.0: a weekday's own pattern once enough of that day
             # are measured, carrying the same day total as before.
-            _days_48 = self._day_profiles() if hasattr(self, "store") else {}
+            _days_48 = {}
+            if hasattr(self, "store"):
+                try:
+                    _days_48 = self._day_profiles() or {}
+                except Exception as exc:                # noqa: BLE001
+                    self.logger.warning(
+                        f"[SiteConfig] Per-day profiles unavailable ({exc!r}); "
+                        f"the shared file carries the blended profile")
             if len(_days_48.get(1) or []) == 48:
                 hourly_tf = {str(h): round(_days_48[1][2 * h] + _days_48[1][2 * h + 1], 4)
                              for h in range(24)}
@@ -2778,7 +2833,8 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
             # see a half-written copy.
             _atomic_write_json(path, data)
             self.logger.debug(f"[SiteConfig] Wrote shared config to {path}")
-        except OSError as exc:
+        except (OSError, TypeError, ValueError) as exc:
+            # TypeError / ValueError: a value json cannot write (review 06-12-2026).
             self.logger.warning(f"[SiteConfig] Cannot write {path}: {exc}")
 
     def variableUpdated(self, orig_var, new_var):
@@ -2838,16 +2894,22 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
                 log("[Web] Dashboard stopped")
             except Exception as exc:
                 log(f"[Web] Dashboard stop error: {exc}", level="ERROR")
+        # The plugin's own log file is closed LAST (review 06-12-2026). It was
+        # closed here, before the hand-back and the final save, so a hand-back
+        # that failed on stop was in the Indigo event log and missing from the
+        # file a later diagnosis would read.
         global _plugin_log_fh
-        if _plugin_log_fh is not None:
-            try:
-                _plugin_log_fh.close()
-            except Exception:
-                pass
-            _plugin_log_fh = None
-        if self.modbus is not None:
-            self._hand_back_for_stop(released)
-        self._save_accumulators()
+        try:
+            if self.modbus is not None:
+                self._hand_back_for_stop(released)
+            self._save_accumulators()
+        finally:
+            if _plugin_log_fh is not None:
+                try:
+                    _plugin_log_fh.close()
+                except Exception:
+                    pass
+                _plugin_log_fh = None
 
     # Seconds allowed for the ONE reconnect attempt shutdown makes. Indigo kills the
     # plugin about 22 s after asking it to stop; a TCP connect plus its probe read
@@ -2992,6 +3054,17 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
         log("Mac woke — restarting dashboard; modbus reconnects on next poll, manager re-evaluates within 60s")
         self.store["mac_asleep_at"] = None
         super().wake_up()
+        # Stop any dashboard still held before making a new one (review
+        # 06-12-2026). prepare_to_sleep stops it, but a wake with no sleep call
+        # before it, or a stop that failed, left the old server holding the
+        # port: the new bind then failed, and the old server was no longer
+        # reachable to stop.
+        _old = getattr(self, "web_dashboard", None)
+        if _old is not None:
+            try:
+                _old.stop()
+            except Exception as exc:
+                log(f"[Web] Could not stop the old dashboard on wake: {exc}", level="WARNING")
         try:
             self.web_dashboard = WebDashboard(
                 self, port=WEB_DASHBOARD_PORT,
@@ -3066,14 +3139,12 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
         try:
             while True:
                 now = time.time()
-                try:
+                # Each stage inside _tick is isolated (tick_stages.py), so this
+                # guard is only the last line of defence, for the few lines of
+                # the tick that sit outside a stage. Same rate limit as a stage:
+                # the first traceback at once, then one every ten minutes.
+                with _tick_stages.for_plugin(self).guard("tick", now):
                     self._tick(now)
-                except self.StopThread:
-                    raise
-                except Exception:
-                    self.logger.exception(
-                        "[Tick] Unhandled error in poll tick — continuing to next tick"
-                    )
                 # Sleep the REMAINDER of the interval, not the interval on TOP of
                 # the work. The tick was doing its work and then sleeping the full
                 # interval, so the real period was always (work + interval) and the
@@ -3149,25 +3220,40 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
                 return
             self.store["mac_asleep_at"] = None
             log("[Sleep] The Mac did not go to sleep after all — resuming control")
+        # EACH STAGE RUNS BY ITSELF (review 06-12-2026, tick_stages.py). One try
+        # used to cover the whole tick, so a stage that raised skipped every stage
+        # after it, on this tick and on each one that followed. `stage(...)`
+        # passes StopThread through, logs any other exception with a rate-limited
+        # traceback, backs the failed stage off (stamp and interval given) and
+        # lets the next stage run. It changes nothing while a stage is working:
+        # the order, the intervals and the stamps below are as they were.
+        stage = _tick_stages.for_plugin(self).guard
+
         # Date rotation only needs checking every ~hour (Phase 4C).  Skipping
         # the per-tick filesystem stat avoids 8,640 redundant calls/day.
-        if now - self.store.get("last_log_check", 0.0) >= 3600.0:
-            _ensure_plugin_log(self.data_dir)
-            self.store["last_log_check"] = now
+        # Stamped BEFORE the call, so a log folder that cannot be opened is
+        # tried again in an hour and not on every tick.
+        with stage("log file", now, "last_log_check", 3600.0):
+            if now - self.store.get("last_log_check", 0.0) >= 3600.0:
+                self.store["last_log_check"] = now
+                _ensure_plugin_log(self.data_dir)
 
         # 1. Modbus poll. Stamp BEFORE the call: the outage back-off inside
         # _apply_modbus_result pushes last_modbus into the future, and
         # stamping afterwards would clobber it (which is exactly what made
         # the v5.43.0 back-off silently ineffective — caught in the v5.45.0
         # locking review, pinned by test_outage_backoff_survives_the_tick).
-        if now - self.store["last_modbus"] >= getattr(self, "modbus_poll_s", MODBUS_POLL_INTERVAL):
-            self.store["last_modbus"] = now
-            self._poll_modbus()
+        with stage("inverter poll", now, "last_modbus",
+                   lambda: getattr(self, "modbus_poll_s", MODBUS_POLL_INTERVAL)):
+            if now - self.store["last_modbus"] >= getattr(self, "modbus_poll_s", MODBUS_POLL_INTERVAL):
+                self.store["last_modbus"] = now
+                self._poll_modbus()
 
         # 2. Solar forecast (before manager so decision always has fresh data)
-        if now - self.store["last_forecast"] >= FORECAST_FETCH_INTERVAL:
-            self._refresh_forecast()
-            self.store["last_forecast"] = now
+        with stage("solar forecast", now, "last_forecast", FORECAST_FETCH_INTERVAL):
+            if now - self.store["last_forecast"] >= FORECAST_FETCH_INTERVAL:
+                self._refresh_forecast()
+                self.store["last_forecast"] = now
 
         # 2b. Octopus Flux supervisor (draft, off by default). Runs on EVERY tick
         # and BEFORE the manager, deliberately:
@@ -3181,124 +3267,162 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
         # Costs nothing when the feature is off: one preference read and a return.
         # 5.147.0: BEFORE the supervisor, so that at 02:00 the warm-up has let go
         # by the time Flux plans and claims on the same tick.
-        self._cold_warmup_tick()
-        self._flux_supervisor_tick()
-        self._vpp_watch_carried_window()
-        self._stop_overnight_charge_at_cutoff()
+        with stage("cold-night warm-up", now):
+            self._cold_warmup_tick()
+        with stage("Flux supervisor", now):
+            self._flux_supervisor_tick()
+        with stage("carried Axle window watch", now):
+            self._vpp_watch_carried_window()
+        with stage("overnight charge cutoff", now):
+            self._stop_overnight_charge_at_cutoff()
 
         # 3. Battery manager evaluation (every 60s — matches Modbus poll frequency)
-        if now - self.store["last_manager"] >= MANAGER_EVAL_INTERVAL:
-            self._evaluate_manager()
-            self.store["last_manager"] = now
+        with stage("battery manager", now, "last_manager", MANAGER_EVAL_INTERVAL):
+            if now - self.store["last_manager"] >= MANAGER_EVAL_INTERVAL:
+                self._evaluate_manager()
+                self.store["last_manager"] = now
 
         # 4. Octopus rates — on a worker (review 02-10-2026). Inline, a run of
         #    Octopus timeouts (15 s each) held the whole tick: no Modbus poll and
         #    no Flux supervision from 18:55:41 to 18:58:51 on 1 Oct, inside a
         #    paid Axle window. The menu and action refreshes already run this
         #    on Indigo's own thread, so a second thread is nothing new for it.
-        if (now - self.store["last_octopus"] >= OCTOPUS_RATES_INTERVAL
-                and self._start_octopus_refresh()):
-            self.store["last_octopus"] = now
+        with stage("Octopus rates", now, "last_octopus", OCTOPUS_RATES_INTERVAL):
+            if (now - self.store["last_octopus"] >= OCTOPUS_RATES_INTERVAL
+                    and self._start_octopus_refresh()):
+                self.store["last_octopus"] = now
 
         # 5. Consumption profile (daily)
-        if now - self.store["last_profile"] >= OCTOPUS_PROFILE_INTERVAL:
-            self._refresh_consumption_profile()
-            self.store["last_profile"] = now
+        with stage("consumption profile", now, "last_profile", OCTOPUS_PROFILE_INTERVAL):
+            if now - self.store["last_profile"] >= OCTOPUS_PROFILE_INTERVAL:
+                self._refresh_consumption_profile()
+                self.store["last_profile"] = now
 
         # 5b. Whole-house cost settle (every 6h — backfill settled gas/import/cost)
-        if now - self.store.get("last_cost_settle", 0.0) >= COST_SETTLE_INTERVAL:
-            self._settle_whole_house_costs()
-            self.store["last_cost_settle"] = now
+        with stage("whole-house cost settle", now, "last_cost_settle", COST_SETTLE_INTERVAL):
+            if now - self.store.get("last_cost_settle", 0.0) >= COST_SETTLE_INTERVAL:
+                self._settle_whole_house_costs()
+                self.store["last_cost_settle"] = now
 
         # 6. VPP polling (adaptive)
-        vpp_interval = self._vpp_poll_interval()
-        if now - self.store["last_vpp"] >= vpp_interval:
-            self._poll_vpp()
-            self.store["last_vpp"] = now
+        with stage("Axle VPP poll", now, "last_vpp", self._vpp_poll_interval):
+            vpp_interval = self._vpp_poll_interval()
+            if now - self.store["last_vpp"] >= vpp_interval:
+                self._poll_vpp()
+                self.store["last_vpp"] = now
 
         # 7. Accumulator save
-        if now - self.store["last_acc_save"] >= ACCUMULATOR_SAVE_INTERVAL:
-            self._save_accumulators()
-            self.store["last_acc_save"] = now
+        with stage("saved totals", now, "last_acc_save", ACCUMULATOR_SAVE_INTERVAL):
+            if now - self.store["last_acc_save"] >= ACCUMULATOR_SAVE_INTERVAL:
+                self._save_accumulators()
+                self.store["last_acc_save"] = now
 
         # 7b. House energy cost totals (5.149.0): published every minute, saved
         # every five.
-        if now - self.store.get("last_house_cost_pub", 0.0) >= HOUSE_COST_PUBLISH_INTERVAL:
-            self.store["last_house_cost_pub"] = now
-            self._publish_house_cost()
-        if now - self.store.get("last_house_cost_save", 0.0) >= HOUSE_COST_SAVE_INTERVAL:
-            self.store["last_house_cost_save"] = now
-            self._save_house_cost()
+        with stage("house energy cost publish", now, "last_house_cost_pub",
+                   HOUSE_COST_PUBLISH_INTERVAL):
+            if now - self.store.get("last_house_cost_pub", 0.0) >= HOUSE_COST_PUBLISH_INTERVAL:
+                self.store["last_house_cost_pub"] = now
+                self._publish_house_cost()
+        with stage("house energy cost save", now, "last_house_cost_save",
+                   HOUSE_COST_SAVE_INTERVAL):
+            if now - self.store.get("last_house_cost_save", 0.0) >= HOUSE_COST_SAVE_INTERVAL:
+                self.store["last_house_cost_save"] = now
+                self._save_house_cost()
 
         # 8. Daily midnight tasks
-        self._check_midnight()
+        with stage("midnight task", now):
+            self._check_midnight()
 
         # 9. Check scheduled import
-        self._check_scheduled_import()
+        with stage("scheduled import", now):
+            self._check_scheduled_import()
 
         # 10. Storm watch (every 2 hours)
-        if now - self.store["last_storm_watch"] >= STORM_WATCH_INTERVAL:
-            self._check_storm_watch()
-            self.store["last_storm_watch"] = now
+        with stage("storm watch", now, "last_storm_watch", STORM_WATCH_INTERVAL):
+            if now - self.store["last_storm_watch"] >= STORM_WATCH_INTERVAL:
+                self._check_storm_watch()
+                self.store["last_storm_watch"] = now
 
         # 10b. Saving Sessions — notify on newly-announced events, and refresh the
         # joined-window cache. Hourly normally; every 10 min once a known session is
         # within SAVING_SESSIONS_SOON_HOURS, because OPTING IN is a thing the owner
         # does in the Octopus app minutes before the window and we would otherwise
         # not see it until after the session had started.
-        if now - self.store["last_saving_sessions"] >= self._saving_sessions_interval():
-            self._check_saving_sessions()
-            self.store["last_saving_sessions"] = now
+        with stage("Saving Sessions", now, "last_saving_sessions",
+                   self._saving_sessions_interval):
+            if now - self.store["last_saving_sessions"] >= self._saving_sessions_interval():
+                self._check_saving_sessions()
+                self.store["last_saving_sessions"] = now
 
         # 10c. Free-hour credits (v5.116.0): has Octopus paid back the electricity
         # used in a booked free hour? Network I/O unlocked, like 10b.
-        if now - self.store.get("last_free_hour_check", 0.0) >= FREE_HOUR_CHECK_INTERVAL:
-            self._check_free_hour_credits()
-            self.store["last_free_hour_check"] = now
+        with stage("free-hour credits", now, "last_free_hour_check", FREE_HOUR_CHECK_INTERVAL):
+            if now - self.store.get("last_free_hour_check", 0.0) >= FREE_HOUR_CHECK_INTERVAL:
+                self._check_free_hour_credits()
+                self.store["last_free_hour_check"] = now
 
-        # 11. Write energy summary to Indigo variables + SQLite (every 30 min)
-        if now - self.store["last_energy_var"] >= ENERGY_VAR_INTERVAL:
-            self._log_halfhourly_to_db()
-            self._write_energy_summary_variables()
-            self.store["last_energy_var"] = now
+        # 11. Write energy summary to Indigo variables + SQLite (every 30 min).
+        # The half-hourly row has its own guard inside the stage, so a failed
+        # row still lets the variables be written and the stamp be set.
+        with stage("energy summary", now, "last_energy_var", ENERGY_VAR_INTERVAL):
+            if now - self.store["last_energy_var"] >= ENERGY_VAR_INTERVAL:
+                with stage("half-hourly record", now):
+                    # True = the half-hourly anchors moved. They are saved at
+                    # once (review 06-12-2026, finding 9): a kill before the
+                    # next five-minute save would otherwise leave the OLD
+                    # anchors on disk beside a row already written from them.
+                    if self._log_halfhourly_to_db() is True:
+                        self._save_accumulators()
+                self._write_energy_summary_variables()
+                self.store["last_energy_var"] = now
 
         # 12. Unconfirmed VPP hand-back — re-assert on the 10s tick (v5.64).
         # 5.142.0: a CONTROL stage, so it runs under the lock like the others; it
         # wrote Modbus and store flags unlocked, beside a locked action callback.
-        with self._state_lock:
-            self._retry_vpp_handback()
+        with stage("Axle hand-back retry", now):
+            with self._state_lock:
+                self._retry_vpp_handback()
 
         # 12a. Axle settlement mail (v5.95.0). Runs BEFORE the freshness check
         # below, so an import found here clears the staleness warning on the same
         # pass rather than leaving the log contradicting itself for six hours.
-        if now - self.store.get("last_mail_scan", 0.0) >= AXLE_MAIL_SCAN_INTERVAL:
-            try:
-                self._scan_axle_mail()
-            except Exception as exc:
-                vpp_log(f"[VPP] Axle mail scan failed: {exc}", "WARNING")
-            self.store["last_mail_scan"] = now
+        with stage("Axle mail scan", now, "last_mail_scan", AXLE_MAIL_SCAN_INTERVAL):
+            if now - self.store.get("last_mail_scan", 0.0) >= AXLE_MAIL_SCAN_INTERVAL:
+                try:
+                    self._scan_axle_mail()
+                except self.StopThread:
+                    raise    # the plugin is stopping: not a failed scan
+                except Exception as exc:
+                    vpp_log(f"[VPP] Axle mail scan failed: {exc}", "WARNING")
+                self.store["last_mail_scan"] = now
 
         # 12a-ii. Axle account read (v5.103.0). AFTER the mail scan, so on a
         # tick where both run the account's own figures are the last word -
         # they are Axle's authentic rows, where the mail gives a row we built
         # from prose. Both are window-keyed, so the order only decides which
         # wins a tie, and it should be this one.
-        if now - self.store.get("last_account_poll", 0.0) >= AXLE_ACCOUNT_POLL_INTERVAL:
-            try:
-                self._poll_axle_account()
-            except Exception as exc:
-                vpp_log(f"[VPP] Axle account read failed: {exc}", "WARNING")
-            self.store["last_account_poll"] = now
+        with stage("Axle account read", now, "last_account_poll", AXLE_ACCOUNT_POLL_INTERVAL):
+            if now - self.store.get("last_account_poll", 0.0) >= AXLE_ACCOUNT_POLL_INTERVAL:
+                try:
+                    self._poll_axle_account()
+                except self.StopThread:
+                    raise    # the plugin is stopping: not a failed read
+                except Exception as exc:
+                    vpp_log(f"[VPP] Axle account read failed: {exc}", "WARNING")
+                self.store["last_account_poll"] = now
 
         # 12b. Earnings-ledger freshness (v5.92.0). Local file work only.
-        if now - self.store.get("last_ledger_check", 0.0) >= VPP_LEDGER_CHECK_INTERVAL:
-            self._check_ledger_freshness()
-            self.store["last_ledger_check"] = now
+        with stage("Axle ledger check", now, "last_ledger_check", VPP_LEDGER_CHECK_INTERVAL):
+            if now - self.store.get("last_ledger_check", 0.0) >= VPP_LEDGER_CHECK_INTERVAL:
+                self._check_ledger_freshness()
+                self.store["last_ledger_check"] = now
 
         # 13. Happy Hour overrun backstop — independent of the primary end path.
         # Under the lock for the same reason as step 12 (5.142.0).
-        with self._state_lock:
-            self._check_happy_hour_overrun()
+        with stage("Happy Hour overrun backstop", now):
+            with self._state_lock:
+                self._check_happy_hour_overrun()
 
     # ================================================================
     # Modbus Polling

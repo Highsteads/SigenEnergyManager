@@ -2,7 +2,7 @@
 
 **Runs a Sigenergy solar battery from Indigo, so the house buys as little from the grid as it can.**
 
-**Version:** 5.150.19 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
+**Version:** 5.150.20 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
 
 **[Read the full guide](https://highsteads.github.io/SigenEnergyManager/)** — setting up, how it decides what the battery does, and what to do when something goes wrong.
 
@@ -54,6 +54,8 @@ The [full guide](https://highsteads.github.io/SigenEnergyManager/) goes through 
 
 ## What's new
 
+**5.150.20 (6 December 2026)** - Deep review, second batch: the manager's main loop and its background work. One part of the loop failing no longer stops the rest, a failing part is retried after a short wait and logged sparingly, and a fault in the Flux supervisor is no longer treated as someone else taking control. The daily history file can no longer lose a day when two parts of the plugin write it at once, the midnight roll-over no longer waits on Octopus, and the half-hourly record keeps its place across a restart and never invents a row from a missing battery reading. Start-up and shutdown steps now fail one at a time, each with its own message.
+
 **5.150.19 (6 December 2026)** - Six fixes from a full review of the plugin. Between midnight and dawn the fallback charge is now sized against today's sun and today's need, where it used to look a day too far ahead. When the solar forecast is unavailable the plugin no longer treats that as a day with no sun: it uses the last week's average sun, or holds off buying for tomorrow when it has fewer than four days to go on. Pausing the manager now checks that the inverter really went back to Self Consumption, and keeps trying until it has. A Flux peak sale that has restarted stops at 0.5 kWh spare again, where it had been stopping at 1 kWh after the first stop of the evening. If the Octopus account lookup fails, the backup lookup now picks the import tariff for this meter and never the export one. And the settings dialog refuses numbers that cannot be right, such as an efficiency of 0.94 where 94 is meant.
 
 **5.150.18 (4 December 2026)** - Nothing changes in what the plugin does. The last few VPP, ledger and Flux helpers move into the files that use them, word for word. This finishes splitting the plugin's largest file, which has gone from about 19,200 lines to about 4,200.
@@ -67,8 +69,6 @@ The [full guide](https://highsteads.github.io/SigenEnergyManager/) goes through 
 **5.150.14 (4 December 2026)** - Nothing changes in what the plugin does. The cheap-window charge, cold warm-up, scheduled import and inverter register code moves into a file of its own, plugin_import.py, word for word. This is the ninth of several such moves.
 
 **5.150.13 (4 December 2026)** - Nothing changes in what the plugin does. The energy accounting, daily history and cost code moves into a file of its own, plugin_accounting.py, word for word. This is the eighth of several such moves.
-
-**5.150.12 (4 December 2026)** - Nothing changes in what the plugin does. The tariff and price code moves into a file of its own, plugin_tariffs.py, word for word. This is the seventh of several such moves.
 
 Every version is listed in the [version history](https://highsteads.github.io/SigenEnergyManager/changelog.html).
 

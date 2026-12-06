@@ -279,6 +279,9 @@ class TestHalfhourlyLifetimeDeltas(_Tmp):
 
     def test_slot_spanning_midnight_keeps_its_energy(self):
         p = _mk(self.tmp)
+        # A battery reading, as a good poll leaves one: without it the recorder
+        # writes nothing (review 06-12-2026, finding 68).
+        p.latest_inverter_data = {"batterySoc": 80.0}
         p._init_timeseries_db()
         with patch.object(plugin, "_local_today_str", return_value=D1):
             p._observe_energy_counters(_data(read_at=MID_D1 + 20))
@@ -298,6 +301,7 @@ class TestHalfhourlyLifetimeDeltas(_Tmp):
 
     def test_old_daily_store_anchors_are_ignored_and_reseeded(self):
         p = _mk(self.tmp, store={"hh_anchor_pv_kwh": 3.0, "hh_anchor_soc_pct": 50.0})
+        p.latest_inverter_data = {"batterySoc": 80.0}     # see the test above
         p._init_timeseries_db()
         with patch.object(plugin, "_local_today_str", return_value=D1):
             p._observe_energy_counters(_data(read_at=MID_D1 + 20))

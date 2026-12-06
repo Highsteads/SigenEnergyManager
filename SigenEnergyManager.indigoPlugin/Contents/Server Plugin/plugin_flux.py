@@ -1051,7 +1051,16 @@ class FluxMixin:
         """The whole Flux control path, once per plugin tick. Self-locking."""
         if not self._flux_enabled():
             with self._state_lock:
-                self._flux_recover_while_disabled()
+                # Guarded like the enabled branch (review 06-12-2026): building
+                # the executor, the owner check and the owner-branch step could
+                # raise out of here and into the tick.
+                try:
+                    self._flux_recover_while_disabled()
+                except self.StopThread:
+                    raise
+                except Exception:
+                    self.logger.exception(
+                        "[Flux] Recovery while switched off raised — trying again next tick")
             return
         with self._state_lock:
             try:
@@ -1063,8 +1072,15 @@ class FluxMixin:
             except Exception:
                 self.logger.exception(
                     "[Flux] Supervisor raised — releasing control and continuing")
+                # NOT A PRE-EMPTION (review 06-12-2026). This passed
+                # preempted=True, which told the release that somebody else had
+                # taken the inverter: a five-minute stand-down after any fault of
+                # our own, and, when the hand-back was not confirmed, the claim
+                # given up with nobody holding it. A fault of our own hands back
+                # as a window end does: no stand-down, and an unconfirmed
+                # hand-back keeps the claim and is retried on the next tick.
                 try:
-                    self._flux_release("the supervisor hit an error", preempted=True)
+                    self._flux_release("the supervisor hit an error")
                 except self.StopThread:
                     raise
                 except Exception:
@@ -1082,6 +1098,16 @@ class FluxMixin:
 
         No target is ever offered on this path, so nothing here can trade.
         """
+        # A manual pre-emption lapses here too (review 06-12-2026). The clear
+        # lived only in _flux_supervisor_step, which does not run while Flux is
+        # off, and _flux_preempt sets the flag whether Flux is on or not: so the
+        # status read "switched off; X owns the inverter" and the journal was
+        # kept until the next restart. A state that is still true (an import in
+        # flight, a paused manager) has its own entry in _flux_other_owner.
+        if (self.store.get("flux_manual_preempt")
+                and time.time() - float(self.store.get("flux_manual_preempt_at") or 0.0)
+                >= FLUX_PREEMPT_COOLDOWN_S):
+            self._flux_clear_preempt()
         ex = getattr(self, "flux_executor", None)
         if ex is None:
             if not FLUX_AVAILABLE or self.modbus is None:
@@ -1102,9 +1128,16 @@ class FluxMixin:
         if owner:
             # Keep the executor AND journal throughout the external owner's
             # tenure, including later ticks when owns_control is already false.
-            self.store["flux_last_result"] = ex.step(
-                None, datetime.now(timezone.utc), supervisor_owns=True,
-                communications_ok=bool(self.modbus and self.modbus.connected))
+            try:
+                result = ex.step(
+                    None, datetime.now(timezone.utc), supervisor_owns=True,
+                    communications_ok=bool(self.modbus and self.modbus.connected))
+            except self.StopThread:
+                raise    # plugin shutdown: not a fault
+            except Exception as exc:
+                self.logger.warning(f"[Flux] Disabled stand-aside still pending: {exc}")
+                result = "pending"
+            self.store["flux_last_result"] = result
             self.store["flux_status"] = f"switched off; {owner} owns the inverter"
             return
         # Always step after the owner leaves: its exclusive ownership does not

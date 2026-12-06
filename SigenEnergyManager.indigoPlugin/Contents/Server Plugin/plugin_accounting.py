@@ -272,11 +272,13 @@ class AccountingMixin:
             r["status"] == "ok" for r in compared
         )
 
-        # Cache
-        self.store["export_sync_cache"] = {
-            "_cached_at": time.time(),
-            "data":       result,
-        }
+        # Cache. Under the state lock (review 06-12-2026): the midnight summary
+        # now runs this with no lock held, and every store change is locked.
+        with self._state_lock:
+            self.store["export_sync_cache"] = {
+                "_cached_at": time.time(),
+                "data":       result,
+            }
         return result
 
     def _log_export_sync_summary(self):
@@ -577,19 +579,45 @@ class AccountingMixin:
 
     def _check_midnight(self):
         # v5.45.0: accumulator rollover is a compound store mutation — locked.
+        #
+        # THE NETWORK READS ARE MADE OUTSIDE THE LOCK (review 06-12-2026). The
+        # midnight task held _state_lock across a Kraken query and up to seven
+        # Octopus consumption fetches of 15 s each, so a slow Octopus at midnight
+        # stalled every action callback, dashboard request and the Octopus
+        # worker with it, for up to two minutes. Now:
+        #   * the account rates the day's record keeps are read BEFORE the lock
+        #     and passed in;
+        #   * the export-sync summary runs AFTER it is released;
+        #   * everything that changes the store stays under the lock, and the
+        #     rollover does not depend on either read: a failed one leaves the
+        #     record without those rates, exactly as a failed read did before.
+        prefetched = None
+        if self._midnight_task_due(_local_today_str()):
+            try:
+                _fin = self.octopus.get_account_financials() if self.octopus else None
+            except self.StopThread:
+                raise
+            except Exception:                           # noqa: BLE001
+                _fin = None
+            prefetched = {"financials": _fin}
         with self._state_lock:
-            return self._check_midnight_impl()
+            ran = self._check_midnight_impl(prefetched=prefetched)
+        if ran and prefetched is not None:
+            # Daily export-sync check, as before but with no lock held.
+            try:
+                self._log_export_sync_summary()
+            except self.StopThread:
+                raise
+            except Exception as exc:                    # noqa: BLE001
+                self.logger.debug(f"[ExportSync] Skipped: {exc}")
+        return ran
 
-    def _check_midnight_impl(self):
-        """Run once-daily tasks at local (Europe/London) midnight.
-
-        Naive datetime.now() returns server-local time which may not match
-        Europe/London if the host runs UTC, causing accumulators to roll over
-        on the wrong calendar day around BST/UTC boundaries.
-        """
-        today = _local_today_str()   # Europe/London (shared with init + accumulator restore)
+    def _midnight_task_due(self, today):
+        """True when the once-a-day task should run now, for `today` (the London
+        date). The one gate, read by _check_midnight before it takes the lock and
+        again by _check_midnight_impl under it."""
         if today == self.store["today_date"]:
-            return  # Not yet midnight
+            return False  # Not yet midnight
 
         # v5.89.0: give the first post-midnight lifetime read a few minutes to
         # replace the provisional anchor, so the record written below is the
@@ -599,7 +627,25 @@ class AccountingMixin:
         if de is not None and de.today_date == today and de.today().get("provisional"):
             midnight = local_midnight_epoch(today)
             if midnight is not None and 0.0 <= time.time() - midnight < MIDNIGHT_ANCHOR_WAIT_S:
-                return
+                return False
+        return True
+
+    def _check_midnight_impl(self, prefetched=None):
+        """Run once-daily tasks at local (Europe/London) midnight.
+
+        Naive datetime.now() returns server-local time which may not match
+        Europe/London if the host runs UTC, causing accumulators to roll over
+        on the wrong calendar day around BST/UTC boundaries.
+
+        `prefetched` is what _check_midnight read from the network before taking
+        the lock ({"financials": ...}); it then also runs the export-sync summary
+        itself, after the lock. Called without it (directly), this method makes
+        both reads itself, as it always did. Returns True when the task ran.
+        """
+        today = _local_today_str()   # Europe/London (shared with init + accumulator restore)
+        if not self._midnight_task_due(today):
+            return False
+        de = getattr(self, "daily_energy", None)
 
         # New day
         yesterday = self.store["today_date"]
@@ -640,7 +686,7 @@ class AccountingMixin:
                     level="WARNING")
 
         # Write daily history — every record kept, no cap since v5.7
-        self._write_daily_history(yesterday)
+        self._write_daily_history(yesterday, prefetched=prefetched)
 
         # Forecast accuracy: log the rolling 7-day summary so trends are
         # visible without having to read the JSON file.
@@ -686,10 +732,13 @@ class AccountingMixin:
         # what Octopus has settled (D-3 to D-9). One-line INFO summary, silent
         # if export MPAN isn't configured. Full results are visible on the
         # web dashboard's Export Sync card.
-        try:
-            self._log_export_sync_summary()
-        except Exception as exc:
-            self.logger.debug(f"[ExportSync] Skipped: {exc}")
+        # Review 06-12-2026: seven Octopus fetches, so _check_midnight runs it
+        # after the lock is released. Only a direct call still runs it here.
+        if prefetched is None:
+            try:
+                self._log_export_sync_summary()
+            except Exception as exc:
+                self.logger.debug(f"[ExportSync] Skipped: {exc}")
 
         # 5.119.0: close the old day's half-hourly row at midnight. The timer
         # reset below used to skip it, so the energy from the last write before
@@ -755,6 +804,7 @@ class AccountingMixin:
         # the month roll-up (a today+month double-count window).
         self._write_energy_summary_variables()
         self.store["last_energy_var"] = time.time()
+        return True
 
     def _shadow_tariff_baseline(self, date_str):
         """Price the observed imports at Tracker and Agile, never reschedule them.
@@ -835,8 +885,12 @@ class AccountingMixin:
         except (TypeError, ValueError):
             return 0.0
 
-    def _write_daily_history(self, date_str):
+    def _write_daily_history(self, date_str, prefetched=None):
         """Append today's totals to the all-time daily history.
+
+        `prefetched` carries the account rates _check_midnight read before it
+        took the state lock ({"financials": ...}, None inside when the read
+        failed). Without it the rates are read here, as before.
 
         Persists both the import rate (`rate_today_p`) and the export rate
         (`export_rate_p`) on every record so that historical economics roll-ups
@@ -873,10 +927,13 @@ class AccountingMixin:
         # than whatever the ledger reads when the settle pass later runs.  A
         # tariff or price-cap change must never retroactively re-value past days.
         day_elec_standing_p = day_gas_unit_p = day_gas_standing_p = None
-        try:
-            _fin = self.octopus.get_account_financials() if self.octopus else None
-        except Exception:
-            _fin = None
+        if prefetched is not None:
+            _fin = prefetched.get("financials")
+        else:
+            try:
+                _fin = self.octopus.get_account_financials() if self.octopus else None
+            except Exception:
+                _fin = None
         if _fin:
             if _fin.get("elec"):
                 day_elec_standing_p = _fin["elec"].get("standing_p")
@@ -996,46 +1053,64 @@ class AccountingMixin:
             },
         }
 
-        path    = os.path.join(self.data_dir, "daily_history.json")
-        records = []
-        unreadable = None
-        try:
-            if os.path.exists(path):
-                with open(path, "r", encoding="utf-8") as f:
-                    records = json.load(f)
-                if not isinstance(records, list):
-                    unreadable = "it does not hold a list of days"
-        except Exception as exc:                        # noqa: BLE001
-            unreadable = str(exc)
-
-        if unreadable is not None:
-            # NEVER OVERWRITE HISTORY WE COULD NOT READ (review 02-10-2026). The old
-            # `except: pass` left records = [] and the atomic write then replaced
-            # every day ever recorded with this one. The bad file is moved aside
-            # whole, so nothing is lost, and this day goes into a fresh file.
-            aside = f"{path}.unreadable-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+        path = os.path.join(self.data_dir, "daily_history.json")
+        # Under the history lock (review 06-12-2026): the Octopus worker rewrites
+        # this file too, and a worker that read it before this append and wrote
+        # it back after removed the day just ended, for good. _state_lock is
+        # already held here; the other writers never take it inside this lock.
+        with _DAILY_HISTORY_LOCK:
+            records = []
+            unreadable = None
             try:
-                os.replace(path, aside)
-                log(f"Daily history could not be read ({unreadable}); it was moved to "
-                    f"{os.path.basename(aside)} untouched and a new file started. "
-                    f"Nothing has been deleted.", level="ERROR")
-            except OSError as exc:
-                log(f"Daily history could not be read ({unreadable}) and could not be "
-                    f"moved aside ({exc}); today's record was NOT written so the file "
-                    f"is left exactly as it is.", level="ERROR")
-                records = None
-            else:
-                records = []
+                if os.path.exists(path):
+                    with open(path, "r", encoding="utf-8") as f:
+                        records = json.load(f)
+                    if not isinstance(records, list):
+                        unreadable = "it does not hold a list of days"
+            except Exception as exc:                        # noqa: BLE001
+                unreadable = str(exc)
 
-        if records is not None:
-            records.append(record)
-            # Retention: keep every record indefinitely (v5.7).  Each record is
-            # ~280 bytes; even 50 years of daily data is < 6 MB JSON.  The user
-            # explicitly asked to never lose history.  No pruning.
-            try:
-                _atomic_write_json(path, records)
-            except Exception as e:
-                log(f"Cannot write daily history: {e}", level="ERROR")
+            if unreadable is not None:
+                # NEVER OVERWRITE HISTORY WE COULD NOT READ (review 02-10-2026). The old
+                # `except: pass` left records = [] and the atomic write then replaced
+                # every day ever recorded with this one. The bad file is moved aside
+                # whole, so nothing is lost, and this day goes into a fresh file.
+                aside = f"{path}.unreadable-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+                try:
+                    os.replace(path, aside)
+                    log(f"Daily history could not be read ({unreadable}); it was moved to "
+                        f"{os.path.basename(aside)} untouched and a new file started. "
+                        f"Nothing has been deleted.", level="ERROR")
+                except OSError as exc:
+                    log(f"Daily history could not be read ({unreadable}) and could not be "
+                        f"moved aside ({exc}); today's record was NOT written so the file "
+                        f"is left exactly as it is.", level="ERROR")
+                    records = None
+                else:
+                    records = []
+
+            if records is not None and any(
+                    isinstance(r, dict) and r.get("date") == date_str for r in records):
+                # ONE RECORD A DAY (review 06-12-2026). The day reaches this file
+                # before today_date reaches accumulators.json, so a stop between
+                # the two made the next start run the midnight task for the same
+                # day again and append it twice; the week, month and year tables
+                # then counted that day twice. The record already there is kept:
+                # it was written at the real boundary, from the live totals, and
+                # may since have been settled or re-priced. This second one was
+                # rebuilt from totals restored after a restart.
+                log(f"Daily history already holds a record for {date_str}; it is kept "
+                    f"and no second one is written (the midnight task ran again "
+                    f"after a restart).", level="WARNING")
+            elif records is not None:
+                records.append(record)
+                # Retention: keep every record indefinitely (v5.7).  Each record is
+                # ~280 bytes; even 50 years of daily data is < 6 MB JSON.  The user
+                # explicitly asked to never lose history.  No pruning.
+                try:
+                    _atomic_write_json(path, records)
+                except Exception as e:
+                    log(f"Cannot write daily history: {e}", level="ERROR")
 
         # Reset daily counters
         self.store["had_import_today"]   = False
@@ -1174,6 +1249,21 @@ class AccountingMixin:
         Computes energy deltas since the last write. On the very first call
         (anchors are None) the deltas would span an unknown period so the
         row is skipped and anchors are seeded for the next call instead.
+
+        Returns True when the anchors were changed (a row written, or the anchors
+        seeded afresh), so the tick can save them at once; otherwise None.
+
+        Review 06-12-2026 (findings 9, 66, 68, 69). The anchors now survive a
+        restart (accumulators.json), so four cases that used to be masked by the
+        re-seed on every start are handled here:
+          * no battery reading yet: nothing is written and nothing is seeded;
+          * anchors restored from disk that are OLDER than the last row in the
+            database (a kill between the row and the save): not used, because the
+            row would be merged into the one already there and counted twice;
+          * more than three hours since the anchor: no row, one WARNING naming the
+            gap and the kWh, anchors seeded afresh;
+          * a failed write: the anchors stay where they are, so the next row
+            carries this period as well.
         """
         db_path = os.path.join(self.data_dir, "energy_timeseries.db")
         if not os.path.exists(db_path):
@@ -1188,9 +1278,11 @@ class AccountingMixin:
         # began at 00:00. Falls back to the old label when the anchor time is
         # unknown (the first row after an upgrade) or implausible.
         slot_start_dt = now_dt - timedelta(seconds=ENERGY_VAR_INTERVAL)
+        gap = None                                   # time since the anchor, when known
         try:
             anchor_at = datetime.fromisoformat(str(self.store.get("hh_anchor_at") or ""))
-            if timedelta(0) < now_dt - anchor_at <= timedelta(hours=3):
+            gap = now_dt - anchor_at
+            if timedelta(0) < gap <= timedelta(hours=3):
                 slot_start_dt = anchor_at
         except (TypeError, ValueError):
             pass
@@ -1203,21 +1295,70 @@ class AccountingMixin:
         de   = getattr(self, "daily_energy", None)
         snap = de.lifetime_snapshot() if de is not None else {}
         inv_data  = self.latest_inverter_data or {}
-        cur_soc   = float(inv_data.get("batterySoc", 0.0))
         cap_kwh   = _as_float(self.pluginPrefs.get("batteryCapacityKwh"), "35.04")
         need = ("pv", "gridImport", "gridExport", "home")
         if any(k not in snap for k in need):
             return                                   # no complete reading yet — next slot
+        # Finding 68: no battery reading is not 0%. latest_inverter_data is empty
+        # until the first good poll, while `snap` can already be complete (it is
+        # restored from disk), so a start during an inverter outage seeded the
+        # anchor at 0% and the next row showed a charge of up to 35 kWh that
+        # never happened. Nothing is written or seeded until a reading arrives.
+        try:
+            cur_soc = float(inv_data["batterySoc"])
+        except (KeyError, TypeError, ValueError):
+            return
         anchor     = self.store.get("hh_anchor_lifetime")
         anchor_soc = self.store.get("hh_anchor_soc_pct")
+
+        def _seed():
+            self.store["hh_anchor_lifetime"] = dict(snap)
+            self.store["hh_anchor_soc_pct"]  = cur_soc
+            self.store["hh_anchor_at"]       = slot_end
+            self.store.pop("hh_anchor_restored", None)
+            return True
 
         # Seed anchors on first call (or an upgrade from the pre-5.89 daily-store
         # anchors) — skip writing this slot, its period is unknown.
         if not isinstance(anchor, dict) or any(k not in anchor for k in need):
-            self.store["hh_anchor_lifetime"] = dict(snap)
-            self.store["hh_anchor_soc_pct"]  = cur_soc
-            self.store["hh_anchor_at"]       = slot_end
-            return
+            return _seed()
+
+        # Finding 9: anchors that came back from accumulators.json are checked
+        # once against the database before their first use. If the last row
+        # written ends LATER than the anchor, the plugin stopped between writing
+        # that row and saving, and a row built from this anchor would start at the
+        # same slot_start and be ADDED to the one already there. The check is
+        # made once only: in ordinary running a merged row (the clocks-back hour)
+        # can leave an older row with a later end, and that is not a stale anchor.
+        if self.store.get("hh_anchor_restored"):
+            last_end = None
+            chk = None
+            try:
+                chk = sqlite3.connect(db_path, timeout=5.0)
+                found = chk.execute(
+                    "SELECT slot_end FROM halfhourly ORDER BY id DESC LIMIT 1").fetchone()
+                last_end = found[0] if found else None
+            except sqlite3.Error as exc:
+                # Cannot tell, so neither use the anchors nor throw them away:
+                # the next slot asks again.
+                log(f"[Timeseries] Could not read the last row to check the saved "
+                    f"markers ({exc}); trying again at the next slot", level="ERROR")
+                return
+            finally:
+                if chk is not None:
+                    try:
+                        chk.close()
+                    except sqlite3.Error:
+                        pass
+            saved_at = str(self.store.get("hh_anchor_at") or "")
+            if last_end and saved_at and str(last_end) > saved_at:
+                log(f"[Timeseries] The half-hourly markers saved at {saved_at} are older "
+                    f"than the last row written ({last_end}), so they are not used: the "
+                    f"record starts again from now, and the energy since that row is left "
+                    f"out rather than counted twice. The daily totals are not affected.",
+                    level="WARNING")
+                return _seed()
+            self.store.pop("hh_anchor_restored", None)
 
         def _delta(key):
             if key not in snap or key not in anchor:
@@ -1233,6 +1374,27 @@ class AccountingMixin:
         delta_dischg = _delta("batteryDischarge")
         battery_net  = round((cur_soc - (anchor_soc if anchor_soc is not None else cur_soc))
                              * cap_kwh / 100.0, 4)
+
+        # Finding 69: after more than three hours with no row (the Mac asleep, a
+        # long stop now that the anchors survive a restart) every kWh since the
+        # anchor used to go into ONE row labelled as the last thirty minutes. That
+        # row is not written: the stretch is a hole in the half-hourly record,
+        # named once in the log, and the record starts again from now. The daily
+        # totals come from DailyEnergy and are not touched by this.
+        if gap is not None and gap > timedelta(hours=3):
+            _mins          = int(gap.total_seconds() // 60)
+            _hours, _mins  = divmod(_mins, 60)
+            log(f"[Timeseries] No half-hourly row was written for {_hours} "
+                f"{'hour' if _hours == 1 else 'hours'} {_mins} "
+                f"{'minute' if _mins == 1 else 'minutes'} (since "
+                f"{anchor_at.strftime('%H:%M on %d %b')}). That stretch is left out of "
+                f"the half-hourly record rather than shown as one half hour: "
+                f"{round(delta_home, 1):g} kWh used by the house, "
+                f"{round(delta_pv, 1):g} kWh generated, "
+                f"{round(delta_import, 1):g} kWh imported and "
+                f"{round(delta_export, 1):g} kWh exported. "
+                f"The daily totals are not affected.", level="WARNING")
+            return _seed()
 
         # Tracker price from tariff monitor device state
         tracker_p = None
@@ -1262,7 +1424,8 @@ class AccountingMixin:
         if self.latest_decision:
             action = str(self.latest_decision.action)
 
-        con = None
+        con     = None
+        written = False
         try:
             con = sqlite3.connect(db_path, timeout=5.0)
             # A slot that already exists is ADDED TO, never dropped (review
@@ -1299,8 +1462,10 @@ class AccountingMixin:
                  delta_charge, delta_dischg)
             )
             con.commit()
+            written = True
         except sqlite3.Error as exc:
-            log(f"[Timeseries] Write failed: {exc}", level="ERROR")
+            log(f"[Timeseries] Write failed: {exc}; the next row will carry this "
+                f"period as well", level="ERROR")
         finally:
             if con is not None:
                 try:
@@ -1308,10 +1473,16 @@ class AccountingMixin:
                 except sqlite3.Error:
                     pass
 
-        # Advance anchors
+        # Advance anchors — only once the row is in the database (finding 66).
+        # They used to move on after a failed write too, so that slot's energy
+        # was never written anywhere; left where they are, the next row starts
+        # from the same anchor and carries both periods.
+        if not written:
+            return
         self.store["hh_anchor_lifetime"] = dict(snap)
         self.store["hh_anchor_soc_pct"]  = cur_soc
         self.store["hh_anchor_at"]       = slot_end
+        return True
 
     # ------------------------------------------------------------------
     # House energy cost (5.149.0)
@@ -1803,6 +1974,16 @@ class AccountingMixin:
             # so a restart during an active warning doesn't re-send the Pushover.
             "storm_alerted_level":       self.store.get("storm_alerted_level", "none"),
             "storm_level":               self.store.get("storm_level", "none"),
+            # Review 06-12-2026 (finding 9): the half-hourly record's anchors. They
+            # lived in memory only, so every restart seeded them afresh and the
+            # energy since the last row, plus the downtime, never reached
+            # energy_timeseries.db. Restored whatever the day; the recorder checks
+            # them against the database before their first use.
+            "hh_anchor_lifetime":        (dict(self.store["hh_anchor_lifetime"])
+                                          if isinstance(self.store.get("hh_anchor_lifetime"), dict)
+                                          else None),
+            "hh_anchor_soc_pct":         self.store.get("hh_anchor_soc_pct"),
+            "hh_anchor_at":              self.store.get("hh_anchor_at"),
             # Saving Sessions notified-event ids — not day-specific, persisted so a
             # restart between the announcement and the session can't re-send the push.
             "saving_sessions_notified":  list(self.store.get("saving_sessions_notified") or [])[-200:],
@@ -2029,6 +2210,34 @@ class AccountingMixin:
             _de = data.get("daily_energy")
             if isinstance(_de, dict):
                 self.daily_energy = DailyEnergy.from_dict(_de)
+            # Finding 9 (review 06-12-2026): the half-hourly anchors, restored
+            # whatever the day and only as a complete, well-formed set: four
+            # numeric counters, a numeric battery reading and a time that parses.
+            # Anything less and the recorder seeds afresh, as it always did.
+            # "hh_anchor_restored" makes the recorder check them against the
+            # database once before it builds a row from them.
+            _hh    = data.get("hh_anchor_lifetime")
+            _hhsoc = data.get("hh_anchor_soc_pct")
+            _hhat  = data.get("hh_anchor_at")
+
+            def _is_num(v):
+                return type(v) in (int, float)
+
+            try:
+                _hh_ok = (isinstance(_hh, dict)
+                          and all(_is_num(_hh.get(k))
+                                  for k in ("pv", "gridImport", "gridExport", "home"))
+                          and all(_is_num(v) for v in _hh.values())
+                          and _is_num(_hhsoc)
+                          and isinstance(_hhat, str)
+                          and datetime.fromisoformat(_hhat) is not None)
+            except (TypeError, ValueError):
+                _hh_ok = False
+            if _hh_ok:
+                self.store["hh_anchor_lifetime"] = dict(_hh)
+                self.store["hh_anchor_soc_pct"]  = float(_hhsoc)
+                self.store["hh_anchor_at"]       = _hhat
+                self.store["hh_anchor_restored"] = True
             if isinstance(data.get("energy_yesterday_projection"), dict):
                 self.store["energy_yesterday_projection"] = data["energy_yesterday_projection"]
             today = _local_today_str()   # Europe/London, matches the save/midnight basis
