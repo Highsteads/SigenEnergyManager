@@ -1,8 +1,10 @@
 #! /usr/bin/env python
 # -*- coding: utf-8 -*-
 # Filename:    test_review_2026_12_06_followup.py
-# Description: Pins batch H of the 06-12-2026 deep review: the points the audits of
-#              batches E and F left for a follow-up. Each class names its point.
+# Description: Pins batches H and I of the 06-12-2026 deep review and the two points
+#              the audit of batch I left (the TestAuditD1 and TestAuditD2 classes at
+#              the end): the points the audits of batches E and F left for a
+#              follow-up, and what came of them. Each class names its point.
 #              No network anywhere: every reply is a stub, and every meter, account,
 #              site and event id is made up.
 # Author:      CliveS & Claude Fable 5.2
@@ -88,8 +90,9 @@ class TestPoint3AFaultOnTheWayIsNotARefusal(unittest.TestCase):
     """Only a reply Octopus wrote may be read for refusal words. "Connection
     closed" has "closed" in it: from the transport it gave a Sunday's free hour up
     at first sight. Batch I (audit of batch H) moved the line: an `errors` entry
-    with no code IS a reply, and a coded error that says no is a refusal whatever
-    else it says. See TestBatchIH1WhoWroteTheErrorDecidesHowItIsRead."""
+    with no code IS a reply, read on its words. See
+    TestBatchIH1WhoWroteTheErrorDecidesHowItIsRead, and for words that are a
+    refusal's and a fault's together TestAuditD1WordsOfBothKindsAreCountedNotBelieved."""
 
     def setUp(self):
         self.api = M._octo()
@@ -130,7 +133,9 @@ class TestPoint3AFaultOnTheWayIsNotARefusal(unittest.TestCase):
 
     def test_a_coded_error_that_only_reports_a_fault_on_the_way_is_never_a_refusal(self):
         """Edited in batch I: the words here no longer carry "closed", "ended" or
-        "other". A coded error with a refusal word in it is a refusal now."""
+        "other". A coded error with one of those in it beside a fault's words is
+        counted (audit of batch I), so it is not "never a refusal" and is pinned
+        in TestAuditD1WordsOfBothKindsAreCountedNotBelieved."""
         for words in ("Internal server error: connection reset by a service upstream.",
                       "Gateway timeout. The request timed out.",
                       "Service temporarily unavailable, the connection was reset."):
@@ -1755,7 +1760,10 @@ class TestBatchIH1WhoWroteTheErrorDecidesHowItIsRead(unittest.TestCase):
     when the words are a refusal's, else unknown and counted. No answer at all: a
     fault on the way, tried again for as long as the slot is wanted. Batch H read
     the first two the wrong way round for a refusal that said "try again", and
-    for any refusal with no code, and asked every hour until the slot had gone."""
+    for any refusal with no code, and asked every hour until the slot had gone.
+    The audit of batch I moved one line: words that are a refusal's and a fault's
+    together are counted, with or without a code, and no longer believed at once
+    (TestAuditD1WordsOfBothKindsAreCountedNotBelieved)."""
 
     def setUp(self):
         self.api = M._octo()
@@ -1780,11 +1788,35 @@ class TestBatchIH1WhoWroteTheErrorDecidesHowItIsRead(unittest.TestCase):
 
     # ---- Octopus answered, with a code ----
 
-    def test_a_coded_refusal_is_a_refusal_whatever_else_it_says(self):
+    def test_a_coded_refusal_that_also_reports_a_fault_is_given_up_after_three(self):
+        """Edited after the audit of batch I (it was
+        test_a_coded_refusal_is_a_refusal_whatever_else_it_says, and wanted each
+        of these given up on the first reply). Words that are a refusal's and a
+        fault's at once are now counted: "Connection closed" reads the same way
+        and must not lose the slot on one reply. What batch I was guarding
+        against still holds: such a refusal is not asked about for ever, as
+        batch H did. It is given up on the third answer."""
         for words in ("This slot is fully booked, please try again with another slot",
                       "The event is full and temporarily unavailable.",
                       "You have reached the maximum number of bookings. Try again next weekend.",
                       "Booking is unavailable: the event has ended."):
+            with self.subTest(words=words):
+                reply = M._book_reply("OE-4242", words)
+                for n in (1, 2):
+                    got = self._book(reply, "E-" + words)
+                    self.assertFalse(got["ok"])
+                    self.assertFalse(got["permanent"], f"given up on reply {n}")
+                got = self._book(reply, "E-" + words)
+                self.assertFalse(got["ok"])
+                self.assertTrue(got["permanent"],
+                                "a refusal that said try again was asked for ever")
+                self.assertIn("3 times running", got["reason"])
+
+    def test_a_coded_refusal_that_reports_no_fault_is_a_refusal_at_once(self):
+        for words in ("This slot is fully booked.",
+                      "The event is full.",
+                      "You have reached the maximum number of bookings.",
+                      "The event has ended."):
             with self.subTest(words=words):
                 got = self._book(M._book_reply("OE-4242", words), "E-" + words)
                 self.assertFalse(got["ok"])
@@ -1806,8 +1838,13 @@ class TestBatchIH1WhoWroteTheErrorDecidesHowItIsRead(unittest.TestCase):
     # ---- Octopus answered, with no code ----
 
     def test_a_refusal_with_no_code_is_a_refusal_at_once(self):
+        """Edited after the audit of batch I: "This slot is fully booked, please
+        try again with another slot" is no longer in this list. Its words report
+        a fault as well, so it is counted and given up on the third answer
+        (TestAuditD1WordsOfBothKindsAreCountedNotBelieved). "This slot is fully
+        booked." stands in for it here."""
         for words in ("Event is full",
-                      "This slot is fully booked, please try again with another slot",
+                      "This slot is fully booked.",
                       "You have already booked the maximum number of slots.",
                       "The Saving Sessions event could not be found."):
             with self.subTest(words=words):
@@ -2349,6 +2386,494 @@ class TestBatchIGap4ADayWithAFigureNobodyReadIsUnfinished(unittest.TestCase):
         self.assertEqual(totals["unknown"], [])
         self.assertEqual(totals["gridExport"], 10.0)
         self.assertFalse(totals["partial"])
+
+
+
+# ============================================================
+# Audit of batch I. D1: a fault that also reads as a refusal is counted
+# ============================================================
+
+class TestAuditD1WordsOfBothKindsAreCountedNotBelieved(unittest.TestCase):
+    """An answer Octopus wrote whose words read as a refusal AND as a passing fault
+    ("Connection closed", "fully booked, please try again") is neither believed at
+    first sight nor asked about for ever: it counts towards the three answers that
+    give a slot up. Batch I refused every such answer on sight, so an `errors`
+    entry reading "Connection closed." gave a Sunday's free hour up at once and
+    was remembered as refused. A refusal code Octopus is known to give, and words
+    that are only a refusal's, are still believed at once."""
+
+    def setUp(self):
+        self.api = M._octo()
+        self._orig = octopus_api.requests
+        octopus_api.requests = MagicMock()
+        octopus_api.requests.RequestException = _Dropped
+        self.addCleanup(setattr, octopus_api, "requests", self._orig)
+
+    def _book(self, payload, code="EVENT_1"):
+        octopus_api.requests.post.side_effect = None
+        octopus_api.requests.post.return_value = M._OctoResp(payload)
+        return self.api.book_happy_hour_event(code)
+
+    def _three_replies(self, payload, slot):
+        """The same answer three times running for one slot."""
+        return [self._book(payload, slot) for _ in range(3)]
+
+    def _assert_given_up_on_the_third_only(self, payload, slot):
+        first, second, third = self._three_replies(payload, slot)
+        for n, got in ((1, first), (2, second)):
+            self.assertFalse(got["ok"])
+            self.assertFalse(got["permanent"],
+                             f"the slot was given up on reply {n}: {got['reason']}")
+        self.assertFalse(third["ok"])
+        self.assertTrue(third["permanent"], "the same answer three times was asked again")
+        self.assertIn("3 times running", third["reason"])
+
+    # ---- the three examples from the audit ----
+
+    def test_connection_closed_with_no_code_is_not_given_up_on_the_first_reply(self):
+        self._assert_given_up_on_the_third_only(_uncoded_error("Connection closed."), "E-1")
+
+    def test_the_request_ended_with_no_code_is_not_given_up_on_the_first_reply(self):
+        self._assert_given_up_on_the_third_only(_uncoded_error("The request ended"), "E-2")
+
+    def test_a_coded_server_error_that_says_closed_is_not_given_up_on_the_first_reply(self):
+        self._assert_given_up_on_the_third_only(
+            M._book_reply("KT-CT-9999",
+                          "Internal server error: connection closed by another service"),
+            "E-3")
+
+    def test_fully_booked_please_try_again_under_an_unseen_code_goes_on_the_third(self):
+        self._assert_given_up_on_the_third_only(
+            M._book_reply("OE-4242",
+                          "This slot is fully booked, please try again with another slot"),
+            "E-4")
+
+    # ---- what is still believed at once ----
+
+    def test_event_is_full_with_no_code_is_still_a_refusal_at_once(self):
+        got = self._book(_uncoded_error("Event is full"))
+        self.assertTrue(got["permanent"])
+        self.assertIn("refused", got["reason"])
+
+    def test_a_known_refusal_code_is_still_a_refusal_at_once(self):
+        got = self._book(M._book_reply("OE-1305",
+                                       "The Saving Sessions event could not be found."))
+        self.assertTrue(got["permanent"])
+        self.assertIn("refused", got["reason"])
+
+    def test_a_known_refusal_code_is_believed_whatever_fault_its_words_report(self):
+        for code, words in (
+                ("OE-1305", "The event could not be found. Please try again later."),
+                ("OE-1308", "Account ineligible: the connection to the meter was closed."),
+                ("OE-1308", "Internal server error.")):
+            with self.subTest(code=code, words=words):
+                got = self._book(M._book_reply(code, words), code + words)
+                self.assertTrue(got["permanent"],
+                                "a refusal code Octopus is known to give was asked again")
+
+    def test_words_that_are_only_a_refusals_are_believed_under_any_code_or_none(self):
+        for words in ("This event is full.", "The event has ended.", "This event has closed.",
+                      "You have already booked the maximum number of slots.",
+                      "You cannot book any other slot this weekend."):
+            for payload in (M._book_reply("OE-7777", words), _uncoded_error(words)):
+                with self.subTest(words=words, coded="extensions" in payload["errors"][0]):
+                    self.assertTrue(self._book(payload, "E-" + words)["permanent"])
+
+    # ---- the coverage two batch I rewrites dropped ----
+
+    def test_transport_wording_in_an_entry_with_no_code_is_not_a_refusal_on_sight(self):
+        """Batch H pinned this as "never a refusal", batch I rewrote the test to
+        feed the words in from the transport, and nothing was left that fed them
+        in as an `errors` entry. Such an entry is an answer, so it is counted."""
+        for words in ("upstream connect error: connection closed before headers",
+                      "Connection closed.",
+                      "Connection closed by the other end",
+                      "The request ended before a reply was read.",
+                      "The request was closed.",
+                      "Gateway timeout: no other service answered."):
+            with self.subTest(words=words):
+                self._assert_given_up_on_the_third_only(_uncoded_error(words), "E-" + words)
+
+    def test_closed_ended_or_other_inside_a_coded_fault_is_not_a_refusal_on_sight(self):
+        """The three coded examples batch H pinned and batch I took the words
+        "closed", "ended" and "other" out of."""
+        for words in ("Internal server error: connection closed by another service.",
+                      "Gateway timeout. The request ended.",
+                      "Service temporarily unavailable, the connection was closed.",
+                      "Upstream connection reset by the other end."):
+            with self.subTest(words=words):
+                self._assert_given_up_on_the_third_only(
+                    M._book_reply("KT-CT-9999", words), "E-" + words)
+
+    # ---- the rest of the rule, as batch I left it ----
+
+    def test_a_coded_error_that_reports_only_a_fault_is_still_never_counted(self):
+        for attempt in range(1, 6):
+            got = self._book(M._book_reply("KT-CT-9999", "Internal server error."))
+            self.assertFalse(got["permanent"], f"a passing fault gave up on try {attempt}")
+
+    def test_no_answer_at_all_is_still_never_counted_between_two_mixed_answers(self):
+        mixed = _uncoded_error("Connection closed.")
+        self.assertFalse(self._book(mixed)["permanent"])
+        self.assertFalse(self._book(mixed)["permanent"])
+        for _ in range(4):
+            octopus_api.requests.post.side_effect = _Dropped("Connection closed.")
+            self.assertFalse(self.api.book_happy_hour_event("EVENT_1")["permanent"])
+            self.assertFalse(self._book_http(503)["permanent"])
+        self.assertTrue(self._book(mixed)["permanent"])
+
+    def _book_http(self, status, code="EVENT_1"):
+        octopus_api.requests.post.side_effect = None
+        octopus_api.requests.post.return_value = M._OctoResp({}, ok=False, status=status)
+        return self.api.book_happy_hour_event(code)
+
+    def test_a_mixed_and_an_unknown_answer_share_the_one_count(self):
+        self.assertFalse(self._book(M._book_reply("OE-9999", "Odd."))["permanent"])
+        self.assertFalse(self._book(_uncoded_error("Connection closed."))["permanent"])
+        self.assertTrue(self._book(_uncoded_error("Connection closed."))["permanent"])
+
+    def test_a_booking_made_after_two_mixed_answers_starts_the_count_again(self):
+        mixed = _uncoded_error("Connection closed.")
+        self.assertFalse(self._book(mixed)["permanent"])
+        self.assertFalse(self._book(mixed)["permanent"])
+        booked = {"data": {"bookSavingSessionsWeekendHappyHourEvent":
+                           {"bookedEvent": {"eventId": 7, "eventType": "HAPPY_HOUR"}}}}
+        self.assertTrue(self._book(booked)["ok"])
+        self.assertFalse(self._book(mixed)["permanent"], "the count was not started again")
+
+    def test_the_reason_for_a_mixed_answer_says_why_it_is_asked_again(self):
+        got = self._book(_uncoded_error("Connection closed."))
+        self.assertIn("Connection closed.", got["reason"])
+        self.assertIn("no error code", got["reason"])
+        self.assertNotIn("refused", got["reason"])
+        self.assertNotIn("=", got["reason"])
+
+
+# ============================================================
+# Audit of batch I. D2: the day on the six figures at the first poll after midnight
+# ============================================================
+
+from contextlib import contextmanager          # noqa: E402
+
+_SIX_STORE = ("battery_charge_daily_kwh", "battery_discharge_daily_kwh", "pv_daily_kwh",
+              "grid_import_daily_kwh", "grid_export_daily_kwh", "home_daily_kwh")
+_ENERGY_VARIABLES = ("sigen_today_pv_kwh", "sigen_today_import_kwh", "sigen_today_export_kwh",
+                     "sigen_today_home_kwh", "sigen_today_self_suff_pct")
+_RECORD_FIELDS = ("date", "pv_kwh", "grid_import_kwh", "grid_export_kwh", "home_kwh",
+                  "battery_charge_kwh", "battery_discharge_kwh", "energy_balance_kwh",
+                  "energy_partial", "energy_unknown", "energy_sources")
+_ROW_FIELDS = ("slot_start", "slot_end", "pv_kwh", "home_kwh", "grid_import_kwh",
+               "grid_export_kwh", "battery_charge_kwh", "battery_discharge_kwh")
+
+
+@contextmanager
+def _clock(epoch, day):
+    """The plugin's clocks held at one moment of the night of DE.D1 to DE.D2."""
+    wall = datetime(2026, 9, 4) + timedelta(seconds=epoch - DE.MID_D1)
+    with patch.object(plugin, "_local_today_str", return_value=day), \
+            patch.object(plugin, "_london_wall_clock", return_value=wall), \
+            patch("plugin.time.time", return_value=float(epoch)):
+        yield
+
+
+class _MidnightRun:
+    """One plugin taken across the midnight between DE.D1 and DE.D2 on a fixed
+    clock, in the order the plugin itself works: a poll feeds the counters and
+    then writes the inverter device; the midnight task follows the first poll of
+    the new day. Everything written is kept: the device's states, the Indigo
+    variables, the daily record and the half-hourly rows."""
+
+    def __init__(self, drop=()):
+        self.drop = tuple(drop)
+        self.p = p = DE._mk(_tmpdirs.mkdtemp())
+        self.dev = _inverter_device()
+        other = MagicMock()
+        p._find_device = lambda type_id: self.dev if type_id == "sigenergyInverter" else other
+        p.latest_inverter_data = {"batterySoc": 80.0}
+        p._init_timeseries_db()
+        p._sigenergy_folder_id = lambda: 1
+        p._write_cost_variables = MagicMock()
+        p._write_energy_summary_variables = (
+            lambda: plugin.Plugin._write_energy_summary_variables(p))
+        self.variables = []                       # every write, in order
+        self.steps = []                           # what stood after each step
+
+    def _var(self, owner, name, folder_id, value, **kw):
+        if name in _ENERGY_VARIABLES:
+            self.variables.append((name, value))
+
+    def _after(self, label):
+        p = self.p
+        self.steps.append({
+            "step":    label,
+            "states":  {k: self.dev.written.get(k) for k in _DAY_STATES + ("dailyFiguresDate",)},
+            "store":   {k: p.store.get(k) for k in _SIX_STORE},
+            "known":   {k: p._day_kwh(k) for k in _SIX_STORE},
+            "awaited": list(p.store.get("energy_keys_awaited") or ()),
+            "partial": bool(p.store.get("energy_day_partial")),
+        })
+        return self.steps[-1]
+
+    def poll(self, label, at, day, **readings):
+        data = DE._data(read_at=at, drop=self.drop, **readings)
+        with _clock(at, day), patch.object(plugin, "_write_var", side_effect=self._var):
+            self.p._observe_energy_counters(data)
+            self.p._update_inverter_device(data)
+        return self._after(label)
+
+    def half_hour(self, at, day):
+        with _clock(at, day):
+            self.p._log_halfhourly_to_db_impl()
+
+    def midnight_task(self, label, at, day):
+        with _clock(at, day), patch.object(plugin, "_write_var", side_effect=self._var):
+            ran = self.p._check_midnight_impl()
+        return ran, self._after(label)
+
+    def record(self, day):
+        with open(os.path.join(self.p.data_dir, "daily_history.json"), encoding="utf-8") as fh:
+            rec = {r["date"]: r for r in json.load(fh)}[day]
+        return {k: rec.get(k) for k in _RECORD_FIELDS}
+
+    def rows(self):
+        con = sqlite3.connect(os.path.join(self.p.data_dir, "energy_timeseries.db"))
+        try:
+            con.row_factory = sqlite3.Row
+            return [{k: r[k] for k in _ROW_FIELDS}
+                    for r in con.execute("SELECT * FROM halfhourly ORDER BY id")]
+        finally:
+            con.close()
+
+    def everything(self):
+        return {"steps": self.steps, "variables": [list(v) for v in self.variables],
+                "record": self.record(DE.D1), "rows": self.rows()}
+
+
+_END_OF_D1 = dict(pv=7630.0, home=4020.5, imp=62.5, exp=3600.0, chg=2472.0, dis=2394.25)
+
+
+def _ordinary_midnight():
+    """A night on which every one of the six figures is known at every poll."""
+    run = _MidnightRun()
+    run.poll("first poll of the old day", DE.MID_D1 + 20, DE.D1)
+    run.poll("a quarter to midnight", DE.MID_D2 - 900, DE.D1,
+             **dict(_END_OF_D1, home=4020.0, dis=2394.0))
+    run.half_hour(DE.MID_D2 - 900, DE.D1)                       # the anchors are seeded
+    run.poll("half a minute before midnight", DE.MID_D2 - 30, DE.D1, **_END_OF_D1)
+    run.poll("first poll of the new day", DE.MID_D2 + 15, DE.D2,
+             **dict(_END_OF_D1, home=4020.52))
+    ran, _ = run.midnight_task("the midnight task", DE.MID_D2 + 30, DE.D2)
+    assert ran, "the midnight task did not run"
+    run.poll("the poll after the midnight task", DE.MID_D2 + 45, DE.D2,
+             **dict(_END_OF_D1, home=4020.6))
+    run.poll("half past midnight", DE.MID_D2 + 1800, DE.D2,
+             **dict(_END_OF_D1, home=4021.0, imp=63.0))
+    run.half_hour(DE.MID_D2 + 1800, DE.D2)
+    return run
+
+
+def _midnight_with_one_figure_unread(state, store_key, lifetime_key, daily_arg):
+    """The audit's reproduction, for the battery's charge or discharge figure:
+    the plant has no lifetime counter for it, so the figure comes from the
+    inverter's own daily counter, which is in the data only on the cycle that
+    read it, and the first poll after midnight is not such a cycle."""
+    run = _MidnightRun(drop=(lifetime_key,))
+    run.poll("first poll of the old day", DE.MID_D1 + 20, DE.D1, **{daily_arg: 0.0})
+    run.poll("half a minute before midnight", DE.MID_D2 - 30, DE.D1,
+             **dict(_END_OF_D1, **{daily_arg: 6.4}))
+    return run
+
+
+class TestAuditD2TheDateDoesNotMoveAheadOfAFigure(unittest.TestCase):
+    """`dailyFiguresDate` tells a reader which London day all six daily figures
+    belong to. On the first poll after midnight a figure with no value for the
+    new day yet kept yesterday's total and was not marked awaited, so all six
+    went out and the date moved to the new day beside yesterday's figure; the
+    midnight task then marked the figure awaited, it was never written again,
+    and the wrong pairing stayed."""
+
+    CASES = (("batteryDailyChargeKwh", "battery_charge_daily_kwh",
+              "batteryChargeLifetimeKwh", "daily_chg"),
+             ("batteryDailyDischargeKwh", "battery_discharge_daily_kwh",
+              "batteryDischargeLifetimeKwh", "daily_dis"))
+
+    def test_the_old_day_reads_as_one_whole_day_before_midnight(self):
+        for case in self.CASES:
+            with self.subTest(state=case[0]):
+                run = _midnight_with_one_figure_unread(*case)
+                last = run.steps[-1]
+                self.assertEqual(last["states"]["dailyFiguresDate"], DE.D1)
+                self.assertEqual(last["states"][case[0]], 6.4)
+                self.assertEqual(last["awaited"], [])
+
+    def test_the_first_poll_after_midnight_leaves_the_date_on_the_old_day(self):
+        for state, store_key, lifetime_key, daily_arg in self.CASES:
+            with self.subTest(state=state):
+                run = _midnight_with_one_figure_unread(state, store_key, lifetime_key, daily_arg)
+                got = run.poll("first poll of the new day", DE.MID_D2 + 15, DE.D2,
+                               **dict(_END_OF_D1, home=4020.52))
+                self.assertEqual(got["states"][state], 6.4, "the fixture: yesterday's total")
+                self.assertEqual(got["states"]["dailyFiguresDate"], DE.D1,
+                                 "the new day's date went out beside yesterday's figure")
+                self.assertIn(store_key, got["awaited"])
+                self.assertIsNone(got["known"][store_key],
+                                  "yesterday's total was still read as today's figure")
+                self.assertTrue(got["partial"])
+
+    def test_the_midnight_task_and_the_polls_after_it_leave_it_so(self):
+        for state, store_key, lifetime_key, daily_arg in self.CASES:
+            with self.subTest(state=state):
+                run = _midnight_with_one_figure_unread(state, store_key, lifetime_key, daily_arg)
+                run.poll("first poll of the new day", DE.MID_D2 + 15, DE.D2,
+                         **dict(_END_OF_D1, home=4020.52))
+                ran, after_task = run.midnight_task("the midnight task", DE.MID_D2 + 30, DE.D2)
+                self.assertTrue(ran)
+                later = run.poll("the poll after the midnight task", DE.MID_D2 + 45, DE.D2,
+                                 **dict(_END_OF_D1, home=4020.6))
+                for got in (after_task, later):
+                    self.assertIn(store_key, got["awaited"], got["step"])
+                    self.assertIsNone(got["known"][store_key], got["step"])
+                    self.assertEqual(got["states"]["dailyFiguresDate"], DE.D1, got["step"])
+                    self.assertEqual(got["states"][state], 6.4, got["step"])
+
+    def test_the_date_moves_once_the_figure_has_been_read_for_the_new_day(self):
+        for state, store_key, lifetime_key, daily_arg in self.CASES:
+            with self.subTest(state=state):
+                run = _midnight_with_one_figure_unread(state, store_key, lifetime_key, daily_arg)
+                run.poll("first poll of the new day", DE.MID_D2 + 15, DE.D2,
+                         **dict(_END_OF_D1, home=4020.52))
+                run.midnight_task("the midnight task", DE.MID_D2 + 30, DE.D2)
+                got = run.poll("the cycle that reads the daily counter", DE.MID_D2 + 300,
+                               DE.D2, **dict(_END_OF_D1, home=4020.7, **{daily_arg: 0.2}))
+                self.assertEqual(got["awaited"], [])
+                self.assertEqual(got["states"][state], 0.2)
+                self.assertEqual(got["states"]["dailyFiguresDate"], DE.D2)
+                # ...and a later cycle that does not read that counter leaves
+                # the figure standing: only the poll that crosses midnight
+                # starts the six again.
+                got = run.poll("a cycle that does not read it", DE.MID_D2 + 360, DE.D2,
+                               **dict(_END_OF_D1, home=4020.8))
+                self.assertEqual(got["awaited"], [])
+                self.assertEqual(got["known"][store_key], 0.2)
+                self.assertEqual(got["states"][state], 0.2)
+                self.assertEqual(got["states"]["dailyFiguresDate"], DE.D2)
+
+    def test_the_date_never_stands_beside_a_figure_of_another_day(self):
+        """The rule itself, at every step of the night: when the date says the
+        new day, each of the six states holds what the store knows for it."""
+        for state, store_key, lifetime_key, daily_arg in self.CASES:
+            with self.subTest(state=state):
+                run = _midnight_with_one_figure_unread(state, store_key, lifetime_key, daily_arg)
+                run.poll("first poll of the new day", DE.MID_D2 + 15, DE.D2,
+                         **dict(_END_OF_D1, home=4020.52))
+                run.midnight_task("the midnight task", DE.MID_D2 + 30, DE.D2)
+                run.poll("the poll after the midnight task", DE.MID_D2 + 45, DE.D2,
+                         **dict(_END_OF_D1, home=4020.6))
+                run.poll("the cycle that reads the daily counter", DE.MID_D2 + 300, DE.D2,
+                         **dict(_END_OF_D1, home=4020.7, **{daily_arg: 0.2}))
+                seen_new_day = False
+                for got in run.steps:
+                    if got["states"]["dailyFiguresDate"] != DE.D2:
+                        continue
+                    seen_new_day = True
+                    for st, key in zip(_DAY_STATES, _SIX_STORE):
+                        self.assertIsNotNone(got["known"][key], f"{got['step']}: {key}")
+                        self.assertEqual(got["states"][st], round(got["known"][key], 2),
+                                         f"{got['step']}: {st} is not the new day's figure")
+                self.assertTrue(seen_new_day, "the date never reached the new day at all")
+
+    def test_the_day_that_ended_is_recorded_with_its_own_total(self):
+        """The figure is started again for the new day; the old day's record
+        still carries what the old day ended on."""
+        for state, store_key, lifetime_key, daily_arg in self.CASES:
+            with self.subTest(state=state):
+                run = _midnight_with_one_figure_unread(state, store_key, lifetime_key, daily_arg)
+                run.poll("first poll of the new day", DE.MID_D2 + 15, DE.D2,
+                         **dict(_END_OF_D1, home=4020.52))
+                run.midnight_task("the midnight task", DE.MID_D2 + 30, DE.D2)
+                record = run.record(DE.D1)
+                field = "battery_charge_kwh" if daily_arg == "daily_chg" else "battery_discharge_kwh"
+                self.assertEqual(record[field], 6.4)
+                self.assertEqual(record["energy_unknown"], [])
+                self.assertEqual(record["pv_kwh"], 30.0)
+
+
+def _whole_step(label, day, chg, dis, pv, imp, exp, home):
+    """A step of a night on which all six figures are known: the device's states,
+    the store and what the store's reader gives all carry the same six numbers,
+    under `day`, and nothing is awaited."""
+    six = (chg, dis, pv, imp, exp, home)
+    return {"step":    label,
+            "states":  dict(zip(_DAY_STATES, six), dailyFiguresDate=day),
+            "store":   dict(zip(_SIX_STORE, six)),
+            "known":   dict(zip(_SIX_STORE, six)),
+            "awaited": [],
+            "partial": False}
+
+
+# What commit b36f53e wrote for _ordinary_midnight(), step by step.
+_HEAD_FIRST_POLL_STATES = dict(zip(_DAY_STATES, (0.0,) * 6), dailyFiguresDate=DE.D2)
+_HEAD_ORDINARY_MIDNIGHT = {
+    "steps": [
+        #            step                              day    chg  dis   pv    imp  exp   home
+        _whole_step("first poll of the old day",        DE.D1, 0.0, 0.0,  0.0,  0.0, 0.0,  0.0),
+        _whole_step("a quarter to midnight",            DE.D1, 2.0, 4.0,  30.0, 5.5, 10.0, 20.0),
+        _whole_step("half a minute before midnight",    DE.D1, 2.0, 4.25, 30.0, 5.5, 10.0, 20.5),
+        _whole_step("first poll of the new day",        DE.D2, 0.0, 0.0,  0.0,  0.0, 0.0,  0.0),
+        _whole_step("the midnight task",                DE.D2, 0.0, 0.0,  0.0,  0.0, 0.0,  0.0),
+        _whole_step("the poll after the midnight task", DE.D2, 0.0, 0.0,  0.0,  0.0, 0.0,  0.08),
+        _whole_step("half past midnight",               DE.D2, 0.0, 0.0,  0.0,  0.5, 0.0,  0.48),
+    ],
+    # The midnight task writes the variables twice, and by then both are the new day's.
+    "variables": [["sigen_today_pv_kwh", "0.0"], ["sigen_today_import_kwh", "0.0"],
+                  ["sigen_today_export_kwh", "0.0"], ["sigen_today_home_kwh", "0.0"],
+                  ["sigen_today_self_suff_pct", "100.0"]] * 2,
+    "record": {"date": DE.D1, "pv_kwh": 30.0, "grid_import_kwh": 5.5, "grid_export_kwh": 10.0,
+               "home_kwh": 20.52, "battery_charge_kwh": 2.0, "battery_discharge_kwh": 4.25,
+               "energy_balance_kwh": 7.23, "energy_partial": False, "energy_unknown": [],
+               "energy_sources": {k: "midnight" for k in (
+                   "pv", "home", "gridImport", "gridExport", "batteryCharge",
+                   "batteryDischarge")}},
+    "rows": [
+        {"slot_start": "2026-09-04T23:45:00", "slot_end": "2026-09-05T00:00:30",
+         "pv_kwh": 0.0, "home_kwh": 0.52, "grid_import_kwh": 0.0, "grid_export_kwh": 0.0,
+         "battery_charge_kwh": 0.0, "battery_discharge_kwh": 0.25},
+        {"slot_start": "2026-09-05T00:00:30", "slot_end": "2026-09-05T00:30:00",
+         "pv_kwh": 0.0, "home_kwh": 0.48, "grid_import_kwh": 0.5, "grid_export_kwh": 0.0,
+         "battery_charge_kwh": 0.0, "battery_discharge_kwh": 0.0},
+    ],
+}
+
+
+class TestAuditD2AnOrdinaryMidnightIsAsItWas(unittest.TestCase):
+    """With all six figures known at every poll, the night comes out exactly as
+    it did before the change: the figures below are what commit b36f53e gives
+    for this same run (taken from an export of that commit, 06-12-2026)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.got = _ordinary_midnight().everything()
+
+    def _step(self, label):
+        return [s for s in self.got["steps"] if s["step"] == label][0]
+
+    def test_the_first_poll_of_the_new_day_writes_all_six_and_the_new_date(self):
+        got = self._step("first poll of the new day")
+        self.assertEqual(got["states"], _HEAD_FIRST_POLL_STATES)
+        self.assertEqual(got["awaited"], [])
+        self.assertFalse(got["partial"])
+
+    def test_every_step_of_the_night_is_as_it_was(self):
+        self.assertEqual(self.got["steps"], _HEAD_ORDINARY_MIDNIGHT["steps"])
+
+    def test_the_variables_are_as_they_were(self):
+        self.assertEqual(self.got["variables"], _HEAD_ORDINARY_MIDNIGHT["variables"])
+
+    def test_the_daily_record_is_as_it_was(self):
+        self.assertEqual(self.got["record"], _HEAD_ORDINARY_MIDNIGHT["record"])
+
+    def test_the_half_hourly_record_is_as_it_was(self):
+        self.assertEqual(self.got["rows"], _HEAD_ORDINARY_MIDNIGHT["rows"])
 
 
 if __name__ == "__main__":

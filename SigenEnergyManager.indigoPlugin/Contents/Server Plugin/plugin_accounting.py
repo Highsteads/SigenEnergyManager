@@ -427,7 +427,10 @@ class AccountingMixin:
             soc = float(data.get("batterySoc"))
         except (TypeError, ValueError):
             soc = None
-        if de.today_date is not None and today != de.today_date:
+        # True on the one poll that finds local midnight has passed since the
+        # last observe: the daily-energy object rolls over to the new day below.
+        rolled_over = de.today_date is not None and today != de.today_date
+        if rolled_over:
             # Local midnight has passed since the last observe. Keep the day just
             # ended as the projection stood (the fallback for any key the anchors
             # cannot settle), and force a fresh read of every lifetime block on the
@@ -460,7 +463,16 @@ class AccountingMixin:
                 f"so it is shown as not known until the readings agree again.",
                 level="WARNING")
         self.store["energy_implausible_logged"] = (today, odd) if odd else None
-        self._project_daily_energy(data)
+        # Audit of batch I: the poll that rolls the day over projects it as a NEW
+        # day. A figure the new day has no value for yet (no lifetime counter
+        # for it, and the inverter's own daily counter not read on this cycle)
+        # used to keep yesterday's total here, not marked awaited, until the
+        # midnight task ran a little later. In between, all six went out to the
+        # inverter device with the new day's date on them, and the date then
+        # stayed beside yesterday's figure. Marked awaited at once, that figure
+        # is not written and the date does not move until all six are today's.
+        # With all six known this is the same projection as before.
+        self._project_daily_energy(data, new_day=rolled_over)
         self._reconcile_daily_energy(data, today)
         self._track_energy_extremes(data)
 
@@ -525,8 +537,10 @@ class AccountingMixin:
     def _project_daily_energy(self, data=None, new_day=False):
         """Write DailyEnergy's figures into the legacy store keys (read-only projection).
 
-        `new_day` is passed by the midnight task. A figure that cannot be worked
-        out yet keeps the last one projected, which is right within a day and
+        `new_day` is passed by the midnight task, and by the poll that finds the
+        day has changed (_observe_energy_counters; when that poll comes first,
+        the midnight task passes it again a little later). A figure that cannot
+        be worked out yet keeps the last one projected, which is right within a day and
         wrong across midnight: there it is YESTERDAY'S total under today's name
         (review 06-12-2026, a restart or outage spanning midnight). On a new
         day such a key starts again from nothing and the day is marked partial

@@ -7,9 +7,13 @@ nav_order: 9
 
 The newest version is at the top. A fuller, technical record of the recent versions is in the [developer changelog](plugin-changelog.md).
 
+## 5.150.27 - 6 December 2026
+
+Two last fixes from the final audit. An error from Octopus that reads both as a Happy Hour refusal and as a passing fault, such as "connection closed", is no longer believed at first sight: it is tried three times before the slot is given up, while a plain refusal is still given up at once. And on the first reading after midnight the inverter device's **Daily Figures Date** no longer moves to the new day while one of the six totals is still yesterday's.
+
 ## 5.150.26 - 6 December 2026
 
-Deep review, closing fixes from the last audit. A Happy Hour refusal from Octopus is now given up at once whatever code it comes under, and only a fault where Octopus never answered is retried without limit. After an Axle event whose export could not be measured, the device's "last event" figures stay on the last event that was measured, so the date and the figure always belong to the same event. The inverter device has a new state, **Daily Figures Date**, that says which day its six daily totals belong to, so a morning report can tell yesterday's totals from today's after a night when the inverter could not be read. A status page request no longer waits on the main loop to start its background refresh.
+Deep review, closing fixes from the last audit. A Happy Hour refusal from Octopus is now given up at once whatever code it comes under, and a fault on the way is retried and never counted as a refusal. After an Axle event whose export could not be measured, the device's "last event" figures stay on the last event that was measured, so the date and the figure always belong to the same event. The inverter device has a new state, **Daily Figures Date**, that says which day its six daily totals belong to, so a morning report can tell yesterday's totals from today's after a night when the inverter could not be read. A status page request no longer waits on the main loop to start its background refresh.
 
 ## 5.150.25 - 6 December 2026
 

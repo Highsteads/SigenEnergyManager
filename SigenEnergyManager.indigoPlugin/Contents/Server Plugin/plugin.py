@@ -134,8 +134,9 @@
 #              Claude Fable 5.2 (5.150.24 - deep review batch F: settings, dashboard, London time, tidy)
 #              Claude Fable 5.2 (5.150.25 - deep review batch H: audit follow-ups)
 #              Claude Fable 5.2 (5.150.26 - deep review batch I: closing fixes)
+#              Claude Fable 5.2 (5.150.27 - deep review batch J: two audit fixes)
 # Date:        06-12-2026 UK
-# Version:     5.150.26
+# Version:     5.150.27
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of

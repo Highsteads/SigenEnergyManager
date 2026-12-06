@@ -3,18 +3,29 @@
 # Filename:    octopus_api.py
 # Description: Octopus Energy API client - tariff rates for Tracker/Go/Flux/iGo/iFlux
 #              and historical consumption profile for overnight drain prediction
-# Author:      CliveS & Claude Opus 4.8; 1.9 and 1.10 Claude Fable 5.2
-# Date:        02-10-2026; 1.9 and 1.10 06-12-2026
-# Version:     1.10 (06-12-2026: deep review batch H, see below)
+# Author:      CliveS & Claude Opus 4.8; 1.9 to 1.11 Claude Fable 5.2
+# Date:        02-10-2026; 1.9 to 1.11 06-12-2026
+# Version:     1.11 (06-12-2026: how a Happy Hour booking error is read, see below)
+#
+# v1.11 (06-12-2026) — deep review, batch I and its audit. How a Happy Hour
+#   booking error is read, as it stands now (this replaces what 1.9 and 1.10 say
+#   of it below). No reply at all (a timeout, a dropped connection, an HTTP
+#   error, a body that is not JSON) is tried again and never counted. A reply
+#   from Octopus is a refusal at once when its code is OE-1305 or OE-1308, or
+#   when its words are a refusal's or a limit's and report no fault, with or
+#   without a code. Words that are a refusal's and a fault's together
+#   ("Connection closed.", "fully booked, please try again") count towards the
+#   three tries, and so does any reply not recognised. A coded reply whose words
+#   report only a fault is tried again and never counted. The fault words gained
+#   "request ended" and "request closed".
 #
 # v1.10 (06-12-2026) — deep review, batch H. get_import_prices_for_day and
 #   get_import_halfhours_for_date give one past day's prices on the agreement in
 #   force that day and Octopus's own half-hourly readings for it, each whole or
 #   not at all, so a day recorded with no import price can be priced later. A
-#   Happy Hour booking that fails on the way (no error code, or a code with a
-#   fault's wording) is tried again and never counted towards the three tries;
-#   only an answer that reads as a refusal is. is_memory_only says whether this
-#   thread is inside memory_only.
+#   Happy Hour booking that fails on the way was tried again and never counted
+#   towards the three tries (the rule has since been re-cut: see 1.11).
+#   is_memory_only says whether this thread is inside memory_only.
 #
 # v1.9 (06-12-2026) — deep review. The rate caches carry the London day they were
 #   filled on: a day-old entry is a miss, and when the refetch fails yesterday's entry
@@ -341,34 +352,50 @@ _BOOKING_LIMIT_RE = re.compile(r"\b(?:maximum|max|limit|no\s+more|too\s+many|oth
 # codes are the ones this backend has been seen to give for a Saving Sessions
 # event: OE-1305 (no such event, measured 22-Sep-2026) and OE-1308 (ineligible or
 # full, measured 10-Sep-2026 on the join). The words cover a refusal whose code
-# has not been seen. Anything else is retried, and given up on only after
-# BOOKING_UNKNOWN_REFUSAL_TRIES answers the same way.
+# has not been seen, and are believed at once only when the same words report no
+# fault (see _BOOKING_FAULT_RE). Anything else is retried, and given up on only
+# after BOOKING_UNKNOWN_REFUSAL_TRIES answers the same way.
 _BOOKING_REFUSAL_CODES = frozenset({"OE-1305", "OE-1308"})
 _BOOKING_REFUSAL_RE = re.compile(
     r"\b(?:full|fully\s+booked|not\s+found|could\s+not\s+be\s+found|ended|finished|"
     r"closed|ineligible|not\s+eligible|insufficient|not\s+(?:have\s+)?enough|too\s+few)\b", re.I)
 BOOKING_UNKNOWN_REFUSAL_TRIES = 3
 
-# ...and what makes one a fault on the way, which is never a refusal and never
-# counts towards giving up (audit of batch E, 06-12-2026; re-cut by the audit of
-# batch H the same day). Who wrote the error decides how it is read:
+# ...and what makes one a fault on the way (audit of batch E, 06-12-2026; re-cut by
+# the audits of batches H and I the same day). Who wrote the error decides how it
+# is read, and then what its words say:
 #   - Nothing answered (a timeout, a dropped connection, HTTP 5xx, a body that is
 #     not JSON): a fault on the way. The words are the transport's and are never
-#     read: "connection closed" has "closed" in it, and gave a Sunday's free hour
-#     up at first sight. Tried again for as long as the slot is wanted.
-#   - Octopus answered with an error code (OE-0102, OE-1305 and OE-1308 measured
-#     on this backend, KT-CT-11xx on the main host): a fault only when the words
-#     report one (Kraken's catch-all "internal server error") AND say nothing of
-#     a refusal or a limit. "This slot is fully booked, please try again with
-#     another slot" is a refusal, whatever its code and its "try again".
-#   - Octopus answered with an `errors` entry that has no code: a refusal when
-#     the words are a refusal's or a limit's; otherwise unknown, and counted.
-#     Batch H read every such entry as a fault, so "Event is full" with no code
-#     was asked for every hour until the slot had passed.
+#     read. Tried again for as long as the slot is wanted, and never counted.
+#   - Octopus answered, in an `errors` entry with or without an error code
+#     (OE-0102, OE-1305 and OE-1308 measured on this backend, KT-CT-11xx on the
+#     main host). Read in this order:
+#       1. a code known to be a refusal (_BOOKING_REFUSAL_CODES): a refusal on
+#          sight, whatever the words (unless they say this very slot is already
+#          booked, which is a booking: see _ALREADY_BOOKED_RE);
+#       2. a code, and words that report a fault and say nothing of a refusal
+#          or a limit (Kraken's catch-all "internal server error"): a fault of
+#          Octopus's own, tried again and never counted;
+#       3. words that are a refusal's or a limit's and report no fault ("Event
+#          is full"): a refusal on sight, with or without a code;
+#       4. words that are a refusal's or a limit's AND report a fault: believed
+#          neither way, and counted. "Connection closed." has "closed" in it,
+#          and as an entry with no code it gave a Sunday's free hour up at first
+#          sight (batch I); "This slot is fully booked, please try again with
+#          another slot" read as a fault was asked for every hour until the slot
+#          had passed (batch H). Counted, the first is not given up on one reply
+#          and the second is given up after BOOKING_UNKNOWN_REFUSAL_TRIES;
+#       5. anything else, an entry with no code and only a fault's words
+#          included: unknown, and counted.
+# "request ended" and "request closed" are in the pattern because the transport's
+# way of saying so shares its last word with "the event has ended" and "has
+# closed". Each of the two also matches _BOOKING_REFUSAL_RE, so they can only move
+# an answer from kind 3 to kind 4, never into kind 2.
 _BOOKING_FAULT_RE = re.compile(
     r"\b(?:connection|connect|disconnect\w*|timed?\s*out|timeout|gateway|upstream|"
     r"unavailable|unreachable|internal\s+server\s+error|server\s+error|network|socket|"
-    r"reset|try\s+again|temporar\w+|overloaded)\b", re.I)
+    r"reset|try\s+again|temporar\w+|overloaded|"
+    r"request\s+(?:has\s+|was\s+)?(?:ended|closed))\b", re.I)
 
 
 class OctopusApiError(Exception):
@@ -1949,18 +1976,21 @@ class OctopusAPI:
         auth failures are transient, and so is an error that is not recognised,
         until it has come back BOOKING_UNKNOWN_REFUSAL_TRIES times running.
 
-        Batches H and I (06-12-2026): only an answer Octopus wrote counts
-        towards those tries. No answer at all (a timeout, a dropped connection,
-        HTTP 5xx, a body that is not JSON) is a fault on the way: tried again at
-        the next pass, never counted, however often it comes. So is a coded
-        error whose words report a fault and say nothing of a refusal. An error
-        whose words are a refusal's or a limit's is a refusal on sight, with or
-        without a code and whatever else it says; an error with no code and no
-        such words is unknown and counted. See _BOOKING_FAULT_RE. NOT VERIFIED:
-        the code and wording Octopus really sends for each kind of refusal. Only
-        OE-1305 has been measured (above); the rest of the table is from the
-        schema and the wording, so an unknown refusal still takes three tries to
-        be believed.
+        Batches H and I and the audit of batch I (06-12-2026): only an answer
+        Octopus wrote counts towards those tries. No answer at all (a timeout, a
+        dropped connection, HTTP 5xx, a body that is not JSON) is a fault on the
+        way: tried again at the next pass, never counted, however often it
+        comes. So is a coded error whose words report a fault and say nothing of
+        a refusal. An answer is a refusal on sight when its code is a known
+        refusal code, or when its words are a refusal's or a limit's and report
+        no fault. Words that are a refusal's AND report a fault ("Connection
+        closed.", "fully booked, please try again") are believed neither way:
+        they are counted, so the slot is given up on the third such answer and
+        not on the first. Any other answer is unknown and counted. See
+        _BOOKING_FAULT_RE. NOT VERIFIED: the code and wording Octopus really
+        sends for each kind of refusal. Only OE-1305 has been measured (above);
+        the rest of the table is from the schema and the wording, so an unknown
+        refusal still takes three tries to be believed.
         """
         blank = {"ok": False, "already": False, "permanent": False, "reason": ""}
         if not event_code:
@@ -2014,15 +2044,16 @@ class OctopusAPI:
                 self._kraken_token = None
                 return dict(blank, reason=f"auth rejected ({code}): {detail}")
             # Octopus answered. What it wrote is read in this order (audits of
-            # batches E and H, 06-12-2026; the three kinds of answer are set out
-            # at _BOOKING_FAULT_RE). Reaching here at all means there WAS an
+            # batches E, H and I, 06-12-2026; the kinds of answer are set out at
+            # _BOOKING_FAULT_RE). Reaching here at all means there WAS an
             # answer: a timeout, a dropped connection, an HTTP error and a body
             # that is not JSON have all returned above, never counted.
-            says_no = bool(_BOOKING_LIMIT_RE.search(detail)
-                           or _BOOKING_REFUSAL_RE.search(detail))
-            named   = f"({code})" if code else "(with no error code)"
-            if (code is not None and code not in _BOOKING_REFUSAL_CODES
-                    and not says_no and _BOOKING_FAULT_RE.search(detail)):
+            says_no    = bool(_BOOKING_LIMIT_RE.search(detail)
+                              or _BOOKING_REFUSAL_RE.search(detail))
+            says_fault = bool(_BOOKING_FAULT_RE.search(detail))
+            known_no   = code in _BOOKING_REFUSAL_CODES
+            named      = f"({code})" if code else "(with no error code)"
+            if code is not None and not known_no and not says_no and says_fault:
                 # A coded error that only reports a fault of Octopus's own. It is
                 # tried again within the hour for as long as the slot is wanted
                 # and does not count towards the answers that give a slot up.
@@ -2048,7 +2079,13 @@ class OctopusAPI:
             # and counts as a refusal only once it has come back
             # BOOKING_UNKNOWN_REFUSAL_TRIES times running for the same slot, so a
             # real refusal in words not listed here cannot be asked for ever.
-            if code in _BOOKING_REFUSAL_CODES or says_no:
+            #
+            # Audit of batch I: a refusal known by its WORDS is one only while
+            # the same words report no fault. "Connection closed." and "The
+            # request ended" are a refusal's words and a fault's at once, and
+            # were given up on at the first reply. They are counted with the
+            # unknown answers, and so is "fully booked, please try again".
+            if known_no or (says_no and not says_fault):
                 return dict(blank, permanent=True,
                             reason=f"Octopus refused {named}: {detail}")
             seen  = self._booking_unknown_refusals()
@@ -2059,6 +2096,9 @@ class OctopusAPI:
                 return dict(blank, permanent=True,
                             reason=(f"Octopus answered the same way {tries} times running "
                                     f"{named}: {words}"))
+            if says_no:
+                return dict(blank, reason=(f"an answer from Octopus that reads as a refusal "
+                                           f"and as a passing fault {named}: {words}"))
             return dict(blank, reason=f"an error Octopus has not been seen to give "
                                       f"{named}: {words}")
 

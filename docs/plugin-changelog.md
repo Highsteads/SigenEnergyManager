@@ -21,6 +21,15 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.150.27 - 6 December 2026
+
+Deep review 06-Dec-2026, batch J: the two points from the audit of batch I (b36f53e).
+
+- D1 `octopus_api.book_happy_hour_event`: a reply whose words match the refusal or limit pattern and also `_BOOKING_FAULT_RE` (code not OE-1305 or OE-1308) is not refused on sight; it counts towards `BOOKING_UNKNOWN_REFUSAL_TRIES`. Refusal words with no fault words are still refused on sight, a known refusal code is refused on sight, a coded reply with only fault words is a fault (retried, never counted), and no reply at all is retried and never counted. `_BOOKING_FAULT_RE` gains `request (has|was) ended|closed`. Module header 1.11 states the rule. Only OE-1305 has been measured.
+- D2 `plugin_accounting._observe_energy_counters`: the poll that sees the day roll over projects with `new_day=True`, so a figure with no value for the new day is awaited and `dailyFiguresDate` stays on the old day until all six are the new day's. An ordinary midnight with all six known is byte for byte as before (pinned against b36f53e). Side effect: after a restart whose saved daily-energy block is from an older day, a figure with no value at the first poll is awaited, where it stood as a 0.0 that read as a measurement.
+- Tests: `TestAuditD1WordsOfBothKindsAreCountedNotBelieved` (15), `TestAuditD2TheDateDoesNotMoveAheadOfAFigure` (6), `TestAuditD2AnOrdinaryMidnightIsAsItWas` (5); two batch I tests re-cut for the D1 rule. Suite 4034 to 4061.
+- The 5.150.26 note's "only a fault where Octopus never answered is retried without limit" is corrected in the README and the user changelog.
+
 ## v5.150.26 - 6 December 2026
 
 Deep review 06-Dec-2026, batch I: the points from the audit of batch H (3efad86). Nothing in `flux_strategy`, `battery_manager`, the Flux supervisor or any inverter write is touched.
