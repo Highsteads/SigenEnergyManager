@@ -3,10 +3,20 @@
 # Filename:    sigenergy_modbus.py
 # Description: Sigenergy inverter Modbus TCP client - reads all registers
 #              and controls battery via Remote EMS
-# Author:      CliveS & Claude Opus 5; Claude Opus 5.5 (1.16-1.24)
+# Author:      CliveS & Claude Opus 5; Claude Opus 5.5 (1.16-1.24); Claude Fable 5.2 (1.25)
 # Date:        27-09-2026 21:40; 1.18 01-10-2026; 1.19 02-10-2026; 1.20 28-10-2026; 1.21 28-10-2026;
-#              1.22 01-11-2026; 1.23 01-11-2026; 1.24 03-11-2026
-# Version:     1.24 (03-11-2026: the first connect is never refused by the reconnect delay.
+#              1.22 01-11-2026; 1.23 01-11-2026; 1.24 03-11-2026; 1.25 06-12-2026
+# Version:     1.25 (review 06-12-2026: every transaction after the TCP connect runs on a
+#              3 s timeout and one retry, so a silent inverter holds the plugin thread
+#              for 6 s, not 40; a busy or gateway exception reply is not a strike towards
+#              an absent-latch, and a latched block is tried again every three hours; a
+#              stop request raised inside a verify read-back or the connect probe is
+#              passed on; force_charge and force_discharge write the limit before the
+#              mode; a due slow read that fails is asked for again, and the due set is
+#              swapped under the lock; the import cap refuses a value no supply could
+#              carry and the export cap stops at the inverter rating; a 16-bit write
+#              refuses a value that is not one; the reconnect wait is 30, 60, 120 s.)
+# Previous:    1.24 (03-11-2026: the first connect is never refused by the reconnect delay.
 #              "No attempt yet" was 0 on time.monotonic(), which counts from boot, so a
 #              connect within 30 s of boot was turned away; a CI runner hit it.)
 # Previous:    1.23 (01-11-2026: a Modbus EXCEPTION REPLY to a write (the inverter answered
@@ -143,6 +153,30 @@ def _is_exception_reply(result):
     result is treated as a transport failure, as before.
     """
     return _ExceptionResponse is not None and isinstance(result, _ExceptionResponse)
+
+
+def _exception_code(result):
+    """The Modbus exception code the inverter answered with, or None (1.25).
+
+    None for anything that is not an exception reply, and for a reply whose
+    code is not a plain integer.
+    """
+    if not _is_exception_reply(result):
+        return None
+    code = getattr(result, "exception_code", None)
+    if isinstance(code, bool) or not isinstance(code, int):
+        return None
+    return code
+
+
+def _is_stop_request(exc):
+    """True for Indigo's StopThread, which is an Exception subclass (1.25).
+
+    Matched by name: this module never imports Indigo. A handler that catches
+    Exception around an injected sleep must pass this one on, or a stop that
+    lands there reads as a successful verify or a failed connect.
+    """
+    return type(exc).__name__ == "StopThread"
 
 
 # ============================================================
@@ -446,6 +480,40 @@ ENERGY_BLOCK_KEYS = ("_energyA", "_energyB", "_energyC", "_energyD")
 # A U64 lifetime counter above this is a sentinel decode, not a reading.
 MAX_PLAUSIBLE_LIFETIME_KWH = 1.0e8
 
+# The timeout and retry count for every transaction once the TCP connection is
+# up (1.25, review 06-12-2026). connect() builds the client with timeout=10 and
+# retries=3, and pymodbus uses that one timeout both for the TCP connect and for
+# each reply, so one unanswered request held the plugin thread for 4 x 10 s, with
+# the poll, the Flux tick and the manager all waiting behind it and no way for a
+# stop request to cut it short. The inverter answers in milliseconds on the LAN;
+# 3 s and one retry is the same figure the shutdown's quick reconnect has used
+# since 1.22. connect() never raises a caller's shorter values to these.
+STEADY_TIMEOUT_S = 3
+STEADY_RETRIES   = 1
+
+# Exception replies that say "not now" rather than "no such register": 5
+# acknowledge, 6 device busy, 10 gateway path unavailable, 11 gateway target did
+# not respond. An inverter or plant gateway restarting answers with these on a
+# link that is up, and three of them used to latch a block off until the plugin
+# restarted (1.25). What this firmware answers for a register it does not have
+# has not been measured, so every OTHER failure still counts as a strike.
+TRANSIENT_EXCEPTION_CODES = frozenset((5, 6, 10, 11))
+
+# A latched-off block is tried again this often (1.25). One failed try latches
+# it again without a line in the log; one good read brings it back and says so.
+ABSENT_REPROBE_S = 3 * 3600
+
+# How many cycles running a slow read that was asked for by name is asked for
+# again after it fails (1.25). After that the rotation has it, as before.
+SLOW_DUE_MAX_TRIES = 3
+
+# The largest whole-site import cap worth writing, in watts: more than a 100 A
+# three-phase supply can carry. A larger figure is a kW value typed as watts
+# (16 kW entered as 16000 arrives here as 16,000,000 W), and written as given it
+# would be no cap at all. The register's own "no limit" value is exempt.
+MAX_SITE_IMPORT_LIMIT_W = 100_000
+IMPORT_LIMIT_UNLIMITED  = 4294967295
+
 
 def decode_u64_words(regs, offset=0):
     """Big-endian U64 from four raw words at `offset`, or None if short/malformed."""
@@ -627,6 +695,7 @@ class SigenergyModbus:
         self._reconnect_delay_base = 30
         self._reconnect_delay_max  = 120
         self._reconnect_delay      = self._reconnect_delay_base
+        self._reconnect_failures   = 0      # failed connects in a row (1.25)
         self._last_request_time    = 0.0
         # v1.15: last discharge limit we successfully WROTE, or None when we
         # cannot vouch for the register. set_discharge_limit() logs at INFO
@@ -645,9 +714,16 @@ class SigenergyModbus:
         # register is not a hardware register). Three consecutive failures of
         # ONLY this block latch it off for the life of the process, so an
         # install without it does not burn a throttled failing read — and a
-        # debug line — every cycle for ever. A restart re-probes.
+        # debug line — every cycle for ever. A restart re-probes, and since 1.25
+        # so does the passing of ABSENT_REPROBE_S (see _release_old_latches).
         self._pv_strings_absent    = False
         self._pv_strings_misses    = 0
+        # 1.25: when each latch engaged (monotonic), the blocks being tried again
+        # after one, and the exception code of the last failed block read (None
+        # for a good read, a transport failure or a reply with no usable code).
+        self._absent_since         = {}
+        self._reprobing            = set()
+        self._last_block_error_code = None
         # v1.14: the same latch for the two energy blocks that are NEW to this
         # plugin (30094 load lifetime, 30200/30204 ESS lifetime). Block A (30088)
         # and D (30216) have been read since v1.0 and carry no latch: a firmware
@@ -665,6 +741,7 @@ class SigenergyModbus:
         self._slow_cursor  = 0
         self._slow_primed  = False
         self._slow_due     = set()
+        self._slow_due_tries = {}     # key -> failed asked-for reads in a row (1.25)
         # The slow keys the last full sweep delivered: a reconnect may skip
         # the full sweep only while every one of them is still fresh (v1.20).
         self._primed_keys  = frozenset()
@@ -722,6 +799,9 @@ class SigenergyModbus:
             result = self.client.connect()
             if result:
                 self._closed_on_purpose = False
+                # 1.25: the long timeout was for the TCP connect, which is done.
+                # The probe below and every later transaction use the short one.
+                self._use_steady_timeouts(timeout, retries)
                 # Tentatively connected — verify the application layer with a
                 # probe read before declaring healthy.
                 self._connected = True
@@ -733,7 +813,8 @@ class SigenergyModbus:
                     )
                     self._connected = False
                     return False
-                self._reconnect_delay = self._reconnect_delay_base
+                self._reconnect_delay    = self._reconnect_delay_base
+                self._reconnect_failures = 0
                 # review 02-10-2026: an outage longer than SLOW_CACHE_MAX_AGE_S
                 # emptied the cache and the next snapshots carried only the
                 # rotation's three keys, so a reconnect re-primes with a full
@@ -757,9 +838,37 @@ class SigenergyModbus:
 
         except Exception as e:
             self._connected = False
+            if _is_stop_request(e):
+                # 1.25: a plugin stop that landed in the probe's throttle. It is
+                # not a failed connect: no error line, no longer wait.
+                raise
             self._next_reconnect_delay()
             self.logger.error(f"Modbus connection error: {e}")
             return False
+
+    def _use_steady_timeouts(self, timeout, retries):
+        """Give the connected client its per-transaction timeout and retries.
+
+        Never longer than the caller asked for: the shutdown connects with
+        timeout 3 and retries 0, and keeps them. pymodbus reads both from the
+        client on every request, so setting them after the connect is enough.
+        Best-effort: a pymodbus that keeps them elsewhere leaves the client as
+        it was built, which is the behaviour before 1.25.
+        """
+        client = self.client
+        try:
+            steady_timeout = min(timeout, STEADY_TIMEOUT_S)
+            steady_retries = min(retries, STEADY_RETRIES)
+            params = getattr(client, "comm_params", None)
+            if params is not None and hasattr(params, "timeout_connect"):
+                params.timeout_connect = steady_timeout
+            if hasattr(client, "retries"):
+                client.retries = steady_retries
+            transaction = getattr(client, "transaction", None)
+            if transaction is not None and hasattr(transaction, "retries"):
+                transaction.retries = steady_retries
+        except Exception as exc:
+            self.logger.debug(f"Could not shorten the Modbus transaction timeout: {exc}")
 
     def _slow_cache_warm(self):
         """True when every key of the last full sweep is cached and younger
@@ -774,9 +883,16 @@ class SigenergyModbus:
         return True
 
     def _next_reconnect_delay(self):
-        """Escalate the reconnect delay (base -> 2x -> max, capped) and return it."""
-        self._reconnect_delay = min(self._reconnect_delay * 2,
-                                    self._reconnect_delay_max)
+        """Count a failed connect and return the wait before the next one.
+
+        30 s after the first failure, then 60, then 120 and no more. Until 1.25
+        the delay doubled BEFORE its first use, so the 30 s the comment in
+        __init__ promises was never waited: it went 60, 120, 120.
+        """
+        self._reconnect_failures += 1
+        self._reconnect_delay = min(
+            self._reconnect_delay_base * 2 ** (self._reconnect_failures - 1),
+            self._reconnect_delay_max)
         return self._reconnect_delay
 
     @_locked
@@ -893,6 +1009,7 @@ class SigenergyModbus:
         """
         if slave is None:
             slave = self.plant_address
+        self._last_block_error_code = None
         if not self._connected:
             return None
         self._throttle()
@@ -904,6 +1021,7 @@ class SigenergyModbus:
                 self.logger.debug(
                     f"Error reading regs {register}-{register + count - 1} "
                     f"(slave {slave}): {result}")
+                self._last_block_error_code = _exception_code(result)
                 return None
             return list(result.registers)
         except (ModbusException, ConnectionException) as e:
@@ -1038,18 +1156,50 @@ class SigenergyModbus:
         if string_regs is not None:
             data["pvStrings"] = decode_pv_strings(string_regs)
             self._pv_strings_misses = 0
+            if "pvStrings" in self._reprobing:
+                self._reprobing.discard("pvStrings")
+                self.logger.info(
+                    "The per-PV-string registers (31025+) are answering again, "
+                    "so the per-string readings are back.")
             return True
-        if self._connected:
+        if self._connected and self._last_block_error_code not in TRANSIENT_EXCEPTION_CODES:
             # The link is up and only this block failed — count it as a real
-            # "register absent" strike, not an outage symptom.
+            # "register absent" strike, not an outage symptom. 1.25: unless the
+            # inverter said it was busy, which is not an absent register.
             self._pv_strings_misses += 1
             if self._pv_strings_misses >= 3:
                 self._pv_strings_absent = True
-                self.logger.info(
-                    "Per-PV-string registers (31025+) not answering on "
-                    "this inverter — per-string readings disabled until "
-                    "the next plugin restart.")
+                self._absent_since["pvStrings"] = time.monotonic()
+                if "pvStrings" in self._reprobing:
+                    self.logger.debug("Per-PV-string registers still not answering")
+                else:
+                    self.logger.info(
+                        "The per-PV-string registers (31025+) are not answering on "
+                        "this inverter, so the per-string readings are off. They "
+                        "are tried again every three hours.")
         return False
+
+    def _release_old_latches(self):
+        """Let a block latched off ABSENT_REPROBE_S ago be tried once more (1.25).
+
+        The strike count is left one short of the latch, so a single failure
+        puts it back without a line in the log and a single good read restores
+        the block. A latch used to last until the plugin restarted, so a rough
+        few minutes on the inverter could cost the load or battery lifetime
+        counters for days.
+        """
+        now = time.monotonic()
+        for key, since in list(self._absent_since.items()):
+            if now - since < ABSENT_REPROBE_S:
+                continue
+            del self._absent_since[key]
+            self._reprobing.add(key)
+            if key == "pvStrings":
+                self._pv_strings_absent = False
+                self._pv_strings_misses = 2
+            else:
+                self._energy_block_absent.discard(key)
+                self._energy_block_misses[key] = 2
 
     def _slow_read_specs(self):
         """The registers that do NOT need reading every cycle.
@@ -1119,6 +1269,7 @@ class SigenergyModbus:
             ("_energyC", "block", (PLANT_ESS_CHARGE_TOTAL_KWH, 8), None, decode_energy_block_c),
             ("_energyD", "block", (PLANT_TOTAL_IMPORT_KWH, 8), None, decode_energy_block_d),
         ]
+        self._release_old_latches()
         specs = [s for s in specs if s[0] not in self._energy_block_absent]
         if not self._pv_strings_absent:
             specs.append(("pvStrings", None, None, None, None))
@@ -1130,8 +1281,12 @@ class SigenergyModbus:
         For use after a control write, so a cached emsWorkMode or cutoff SOC
         cannot outlive the thing that changed it. Cheap: it adds those reads
         to the next cycle, it does not trigger a full sweep.
+
+        1.25: under the lock, because an Indigo action callback on another
+        thread can call this while the poll is taking the set.
         """
-        self._slow_due.update(keys)
+        with self._lock:
+            self._slow_due.update(keys)
 
     def _run_slow_reads(self, data, force_full=False):
         """Read the slow registers that are due. Returns (attempted, errors).
@@ -1145,20 +1300,24 @@ class SigenergyModbus:
         n = len(specs)
         if n == 0:
             return 0, 0
+        # 1.25: take the asked-for set and leave an empty one in ONE step, so a
+        # key added by another thread between a snapshot and a clear() cannot
+        # be lost.
+        with self._lock:
+            asked, self._slow_due = self._slow_due, set()
         full = force_full or not self._slow_primed
         if full:
             due = list(range(n))
         else:
             by_key = {sp[0]: i for i, sp in enumerate(specs)}
-            due = [by_key[k] for k in sorted(self._slow_due) if k in by_key]
+            due = [by_key[k] for k in sorted(asked) if k in by_key]
             for step in range(min(SLOW_READS_PER_CYCLE, n)):
                 idx = (self._slow_cursor + step) % n
                 if idx not in due:
                     due.append(idx)
             self._slow_cursor = (self._slow_cursor + min(SLOW_READS_PER_CYCLE, n)) % n
-        self._slow_due.clear()
 
-        errors = 0
+        errors, failed = 0, set()
         for idx in due:
             key, reader, register, slave, post = specs[idx]
             if key == "pvStrings":
@@ -1166,6 +1325,7 @@ class SigenergyModbus:
                     self._slow_cache[key] = (data[key], time.monotonic())
                 else:
                     errors += 1
+                    failed.add(key)
                 continue
             if reader == "block":
                 # v1.14: one transaction, several keys. `post` decodes the raw
@@ -1175,6 +1335,7 @@ class SigenergyModbus:
                 values = None if raw is None else post(raw)
                 if not values:
                     errors += 1
+                    failed.add(key)
                     # review 02-10-2026: only a FAILED read is evidence of an
                     # absent register. A block that answered with counters not
                     # yet loaded (zeros after a reboot) must not latch it off.
@@ -1183,6 +1344,11 @@ class SigenergyModbus:
                     continue
                 if key in self._energy_block_misses:
                     self._energy_block_misses[key] = 0
+                if key in self._reprobing:
+                    self._reprobing.discard(key)
+                    self.logger.info(
+                        f"The {self._ENERGY_BLOCK_NAMES[key]} is answering again, so "
+                        f"the daily figure is read from it once more.")
                 for dkey, value in values.items():
                     data[dkey] = value
                     if dkey not in NO_CACHE_KEYS:
@@ -1200,31 +1366,64 @@ class SigenergyModbus:
             value = None if raw is None else post(raw)
             if value is None:
                 errors += 1
+                failed.add(key)
             else:
                 data[key] = value
                 if key not in NO_CACHE_KEYS:
                     self._slow_cache[key] = (value, time.monotonic())
+        self._requeue_failed_due(asked, failed)
         return len(due), errors
+
+    def _requeue_failed_due(self, asked, failed):
+        """Ask again for a slow read that was asked for by name and failed (1.25).
+
+        A re-read asked for after a control write used to be forgotten when it
+        failed, so emsWorkMode or the cutoff SOC showed the value from before
+        the write until the rotation came round. Bounded by SLOW_DUE_MAX_TRIES,
+        so a register that is really gone goes back to the rotation.
+        """
+        with self._lock:
+            for key in asked:
+                if key not in failed:
+                    self._slow_due_tries.pop(key, None)
+                    continue
+                tries = self._slow_due_tries.get(key, 0) + 1
+                if tries < SLOW_DUE_MAX_TRIES:
+                    self._slow_due_tries[key] = tries
+                    self._slow_due.add(key)
+                else:
+                    self._slow_due_tries.pop(key, None)
+
+    _ENERGY_BLOCK_NAMES = {
+        "_energyB": "load lifetime register (30094)",
+        "_energyC": "battery charge and discharge lifetime registers (30200 and 30204)",
+    }
 
     def _note_energy_block_miss(self, key):
         """Absent-latch for the two energy blocks new in v1.14 (see __init__).
 
         Three consecutive failures of ONLY that block on a healthy link latch it
-        off for the life of the process. daily_energy.py then derives the house
-        figure from the identity and battery flow from the inverter's own daily
-        counters — labelled, never invented. A restart re-probes.
+        off. daily_energy.py then derives the house figure from the identity and
+        battery flow from the inverter's own daily counters — labelled, never
+        invented. A restart re-probes, and so does ABSENT_REPROBE_S (1.25). A
+        busy or gateway exception reply is not a strike (1.25).
         """
         if key not in self._energy_block_misses or not self._connected:
+            return
+        if self._last_block_error_code in TRANSIENT_EXCEPTION_CODES:
             return
         self._energy_block_misses[key] += 1
         if self._energy_block_misses[key] >= 3 and key not in self._energy_block_absent:
             self._energy_block_absent.add(key)
-            what = {"_energyB": "load lifetime register (30094)",
-                    "_energyC": "ESS charge/discharge lifetime registers (30200/30204)"}[key]
+            self._absent_since[key] = time.monotonic()
+            if key in self._reprobing:
+                self.logger.debug(f"{self._ENERGY_BLOCK_NAMES[key]} still not answering")
+                return
             self.logger.info(
-                f"{what} not answering on this inverter — that block is disabled "
-                f"until the next plugin restart; the daily figure falls back to "
-                f"the identity / the inverter's own daily counters.")
+                f"The {self._ENERGY_BLOCK_NAMES[key]} is not answering on this "
+                f"inverter, so that block is off and the daily figure comes from "
+                f"the other counters or the inverter's own daily ones. It is tried "
+                f"again every three hours.")
 
     def read_all(self, force_full=False):
         """Read the current registers and return a data dict.
@@ -1415,6 +1614,15 @@ class SigenergyModbus:
         if not self._connected:
             self.logger.error("Cannot write - not connected to inverter")
             return False
+        # 1.25: the same guard the 32-bit write has. A value pymodbus cannot
+        # encode used to raise inside it and be taken for a dead link, so a
+        # programming error showed up as reconnect cycles. A bad argument is not
+        # a dead link: refuse it and leave the connection alone.
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 0xFFFF:
+            self.logger.error(
+                f"Refusing to write reg {register}: {value!r} is not an unsigned "
+                f"16-bit integer")
+            return False
         self._throttle()
         try:
             result = self.client.write_register(address=register, value=value, device_id=slave)
@@ -1443,6 +1651,8 @@ class SigenergyModbus:
             try:
                 readback = self._read_uint16(register, slave=slave)
             except Exception as e:
+                if _is_stop_request(e):
+                    raise     # 1.25: a plugin stop is not a verified write
                 self.logger.debug(f"Write-back verify read error for reg {register}: {e}")
                 return True   # treat as success — write itself was accepted
             if readback is None:
@@ -1510,6 +1720,8 @@ class SigenergyModbus:
             try:
                 readback = self._read_uint32(register, slave=slave)
             except Exception as e:
+                if _is_stop_request(e):
+                    raise     # 1.25: a plugin stop is not a verified write
                 self.logger.debug(f"Write-back verify read error for regs {register}: {e}")
                 return True
             if readback is None:
@@ -1620,10 +1832,17 @@ class SigenergyModbus:
         if watts < 0:
             self.logger.error(f"Invalid export limit: {watts}W (must be >= 0)")
             return False
-        if watts > MAX_POWER_LIMIT_W:
-            self.logger.warning(f"Export limit {watts}W exceeds sanity ceiling "
-                                f"{MAX_POWER_LIMIT_W}W — clamping")
-            watts = MAX_POWER_LIMIT_W
+        # 1.25: the inverter cannot send more than its own rating to the grid,
+        # so a larger figure is a mistyped setting (kW entered as watts). The
+        # 30 kW ceiling stays for an inverter rating that is itself wrong.
+        ceiling = MAX_POWER_LIMIT_W
+        if 0 < self.inverter_max_w < ceiling:
+            ceiling = self.inverter_max_w
+        if watts > ceiling:
+            self.logger.warning(
+                f"An export limit of {watts} W is more than this inverter can "
+                f"send, so {ceiling} W is written in its place.")
+            watts = ceiling
         self.logger.info(f"Setting grid max export limit: {watts}W")
         success = self._write_uint32_registers(HOLD_GRID_MAX_EXPORT_LIMIT, watts)
         if not success:
@@ -1661,9 +1880,12 @@ class SigenergyModbus:
         self.logger.info(f"Force charging from {source} at {power_watts}W")
         if not self.enable_remote_ems():
             return False
-        if not self.set_remote_ems_mode(0x04 if pv_first else 0x03):
-            return False
+        # 1.25: the limit BEFORE the mode, as daytime_export does. The mode is
+        # the commit; written first, the inverter ran the new mode for a couple
+        # of seconds on whatever charge limit was left over.
         if not self.set_charge_limit(power_watts):
+            return False
+        if not self.set_remote_ems_mode(0x04 if pv_first else 0x03):
             return False
         if cutoff_soc is not None:
             if not self.set_charge_cutoff(min(max(float(cutoff_soc), 0.0), 100.0)):
@@ -1687,9 +1909,9 @@ class SigenergyModbus:
         self.logger.info(f"Force discharging to grid at {power_watts}W")
         if not self.enable_remote_ems():
             return False
-        if not self.set_remote_ems_mode(0x06):
+        if not self.set_discharge_limit(power_watts):      # 1.25: limit, then mode
             return False
-        if not self.set_discharge_limit(power_watts):
+        if not self.set_remote_ems_mode(0x06):
             return False
         self.logger.info(f"Force discharge active: {power_watts}W to grid")
         return True
@@ -1970,8 +2192,16 @@ class SigenergyModbus:
         this caps what the battery adds; it never cuts household loads.
         4294967295 means unlimited.
         """
-        if type(watts) is not int or not 0 <= watts <= 4294967295:
+        if type(watts) is not int or not 0 <= watts <= IMPORT_LIMIT_UNLIMITED:
             self.logger.error(f"Invalid grid import limit: {watts!r}")
+            return False
+        if MAX_SITE_IMPORT_LIMIT_W < watts < IMPORT_LIMIT_UNLIMITED:
+            # 1.25: see MAX_SITE_IMPORT_LIMIT_W. Refused, not clamped: a clamp to
+            # 100 kW would be no cap, and the register keeps what it held.
+            self.logger.error(
+                f"Refusing a grid import limit of {watts} W: that is more than any "
+                f"house supply carries, so it looks like kilowatts entered as watts. "
+                f"The limit on the inverter is left as it was.")
             return False
         self.logger.info(f"Setting grid import limit: {watts} W")
         return self._write_uint32_registers(HOLD_GRID_MAX_IMPORT_LIMIT, watts)

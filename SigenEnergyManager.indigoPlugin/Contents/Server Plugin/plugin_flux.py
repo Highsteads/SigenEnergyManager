@@ -286,11 +286,35 @@ class FluxMixin:
                 self.flux_executor = None
                 return None
         else:
-            try:
-                self.flux_executor.configure_baseline(**self._flux_baseline())
-            except Exception as exc:
-                self.logger.debug(f"[Flux] baseline refresh refused: {exc!r}")
+            self._flux_refresh_baseline(self.flux_executor)
         return self.flux_executor
+
+    def _flux_refresh_baseline(self, ex):
+        """Give the executor the settings it restores on a hand-back. True if taken.
+
+        Review 06-12-2026: a refusal was a DEBUG line, here and before a release,
+        so an executor that went on restoring an out-of-date floor or ceiling left
+        nothing in the log to explain it. Now a WARNING, once per distinct refusal
+        (this runs on every 10 s tick), and one line when it clears.
+        """
+        try:
+            ex.configure_baseline(**self._flux_baseline())
+        except self.StopThread:
+            raise
+        except Exception as exc:                        # noqa: BLE001
+            text = str(exc) or type(exc).__name__
+            if self.store.get("flux_baseline_refused") != text:
+                self.store["flux_baseline_refused"] = text
+                log(f"[Flux] The settings Flux puts back on the inverter when it lets "
+                    f"go could not be brought up to date ({text}). Until this clears, "
+                    f"a hand-back restores the earlier floor and limits, and the "
+                    f"manager's own check then corrects them.", level="WARNING")
+            return False
+        if self.store.get("flux_baseline_refused"):
+            self.store["flux_baseline_refused"] = ""
+            log("[Flux] The settings Flux puts back on the inverter when it lets go "
+                "are up to date again.")
+        return True
 
     def _flux_sale_running(self):
         """True while the Flux executor holds the inverter for the 4pm-7pm sale."""
@@ -953,10 +977,7 @@ class FluxMixin:
         result = ""
         try:
             if ex.owns_control:
-                try:
-                    ex.configure_baseline(**self._flux_baseline())
-                except Exception as exc:
-                    self.logger.debug(f"[Flux] baseline refresh before release: {exc!r}")
+                self._flux_refresh_baseline(ex)
                 result = ex.step(None, datetime.now(timezone.utc),
                                  communications_ok=bool(self.modbus and self.modbus.connected))
                 if result == "released":
@@ -1227,10 +1248,18 @@ class FluxMixin:
 
         observation = self._flux_observation()
         if observation is None:
+            if ex.owns_control and self._flux_hold_through_missed_reading():
+                # Nothing is sent, not even a renewal: the executor is given a
+                # target only with a fresh reading behind it.
+                self.store["flux_status"] = (
+                    "an inverter reading was missed, so the running plan is held")
+                return
             if ex.owns_control:
                 self._flux_release("the inverter readings could not be refreshed")
+            self.store["flux_observation_misses"] = 0
             self.store["flux_status"] = "no usable inverter reading"
             return
+        self.store["flux_observation_misses"] = 0
         observed, observed_at = observation
 
         inputs   = self._flux_inputs(observed, observed_at)
@@ -1298,6 +1327,37 @@ class FluxMixin:
             else:
                 self.store["flux_pending_since"] = 0.0
                 self._flux_note_refused(ex, decision, result)
+
+    def _flux_hold_through_missed_reading(self):
+        """Count a missed inverter reading; True while the running plan rides it out.
+
+        Review 06-12-2026: one failed direct read (three registers, any one of
+        them) handed a running sale or charge back to the baseline, and the next
+        tick claimed it again: ten seconds of a paid export lost and two sets of
+        register writes, for each dropped read. Now the plan already on the
+        inverter is left alone through FLUX_OBSERVATION_MISS_LIMIT - 1 misses in
+        a row and handed back on the next.
+
+        Held only while it is safe to say nothing: a plan the inverter has
+        confirmed, whose own lease has not run out (a lease ends at the next band
+        edge or window end, and that must not wait on a reading). Nothing is
+        written during a hold. The inverter's own floors still stop a discharge.
+        """
+        misses = int(self.store.get("flux_observation_misses") or 0) + 1
+        self.store["flux_observation_misses"] = misses
+        decision = self.store.get("flux_decision")
+        until    = getattr(decision, "decision_until", None)
+        if (misses >= FLUX_OBSERVATION_MISS_LIMIT
+                or self.store.get("flux_applied_key") is None
+                or not getattr(decision, "owns", False)
+                or until is None
+                or until <= datetime.now(timezone.utc)):
+            return False
+        if misses == 1:
+            log("[Flux] An inverter reading could not be refreshed. The plan running "
+                "on the inverter is left as it is for up to two more tries before "
+                "control is handed back.")
+        return True
 
     def _flux_note_refused(self, ex, decision, result):
         """A plan the executor would not run must not keep the manager waiting.

@@ -279,6 +279,11 @@ class ProfileMixin:
     RECENT_PV_WINDOW_DAYS = 7
     RECENT_PV_MIN_DAYS    = 4
     RECENT_PV_RETRY_S     = 1800     # how long a "not known" answer is kept
+    # How long an answer worked out before yesterday's record was written is kept.
+    # The first evaluation of a day can come seconds before the midnight task
+    # writes the day just ended, and that answer used to stand until the next
+    # midnight with yesterday left out of it.
+    RECENT_PV_YESTERDAY_RETRY_S = 120
 
     def _forecast_validity(self):
         """(forecast_date, valid) for the forecast held now.
@@ -302,30 +307,61 @@ class ProfileMixin:
                  and today_ok and tomorrow_ok)
         return fc_date, valid
 
+    def _partial_forecast_arrays(self):
+        """(arrays answered, arrays in all) when the forecast held is a partial
+        fetch, else (None, None). A partial total reads low; scaled up to every
+        array it is still an estimate, which the import check sets beside the
+        weekly mean."""
+        fc = self.latest_forecast_data or {}
+        if "Partial" not in str(fc.get("forecastStatus") or ""):
+            return None, None
+        try:
+            ok, total = int(fc.get("arrays_ok")), int(fc.get("arrays_total"))
+        except (TypeError, ValueError):
+            return None, None
+        if ok < 0 or total <= ok:
+            return None, None
+        return ok, total
+
     def _recent_pv_mean_kwh(self):
         """Mean measured PV per day over the last week (kWh), or None when unknown.
 
         Read from daily_history.json: settled days only, never one flagged partial,
         and a day written twice counts once. A real answer is kept for the local
         day; "not known" is asked again after RECENT_PV_RETRY_S, so an outage with
-        no history does not re-read the file on every evaluation.
+        no history does not re-read the file on every evaluation. An answer read
+        before yesterday's record existed is asked again every
+        RECENT_PV_YESTERDAY_RETRY_S until that record is there (review 06-12-2026).
         """
         today = _local_today_str()
         if self.store.get("recent_pv_mean_date") == today:
             cached = self.store.get("recent_pv_mean_kwh")
-            if (cached is not None or time.time() - float(
-                    self.store.get("recent_pv_mean_at") or 0.0) < self.RECENT_PV_RETRY_S):
+            age_s  = time.time() - float(self.store.get("recent_pv_mean_at") or 0.0)
+            if not self.store.get("recent_pv_mean_has_yesterday"):
+                keep_s = self.RECENT_PV_YESTERDAY_RETRY_S
+            elif cached is None:
+                keep_s = self.RECENT_PV_RETRY_S
+            else:
+                keep_s = None                  # a settled answer stands for the day
+            if keep_s is None or age_s < keep_s:
                 return cached
-        mean = None
+        mean          = None
+        has_yesterday = False
         try:
             path = os.path.join(self.data_dir, "daily_history.json")
             with open(path, "r", encoding="utf-8") as fh:
                 records = json.load(fh) or []
             cutoff = (datetime.strptime(today, "%Y-%m-%d")
                       - timedelta(days=self.RECENT_PV_WINDOW_DAYS)).strftime("%Y-%m-%d")
+            yesterday = (datetime.strptime(today, "%Y-%m-%d")
+                         - timedelta(days=1)).strftime("%Y-%m-%d")
             by_day = {}
             for r in records:
                 d = str(r.get("date") or "")
+                # Yesterday's record being THERE settles the answer, whether or
+                # not it counts: a partial day never will, and must not be waited
+                # for all day.
+                has_yesterday = has_yesterday or d == yesterday
                 if not (cutoff <= d < today) or r.get("energy_partial"):
                     continue
                 try:
@@ -341,6 +377,7 @@ class ProfileMixin:
         self.store["recent_pv_mean_date"] = today
         self.store["recent_pv_mean_kwh"]  = mean
         self.store["recent_pv_mean_at"]   = time.time()
+        self.store["recent_pv_mean_has_yesterday"] = has_yesterday
         return mean
 
     # ================================================================

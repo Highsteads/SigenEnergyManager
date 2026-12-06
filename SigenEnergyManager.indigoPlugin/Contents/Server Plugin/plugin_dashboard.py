@@ -76,11 +76,16 @@ class DashboardMixin:
             active_today_p, active_tomorrow_p = self._rates_for_tariff(
                 tariff_info.get("tariff_key", TARIFF_UNKNOWN), rates)
 
-            pv_w   = int(inv.get("pvPowerWatts",     0))
-            bat_w  = int(inv.get("batteryPowerWatts", 0))
-            grid_w = int(inv.get("gridPowerWatts",    0))
-            home_w = int(inv.get("homePowerWatts",    0))
-            soc    = float(inv.get("batterySoc",      0.0))
+            # Review 06-12-2026 (finding 84): a reading that is not there is sent
+            # as null, never as 0 W, 0% or "On-grid". The snapshot is empty until
+            # the first good poll, and with the inverter unreachable at start the
+            # pages drew a flat battery on a healthy grid for as long as that
+            # lasted. The pages draw null as a dash.
+            pv_w   = _whole_or_none(inv.get("pvPowerWatts"))
+            bat_w  = _whole_or_none(inv.get("batteryPowerWatts"))
+            grid_w = _whole_or_none(inv.get("gridPowerWatts"))
+            home_w = _whole_or_none(inv.get("homePowerWatts"))
+            soc    = _finite_or_none(inv.get("batterySoc"), 1)
 
             # Hourly forecast: {hour_label: kWh}
             # Scaled by today's band factor so the bars (and their per-hour kWh
@@ -247,7 +252,7 @@ class DashboardMixin:
                 "timestamp":  datetime.fromtimestamp(snap_ts).strftime("%H:%M:%S"),
                 "snapshot_age_s": snapshot_age_s,
                 "battery": {
-                    "soc_pct":  round(soc, 1),
+                    "soc_pct":  soc,
                     "power_w":  bat_w,
                     # Published so dashboards can turn SOC into kWh without
                     # hardcoding this system's pack size — energy.html carried
@@ -326,7 +331,7 @@ class DashboardMixin:
                 },
                 "grid": {
                     "power_w": grid_w,
-                    "status":  inv.get("gridStatus", "On-grid"),
+                    "status":  inv.get("gridStatus"),
                 },
                 "home": {
                     "load_w": home_w,

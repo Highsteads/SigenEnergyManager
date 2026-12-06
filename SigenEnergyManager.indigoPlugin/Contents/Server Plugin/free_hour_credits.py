@@ -6,7 +6,9 @@
 #              credits in, a verdict and the plain-English words out.
 # Author:      CliveS & Claude Opus 5.5
 # Date:        02-10-2026
-# Version:     1.4 (10-11-2026, Claude Fable 5.2: the notes say "free hour" for a day with one hour)
+# Version:     1.5 (06-12-2026, Claude Fable 5.2: a credit named only as a Saving Session counts
+#              when its sum fits an hour or a day owed, never as a part payment of the oldest claim)
+#              1.4 (10-11-2026, Claude Fable 5.2: the notes say "free hour" for a day with one hour)
 #              1.3 (02-11-2026: settled hours stay settled, credits match their own hour, ledger version 3)
 #
 # WHY THIS EXISTS
@@ -38,7 +40,8 @@
 #   oldest unpaid HOUR worth that sum within 1p, then to a claim whose outstanding sum
 #   matches within 5p, else to the oldest claim with a known sum outstanding. A credit
 #   is never counted twice, and one with no such claim waits for the next run rather
-#   than landing on a MEASURING claim.
+#   than landing on a MEASURING claim. A credit that only a Saving Session name
+#   lets in stops at the second step: it is never a part payment (1.5).
 # * An hour whose claim has been dropped is remembered in settled_hours until it is
 #   past the look-back, so a settled Sunday cannot come back as unpaid.
 # * A claim still MEASURING 30 days after its last hour (CLAIM_LOOKBACK_DAYS — the
@@ -64,8 +67,19 @@ CLAIM_LOOKBACK_DAYS   = 30
 NOTHING_DUE_P         = 1          # under a penny owed is nothing owed
 
 # A credit Octopus calls one of these is a free-electricity payment.
-_REASONS = ("FREE_ELECTRICITY", "HAPPY_HOUR", "SAVING_SESSION", "SAVINGSESSION")
-_TITLES  = ("free electricity", "happy hour", "saving session", "free hour")
+_FREE_REASONS    = ("FREE_ELECTRICITY", "HAPPY_HOUR")
+_FREE_TITLES     = ("free electricity", "happy hour", "free hour")
+# ...and one called only by a Saving Session name MAY be. A free hour is booked
+# through the Saving Sessions scheme, so before any credit had been seen these
+# names were let in as well. Every credit measured since has said
+# WEEKEND_HAPPY_HOUR (nine of nine, 02-11-2026). Whether Octopus ever posts a cash
+# credit for a Saving Session itself is not known (they are paid in points), so
+# such a credit counts only when its sum fits an hour or a day that is owed: see
+# assign_credits (review 06-12-2026).
+_SESSION_REASONS = ("SAVING_SESSION", "SAVINGSESSION")
+_SESSION_TITLES  = ("saving session",)
+_REASONS = _FREE_REASONS + _SESSION_REASONS
+_TITLES  = _FREE_TITLES + _SESSION_TITLES
 # ...and these never are, whatever else they say.
 _NOT_REASONS = ("POINTS_REDEEMED", "REVERSED_ACCOUNT_CHARGE")
 
@@ -288,6 +302,16 @@ def is_free_hour_credit(credit):
     return any(r in reason for r in _REASONS) or any(t in title for t in _TITLES)
 
 
+def _named_only_as_a_saving_session(credit):
+    """True when a Saving Session name is all that makes this a free-hour credit."""
+    reason = str(credit.get("reason") or "").upper()
+    title  = str(credit.get("title") or "").lower()
+    if any(r in reason for r in _FREE_REASONS) or any(t in title for t in _FREE_TITLES):
+        return False
+    return (any(r in reason for r in _SESSION_REASONS)
+            or any(t in title for t in _SESSION_TITLES))
+
+
 def assign_credits(ledger, credits):
     """Attach new free-electricity credits to the oldest open claim they can pay.
 
@@ -335,6 +359,14 @@ def assign_credits(ledger, credits):
         if not candidates:
             continue
         exact = [cl for cl, owed in candidates if abs(owed - amount) <= MATCH_TOLERANCE_P]
+        if not exact and _named_only_as_a_saving_session(c):
+            # review 06-12-2026: "the oldest claim with money outstanding" takes a
+            # credit of any size. That is right for a part payment under a
+            # free-electricity name, and wrong for a credit that may be a Saving
+            # Session's own reward: it would mark a free hour part paid with money
+            # that was never for it. Left unassigned; it is still listed with the
+            # other credits posted since the hour, where a person can see it.
+            continue
         claim = exact[0] if exact else candidates[0][0]
         _attach(ledger, claim, c, amount, None)
         assigned.append(c)

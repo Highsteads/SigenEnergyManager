@@ -48,17 +48,17 @@ class VppMixin:
         if not self.store.get("vpp_handback_pending"):
             return
         if self.store.get("vpp_state", VPP_IDLE) != VPP_IDLE:
-            self.store["vpp_handback_pending"] = False
+            self._drop_handback_debt()
             return
         if self.store.get("export_active") or self.store.get("import_active"):
-            self.store["vpp_handback_pending"] = False
+            self._drop_handback_debt()
             return
         # Review 06-12-2026: pause and sleep can now leave a debt that outlives
         # them (the inverter offline throughout). A Flux claim sets neither flag
         # above, so it is asked for by name: Flux hands back for itself,
         # confirmed, when it lets go.
         if self._flux_owns_control():
-            self.store["vpp_handback_pending"] = False
+            self._drop_handback_debt()
             return
         if not (self.modbus and self.modbus.connected):
             return          # nothing to do until the socket is back
@@ -66,6 +66,57 @@ class VppMixin:
             self.store["vpp_handback_pending"] = False
             vpp_log("[VPP] Hand-back to Self Consumption confirmed on retry — "
                 "inverter is back on the safe baseline.")
+            self._settle_handback_floors()
+
+    def _drop_handback_debt(self):
+        """Something else has the inverter: it writes its own mode and floors, so
+        neither the Self Consumption debt nor the floors debt is owed any more."""
+        self.store["vpp_handback_pending"] = False
+        self.store["handback_floors_owed"] = False
+
+    def _settle_handback_floors(self):
+        """Finish a pause or sleep that could not reach the inverter (review 06-12-2026).
+
+        Self Consumption clears the forced mode and the power limits, but not the
+        discharge floors or the charge ceiling. The online pause resets those in
+        the same breath (_disengage_to_safe_baseline step 2); a pause with Modbus
+        offline could not, and while paused the manager's verify pass, which would
+        correct them, does not run. So a raised Axle or flood floor, or an import's
+        charge ceiling, stayed on the inverter for the whole hands-off period.
+
+        Written ONCE, behind the confirmed Self Consumption. The debt is kept only
+        if the link has dropped again by the end, so a refused write cannot repeat
+        every 10 s; a floor that is still wrong then is the verify pass's to mend.
+        """
+        if not self.store.get("handback_floors_owed"):
+            return
+        ceiling_ok = False
+        try:
+            ceiling_ok = bool(self.modbus.set_charge_cutoff(100.0))
+        except self.StopThread:
+            raise
+        except Exception as exc:                                # noqa: BLE001
+            log(f"[Manager] The charge ceiling could not be put back to 100% after "
+                f"the pause: {exc}", level="WARNING")
+        floor = None
+        try:
+            floor = self._write_policy_floors()
+        except self.StopThread:
+            raise
+        except Exception as exc:                                # noqa: BLE001
+            log(f"[Manager] The discharge floor could not be reset after the pause: "
+                f"{exc}", level="WARNING")
+        if self.modbus and self.modbus.connected:
+            self.store["handback_floors_owed"] = False
+            if ceiling_ok and floor is not None:
+                log(f"[Manager] The inverter is back, so the pause is now complete on "
+                    f"it: the discharge floor is reset to {floor:.0f}% and the charge "
+                    f"ceiling to 100%.")
+            else:
+                log("[Manager] The inverter is back, but it did not take the floor "
+                    "and ceiling reset that the pause owed. Not sent again: check the "
+                    "discharge floor and the charge ceiling in the Sigen app.",
+                    level="WARNING")
 
     def _compute_vpp_reserved_kwh(self):
         """Pre-compute kWh that must be reserved for an upcoming VPP event."""
@@ -1388,10 +1439,28 @@ class VppMixin:
                 return default
 
         # ----- core summary stats ----------------------------------------
+        def _readings(key):
+            """The snapshots' real readings of `key`. Review 06-12-2026: a snapshot
+            taken before the first good inverter read has None here, and None is
+            left out, not counted as 0 W (which gave a false lowest PV and a false
+            highest grid reading)."""
+            out = []
+            for s in snapshots:
+                v = s.get(key)
+                if isinstance(v, bool):
+                    continue
+                try:
+                    v = float(v)
+                except (TypeError, ValueError):
+                    continue
+                if v == v and abs(v) != float("inf"):
+                    out.append(v)
+            return out
+
         export_kwh   = _to_float((ended or {}).get("export_kwh", 0.0))
-        pv_watts     = [_to_float(s.get("pv_w"))      for s in snapshots]
-        bat_watts    = [_to_float(s.get("battery_w")) for s in snapshots]
-        grid_watts   = [_to_float(s.get("grid_w"))    for s in snapshots]
+        pv_watts     = _readings("pv_w")
+        bat_watts    = _readings("battery_w")
+        grid_watts   = _readings("grid_w")
         ems_strings  = [s.get("ems_work_mode")        for s in snapshots
                         if s.get("ems_work_mode")]
 
@@ -1532,9 +1601,11 @@ class VppMixin:
         # comparable with what Axle settles.
         window_kwh = None
         try:
+            # The RAW values: the integrator leaves out a sample it cannot read.
+            # _to_float made a missing grid reading 0 W, which it then integrated
+            # as a real moment of no export (review 06-12-2026).
             window_kwh = _vpp_ledger.integrate_window_kwh(
-                [(_to_float(s.get("event_elapsed_secs")), _to_float(s.get("grid_w")))
-                 for s in snapshots],
+                [(s.get("event_elapsed_secs"), s.get("grid_w")) for s in snapshots],
                 event.get("duration_hrs"))
         except Exception as exc:
             vpp_log(f"[VPP] Could not integrate in-window export: {exc}", level="WARNING")
@@ -1728,9 +1799,15 @@ class VppMixin:
             required_kwh = export_kwh + dawn_kwh
             required_soc = min(100.0, required_kwh / cap_kwh * 100.0)
 
-        # Current battery level
-        current_soc  = self.latest_inverter_data.get("batterySoc", 0.0)
-        current_kwh  = cap_kwh * current_soc / 100.0
+        # Current battery level. Review 06-12-2026: None when it is not known. The
+        # inverter data is empty from a plugin start until the first good read, and
+        # `.get("batterySoc", 0.0)` read that as an empty battery: a false "battery
+        # low" warning and Pushover for a window the battery could cover.
+        try:
+            current_soc = float((self.latest_inverter_data or {}).get("batterySoc"))
+        except (TypeError, ValueError):
+            current_soc = None
+        current_kwh  = None if current_soc is None else cap_kwh * current_soc / 100.0
 
         self.store["vpp_pre_charge_soc"] = required_soc
 
@@ -1749,7 +1826,11 @@ class VppMixin:
                 f"{_local_time(event.get('start_time'))}. The peak sale already keeps "
                 "its energy back, so the sale carries on until the window takes over.")
 
-        if current_kwh >= required_kwh:
+        if current_kwh is None:
+            vpp_log("[VPP] The battery level is not known yet (the inverter has not "
+                    "been read since the plugin started), so whether it holds enough "
+                    "for this window was not checked. The window is driven all the same.")
+        elif current_kwh >= required_kwh:
             if self._flux_armed():
                 vpp_log(f"[VPP] SOC sufficient ({current_soc:.0f}%) for "
                         f"{export_kwh:.1f} kWh export plus {dawn_kwh:.1f} kWh "
@@ -2227,6 +2308,20 @@ class VppMixin:
                         f"{surplus_w}W < target {target_w}W: mode "
                         f"{'0x05 PV-first' if daytime else '0x06 ESS-first'}, battery tops "
                         f"the export up to {target_w}W.")
+            elif daytime and self.store.get("vpp_export_mode") == 0x06:
+                # Review 06-12-2026: the mode used to be chosen only on ENTRY to this
+                # sub-mode, so a window that began in the dark and ran past dawn
+                # stayed battery-first, which holds the panels at zero. One way
+                # only: panels-first with no sun behaves as battery-first, so there
+                # is nothing to change back at dusk, and nothing to flap.
+                ok = bool(self.modbus.daytime_export(inv_max_w))       # mode 0x05 + charge 0
+                if ok:
+                    self.store["vpp_export_mode"]       = 0x05
+                    self.store["vpp_bank_charge_cap_w"] = -1
+                    vpp_log("[VPP] The sun is up, so the export changes from battery "
+                            "first to panels first (mode 0x05). The panels are no "
+                            "longer held back, and the battery still tops the export "
+                            f"up to {target_w} W.")
 
         if not ok:
             self.store["vpp_export_submode"] = None
@@ -2977,7 +3072,36 @@ class VppMixin:
         if not fcast.get("_dawn_times") and not fcast.get("_hourly_p50_today"):
             return True   # no forecast to reason from — assume sun, the cheap error
         try:
-            return bool(self._event_is_daytime(now_utc or datetime.now(timezone.utc)))
+            now = now_utc or datetime.now(timezone.utc)
+            # Review 06-12-2026: a forecast that HAS data but does not describe
+            # today is unknown too, and _event_is_daytime answers "night" for it.
+            # That is right for its other callers and wrong here (see above).
+            day   = _to_london(now).strftime("%Y-%m-%d")
+            slots = [watts
+                     for key in ("_hourly_p50_today", "_hourly_p50_tomorrow")
+                     for slot, watts in (fcast.get(key) or {}).items()
+                     if str(slot).startswith(day)]
+            dawn     = (fcast.get("_dawn_times") or {}).get(day)
+            has_dusk = any(isinstance(w, (int, float)) and w > 0 for w in slots)
+            if dawn is not None and has_dusk:
+                return bool(self._event_is_daytime(now))      # a whole solar day
+            if dawn is not None or not slots:
+                # Half a day (a dawn and no dusk), or a forecast more than a day
+                # old that says nothing about today: unknown, so daylight.
+                return True
+            # The forecast covers today and no hour reaches generating level: a
+            # real answer (a very dull day), so dark, unless the panels themselves
+            # say otherwise. A reading that is absent overrules nothing.
+            try:
+                pv_w = float((getattr(self, "latest_inverter_data", None) or {})
+                             .get("pvPowerWatts"))
+            except (TypeError, ValueError):
+                pv_w = None
+            return pv_w is not None and pv_w > self.EXPORT_DAYLIGHT_PV_W
         except Exception as exc:
             self.logger.debug(f"[VPP] Daylight check failed ({exc}) — assuming daylight")
             return True
+
+    # Live PV above this is sun on the roof whatever a dull-day forecast said.
+    # The same 100 W the window summary uses for "the panels ran".
+    EXPORT_DAYLIGHT_PV_W = 100

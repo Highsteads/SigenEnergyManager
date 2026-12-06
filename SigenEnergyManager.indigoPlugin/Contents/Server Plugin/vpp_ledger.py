@@ -46,6 +46,7 @@
 # comparison that a present one would.
 
 import json
+import math
 import os
 import tempfile
 
@@ -342,11 +343,27 @@ def import_axle_payload(ledger, payload, fetched_at=None):
 # What we exported INSIDE the paid window
 # ======================================================================
 
+# How much of the paid window the snapshots must span, and the longest stretch
+# with no snapshot, before the integral is called a measurement (review
+# 06-12-2026). The driver samples about every 83 s from two minutes before the
+# window to two minutes after, so a healthy run covers all of it with gaps well
+# under two minutes. Five minutes without a reading is a restart or a dead link.
+WINDOW_MIN_COVERAGE = 0.90
+WINDOW_MAX_GAP_S    = 300.0
+
+
 def integrate_window_kwh(samples, duration_hrs):
     """Grid export inside the paid window, in kWh, from per-minute snapshots.
 
     `samples` is [(elapsed_seconds, grid_watts), ...] where grid watts are
-    NEGATIVE while exporting. Returns None when there is nothing to integrate.
+    NEGATIVE while exporting. Returns None when there is nothing to integrate,
+    and None when the samples do not cover the window: a sample that cannot be
+    read (None, text, not finite) is left out, never counted as 0 W, and if what
+    is left spans under WINDOW_MIN_COVERAGE of the window, or leaves a gap longer
+    than WINDOW_MAX_GAP_S inside it (the start and the end count as gaps), the
+    answer is "not measured". It used to add up whatever spans it had, so
+    snapshots that stopped at half time gave half the export as a measured
+    figure, which then read as a shortfall against Axle's settlement.
 
     WHY THIS EXISTS, and why the obvious number is the wrong one.
     The plugin's own `export_kwh` is a counter delta across the whole time it
@@ -382,8 +399,12 @@ def integrate_window_kwh(samples, duration_hrs):
     pts = []
     for s in (samples or []):
         try:
+            if isinstance(s[0], bool) or isinstance(s[1], bool):
+                continue
             t, w = float(s[0]), float(s[1])
         except (TypeError, ValueError, IndexError):
+            continue
+        if not (math.isfinite(t) and math.isfinite(w)):
             continue
         pts.append((t, w))
     if len(pts) < 2:
@@ -391,6 +412,20 @@ def integrate_window_kwh(samples, duration_hrs):
     pts.sort()
 
     end_s = hrs * 3600.0
+    # Coverage: what the readings span inside [0, end_s], and the longest stretch
+    # of the window with none.
+    first_s = min(max(pts[0][0], 0.0), end_s)
+    last_s  = max(min(pts[-1][0], end_s), 0.0)
+    if last_s - first_s < WINDOW_MIN_COVERAGE * end_s:
+        return None
+    longest_gap_s = max(first_s, end_s - last_s)
+    for (t0, _w0), (t1, _w1) in zip(pts, pts[1:]):
+        a, b = max(t0, 0.0), min(t1, end_s)
+        if b > a:
+            longest_gap_s = max(longest_gap_s, b - a)
+    if longest_gap_s > WINDOW_MAX_GAP_S:
+        return None
+
     kwh = 0.0
     for (t0, w0), (t1, w1) in zip(pts, pts[1:]):
         a, b = max(t0, 0.0), min(t1, end_s)

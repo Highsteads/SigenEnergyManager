@@ -371,7 +371,13 @@ class TestWindowIntegration(unittest.TestCase):
         self.assertIsNone(VL.integrate_window_kwh(s, -1))
 
     def test_junk_samples_are_skipped_not_fatal(self):
-        samples = [(0, -4000), ("x", "y"), (1800, -4000), (None, None), (3600, -4000)]
+        # Good readings a minute apart with junk between them. The three good
+        # points half an hour apart this used before are, since the 06-12-2026
+        # review, too sparse to call a measurement (see the coverage tests in
+        # test_review_2026_12_06_unknown.py), so the spacing is the real cadence.
+        samples = []
+        for t in range(0, 3601, 60):
+            samples += [(t, -4000), ("x", "y"), (None, None), (t + 30, None)]
         self.assertAlmostEqual(VL.integrate_window_kwh(samples, 1.0), 4.0, places=1)
 
     def test_unordered_samples_are_sorted(self):

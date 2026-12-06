@@ -7,7 +7,12 @@
 #              part. Design note: docs/daily-energy-revamp.md.
 # Author:      CliveS & Claude Fable 5.1; Claude Opus 5.5 (1.1)
 # Date:        05-09-2026 12:40; 1.1 02-10-2026
-# Version:     1.1 (review 02-10-2026: a backwards step is a meter reset only
+# Version:     1.2 (review 06-12-2026: a forward step larger than the time
+#              between two reads could hold is confirmed over RESET_CONFIRM_READS
+#              reads and re-anchored, as a backwards one is; today() and
+#              completed() read None, listed under "implausible", for a delta
+#              above MAX_PLAUSIBLE_DAILY_KWH.)
+#              prior 1.1 (review 02-10-2026: a backwards step is a meter reset only
 #              when it persists over RESET_CONFIRM_READS fresh reads, and only
 #              today's anchor is re-based; a provisional midnight anchor is
 #              upgraded per key, from keys actually read after midnight
@@ -105,6 +110,20 @@ RESET_CONFIRM_READS = 2
 MAX_PLAUSIBLE_DAILY_KWH = 200.0
 
 
+def _max_forward_step_kwh(prev_read_at, read_at):
+    """The most a lifetime counter can honestly rise between two reads.
+
+    A day's ceiling, plus the same again for each day between the reads, so a
+    plugin that was off for a week takes its first reading without suspicion.
+    An unusable timestamp gives the bare one-day ceiling.
+    """
+    try:
+        days = max(0.0, float(read_at) - float(prev_read_at)) / 86400.0
+    except (TypeError, ValueError):
+        days = 0.0
+    return MAX_PLAUSIBLE_DAILY_KWH * (1.0 + days)
+
+
 def local_midnight_epoch(date_str):
     """Epoch seconds of local (Europe/London) midnight starting `date_str`.
 
@@ -148,6 +167,9 @@ class DailyEnergy:
         self.latest     = {}
         # keys whose counter stepped backwards on the last observe (meter reset)
         self.last_backwards = ()
+        # keys whose counter jumped UP by more than a day can hold, and stayed
+        # there, on the last observe (review 06-12-2026). Re-anchored like a reset.
+        self.last_jumps = ()
         # key -> {"kwh": first low reading, "reads": consecutive low reads}.
         # A backwards step waiting for RESET_CONFIRM_READS before it counts.
         # Not persisted: a restart simply starts the count again.
@@ -205,6 +227,7 @@ class DailyEnergy:
         recovery = {k: v for k, v in recovery.items()
                     if k not in readings or v <= readings[k]}
         self.last_backwards = ()
+        self.last_jumps     = ()
         if today != self.today_date:
             self.rollover(today)
         if not fresh or not readings:
@@ -215,30 +238,49 @@ class DailyEnergy:
         # inverter answering before its counters load), the plant re-based it
         # and today's anchor for that key is meaningless. Until it is confirmed
         # the low reading is ignored and `latest` keeps the good value.
-        backwards, reanchor_at = [], {}
+        #
+        # review 06-12-2026: the same for a step UP that no house could make. A
+        # forward step of any size used to be taken at once, so one wild read
+        # became `latest`, the true value after it looked like a reset, and the
+        # morning was lost; and two low reads that re-based the anchor were then
+        # followed by the true value as a "forward step", making today's figure
+        # the whole lifetime counter. A step above what the elapsed time could
+        # hold is now a suspect too, confirmed and re-anchored the same way.
+        backwards, jumps, reanchor_at = [], [], {}
         for key in list(readings):
             kwh  = readings[key]
             prev = self.latest.get(key)
-            if prev is None or kwh >= prev["kwh"] - BACKWARDS_TOLERANCE_KWH:
+            if prev is None:
+                self._reset_suspects.pop(key, None)
+                continue
+            down = kwh < prev["kwh"] - BACKWARDS_TOLERANCE_KWH
+            up   = kwh > prev["kwh"] + _max_forward_step_kwh(prev.get("read_at"), read_at)
+            if not down and not up:
                 self._reset_suspects.pop(key, None)
                 continue
             suspect = self._reset_suspects.get(key)
-            if suspect is not None and kwh >= suspect["kwh"] - BACKWARDS_TOLERANCE_KWH:
+            # The same suspicion seen again: same direction, and at or a little
+            # above the first odd reading (a counter that is really there keeps
+            # counting; a second wild value somewhere else is a new suspect).
+            if (suspect is not None and bool(suspect.get("up")) == up
+                    and suspect["kwh"] - BACKWARDS_TOLERANCE_KWH <= kwh
+                    <= suspect["kwh"] + MAX_PLAUSIBLE_DAILY_KWH):
                 suspect["reads"] += 1
             else:
-                suspect = {"kwh": kwh, "reads": 1}
+                suspect = {"kwh": kwh, "reads": 1, "up": up}
                 self._reset_suspects[key] = suspect
             if suspect["reads"] < RESET_CONFIRM_READS:
                 del readings[key]
                 continue
-            backwards.append(key)
-            reanchor_at[key] = suspect["kwh"]       # the first post-reset reading
+            (jumps if up else backwards).append(key)
+            reanchor_at[key] = suspect["kwh"]       # the first reading after the step
             del self._reset_suspects[key]
         self.last_backwards = tuple(backwards)
+        self.last_jumps     = tuple(jumps)
         # Only TODAY's anchor is re-based. Yesterday's is a real boundary
         # reading and stays; completed() reads None across the reset.
         today_anchor = self.anchors.get(today)
-        for key in backwards:
+        for key in backwards + jumps:
             if today_anchor is not None:
                 today_anchor["values"].pop(key, None)
                 today_anchor["sources"].pop(key, None)
@@ -411,11 +453,13 @@ class DailyEnergy:
 
         A key is None when it has no anchor or no reading. A negative delta
         (rounding of a counter that has not moved) reads as 0.0; a backwards
-        step beyond tolerance was already handled in observe().
+        step beyond tolerance was already handled in observe(). A delta above
+        MAX_PLAUSIBLE_DAILY_KWH reads None too, and the key is listed under
+        "implausible" so the caller can say so.
         """
         date_str = date_str or self.today_date
         anchor   = self.anchors.get(date_str) if date_str else None
-        values, sources = {}, {}
+        values, sources, implausible = {}, {}, []
         for key in KEYS:
             latest = self.latest.get(key)
             a = anchor["values"].get(key) if anchor else None
@@ -423,7 +467,15 @@ class DailyEnergy:
                 values[key]  = None
                 sources[key] = (anchor["sources"].get(key) if anchor else None) or "absent"
                 continue
-            values[key]  = round(max(0.0, latest["kwh"] - a), 2)
+            delta = latest["kwh"] - a
+            if delta > MAX_PLAUSIBLE_DAILY_KWH:
+                # review 06-12-2026: more than a day can hold is a wrong anchor
+                # or a wrong reading, not a figure. Unknown, and named.
+                values[key]  = None
+                sources[key] = "absent"
+                implausible.append(key)
+                continue
+            values[key]  = round(max(0.0, delta), 2)
             sources[key] = anchor["sources"].get(key, "midnight")
         partial = any(s == "late" for s in sources.values())
         return {
@@ -433,6 +485,7 @@ class DailyEnergy:
             "provisional":   bool(anchor and anchor.get("provisional")),
             "soc_at_anchor": anchor.get("soc_pct") if anchor else None,
             "anchor_at":     anchor.get("captured_at") if anchor else None,
+            "implausible":   tuple(implausible),
         }
 
     def completed(self, date_str):
@@ -454,7 +507,7 @@ class DailyEnergy:
         end = self.anchors.get(next_day)
         if end is None:
             return self.today(date_str)
-        values, sources = {}, {}
+        values, sources, implausible = {}, {}, []
         for key in KEYS:
             a, b = anchor["values"].get(key), end["values"].get(key)
             # review 02-10-2026: an end below the start beyond rounding is a
@@ -463,6 +516,13 @@ class DailyEnergy:
             if a is None or b is None or b < a - BACKWARDS_TOLERANCE_KWH:
                 values[key]  = None
                 sources[key] = anchor["sources"].get(key) or "absent"
+                continue
+            if b - a > MAX_PLAUSIBLE_DAILY_KWH:
+                # review 06-12-2026: a counter re-based UPWARDS between the two
+                # anchors. Just as unknowable, and never a day's figure.
+                values[key]  = None
+                sources[key] = "absent"
+                implausible.append(key)
                 continue
             values[key]  = round(max(0.0, b - a), 2)
             sources[key] = anchor["sources"].get(key, "midnight")
@@ -473,6 +533,7 @@ class DailyEnergy:
             "provisional":   bool(end.get("provisional")),
             "soc_at_anchor": anchor.get("soc_pct"),
             "anchor_at":     anchor.get("captured_at"),
+            "implausible":   tuple(implausible),
         }
 
     def residual(self, date_str=None):

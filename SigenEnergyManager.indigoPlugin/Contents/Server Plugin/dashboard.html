@@ -712,17 +712,30 @@ function update(d) {
   // the alert banner (the soc_at_dawn_kwh null bug used to abort the whole render).
   try { updateAlerts(d); } catch (e) {}
 
+  // A reading the plugin does not have arrives as null (before the first good
+  // poll of the inverter). It is drawn as a dash, never as 0%, 0 W or "Idle":
+  // an empty battery on a quiet house is a real state and must not be how
+  // "nothing read yet" looks. The *W figures below are 0 only for the drawing.
+  const known = (v) => v !== null && v !== undefined;
+  const socRaw  = d.battery ? d.battery.soc_pct : null;
+  const batRaw  = d.battery ? d.battery.power_w : null;
+  const pvRaw   = d.solar   ? d.solar.power_w   : null;
+  const gridRaw = d.grid    ? d.grid.power_w    : null;
+  const homeRaw = d.home    ? d.home.load_w     : null;
+
   // SOC ring
-  const soc = d.battery ? d.battery.soc_pct : 0;
+  const socKnown = known(socRaw);
+  const soc = socKnown ? socRaw : 0;
   const circ = 263.9;
   const offset = circ - (soc/100)*circ;
   const ring = document.getElementById('soc-ring');
   ring.style.strokeDashoffset = offset;
-  ring.style.stroke = soc >= 60 ? '#34c759' : soc >= 30 ? '#f5a623' : '#ff3b30';
-  tweenNumber(document.getElementById('soc-pct'), soc, {decimals:1, suffix:'%', duration:700});
+  ring.style.stroke = !socKnown ? '#86868b' : soc >= 60 ? '#34c759' : soc >= 30 ? '#f5a623' : '#ff3b30';
+  if (socKnown) tweenNumber(document.getElementById('soc-pct'), soc, {decimals:1, suffix:'%', duration:700});
+  else document.getElementById('soc-pct').textContent = '—';
   document.getElementById('soc-pct').style.color  = ring.style.stroke;
-  const batW = d.battery ? d.battery.power_w : 0;
-  const batDir = batW > 30 ? 'Charging ' : batW < -30 ? 'Discharging ' : 'Idle';
+  const batW = known(batRaw) ? batRaw : 0;
+  const batDir = !known(batRaw) ? '—' : batW > 30 ? 'Charging ' : batW < -30 ? 'Discharging ' : 'Idle';
   const batCls = batW > 30 ? 'charging'  : batW < -30 ? 'discharging' : 'idle';
   const pwEl = document.getElementById('soc-pw');
   pwEl.textContent = batDir + (Math.abs(batW) > 30 ? fmtW(batW) : '');
@@ -732,12 +745,12 @@ function update(d) {
   pwEl.style.color = '';   // clear any previously inlined colour
 
   // Flow SVG nodes
-  const pvW   = d.solar ? d.solar.power_w : 0;
-  const gridW = d.grid  ? d.grid.power_w  : 0;
-  const homeW = d.home  ? d.home.load_w   : 0;
+  const pvW   = known(pvRaw)   ? pvRaw   : 0;
+  const gridW = known(gridRaw) ? gridRaw : 0;
+  const homeW = known(homeRaw) ? homeRaw : 0;
   // Live Power Flow card: kW with 2 decimals + state labels (v5.19.2 polish)
-  document.getElementById('n-pv').textContent   = fmtKw(pvW);
-  document.getElementById('n-soc').textContent  = soc.toFixed(1) + '%';
+  document.getElementById('n-pv').textContent   = fmtKw(pvRaw);
+  document.getElementById('n-soc').textContent  = socKnown ? soc.toFixed(1) + '%' : '—';
   // Battery: 'Charging' / 'Discharging' / 'Idle' next to the power figure.
   // Colour follows the Grid tile palette: charging = blue, discharging = red.
   let batState = 'Idle';
@@ -746,16 +759,16 @@ function update(d) {
   const batAbs = Math.abs(batW);
   const nBat = document.getElementById('n-bat');
   nBat.textContent =
-    batState === 'Idle' ? 'Idle' : fmtKw(batAbs);
+    !known(batRaw) ? '—' : batState === 'Idle' ? 'Idle' : fmtKw(batAbs);
   // n-bat fill is set below by the batBoxCol logic (alongside rect, label, SoC%).
-  document.getElementById('n-home').textContent = fmtKw(homeW);
+  document.getElementById('n-home').textContent = fmtKw(homeRaw);
   // Grid: big kW value (matches Home) with a separate Imp/Exp/Nil line below.
   let gridDir;
   if      (gridW >  30) gridDir = 'Import';
   else if (gridW < -30) gridDir = 'Export';
   else                  gridDir = 'Idle';
-  document.getElementById('n-grid').textContent     = fmtKw(Math.abs(gridW));
-  document.getElementById('n-grid-dir').textContent = gridDir;
+  document.getElementById('n-grid').textContent     = known(gridRaw) ? fmtKw(Math.abs(gridW)) : '—';
+  document.getElementById('n-grid-dir').textContent = known(gridRaw) ? gridDir : 'No reading';
 
   // Status chips (top-right of flow card)
   const chipGrid = document.getElementById('chip-grid');
@@ -826,10 +839,14 @@ function update(d) {
   setDots('grid',  gridW, false);
 
   // Stat boxes
-  document.getElementById('s-pv').textContent  = pvW.toLocaleString();
+  document.getElementById('s-pv').textContent  = known(pvRaw) ? pvW.toLocaleString() : '—';
   const gEl = document.getElementById('s-grid');
   const gDir = document.getElementById('s-grid-dir');
-  if (gridW > 30) {
+  if (!known(gridRaw)) {
+    gEl.textContent = '—';
+    gEl.className = 'sb-val muted';
+    gDir.textContent = 'no reading';
+  } else if (gridW > 30) {
     gEl.textContent = Math.abs(gridW).toLocaleString();
     gEl.className = 'sb-val grid-import';
     gDir.textContent = 'W import';
@@ -842,7 +859,7 @@ function update(d) {
     gEl.className = 'sb-val muted';
     gDir.textContent = 'standby';
   }
-  document.getElementById('s-home').textContent = homeW.toLocaleString();
+  document.getElementById('s-home').textContent = known(homeRaw) ? homeW.toLocaleString() : '—';
 
 
   // Decision

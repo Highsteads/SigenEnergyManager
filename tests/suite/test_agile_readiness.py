@@ -220,7 +220,11 @@ class TestAgileBlockSelection(unittest.TestCase):
         slots = _slots(NIGHT_2025_11_29) + _daytime_slots(dawn, 25.0)
         d, _ = _plan(_snap(slots, now_off=3.0, soc=5.0))
         self.assertEqual(d.action, ACTION_SCHEDULE_IMPORT)
-        self.assertAlmostEqual(_offset_of(d.scheduled_time), 10.0, places=3)
+        # Batch C of the 06-12-2026 review (finding 29): the 10% under the floor is
+        # no longer counted as energy for tomorrow, so the charge is 3.5 kWh larger
+        # and its cheapest block opens at 01:30, one slot before the 02:00 of the
+        # smaller charge. Still the trough, hours after the dear slot at hand.
+        self.assertAlmostEqual(_offset_of(d.scheduled_time), 9.5, places=3)
 
 
 # ============================================================
@@ -717,7 +721,10 @@ class TestAgileDeficitImportCarriesTheReserve(unittest.TestCase):
 
     def test_import_target_is_the_larger_of_deficit_and_reserve(self):
         slots = _slots(NIGHT_2025_11_29)
-        snap  = _snap(slots, now_off=4.0, soc=40.0, tomorrow_kwh=15.0, dawn_target=50.0)
+        # 18 kWh of sun (was 15): batch C of the 06-12-2026 review (finding 29) no
+        # longer counts the 10% under the floor as energy for tomorrow, and the
+        # fixture wants the deficit to stay the smaller of the two shortfalls.
+        snap  = _snap(slots, now_off=4.0, soc=40.0, tomorrow_kwh=18.0, dawn_target=50.0)
         d, balance = _plan(snap)
         self.assertLess(balance.import_kwh, 5.0, "fixture: a small deficit ...")
         self.assertEqual(d.action, ACTION_SCHEDULE_IMPORT)

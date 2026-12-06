@@ -909,6 +909,11 @@ class ManagerSnapshot:
     # uses in place of an unknown forecast. None = that is not known either, and
     # the manager then buys nothing for tomorrow beyond the reserve.
     recent_pv_mean_kwh:     Optional[float] = None
+    # Set only when the forecast held is a PARTIAL fetch: how many arrays answered
+    # and how many there are. The import check then uses the lower of the weekly
+    # mean and the partial total scaled up to all the arrays. None = not partial.
+    forecast_arrays_ok:     Optional[int] = None
+    forecast_arrays_total:  Optional[int] = None
 
 
 # What the import check's solar figure is (SufficiencyBalance.solar_basis).
@@ -1048,6 +1053,17 @@ def _balance_extras(balance):
     return (" | " + " | ".join(parts)) if parts else ""
 
 
+def _refill_word(balance, capital=False):
+    """The day the battery must cover next, as a person says it.
+
+    review 06-12-2026 (batch C). Before local midnight that day is tomorrow; after
+    it the next dawn falls today. The reasons said "tomorrow" at every hour, so at
+    3am a line about today's sun and today's need named the wrong day.
+    """
+    word = "today" if getattr(balance, "refill_is_today", False) else "tomorrow"
+    return word.capitalize() if capital else word
+
+
 def _forecast_note(balance):
     """Reason suffix when the import check had no forecast to work from (review
     06-12-2026). Empty on a normal day, so every other reason reads as it did."""
@@ -1057,7 +1073,8 @@ def _forecast_note(balance):
                 f"(about {balance.solar_used_kwh:.0f} kWh a day)")
     if basis == SOLAR_BASIS_UNKNOWN:
         return (". Solar forecast unavailable and no recent average to use in its "
-                "place, so nothing is bought for tomorrow beyond the reserve")
+                f"place, so nothing is bought for {_refill_word(balance)} beyond the "
+                "reserve")
     return ""
 
 
@@ -1127,7 +1144,7 @@ class BatteryManager:
             "BALANCE",
             f"surplus {balance.surplus_kwh:.1f} kWh, import_needed={balance.import_needed}, "
             f"daytime={balance.is_daytime}, dawn SOC {balance.battery_at_dawn_kwh:.1f} kWh, "
-            f"tomorrow need {balance.tomorrow_need_kwh:.1f} kWh"
+            f"{_refill_word(balance)} need {balance.tomorrow_need_kwh:.1f} kWh"
             + _balance_extras(balance)
             + (" | refill day is today" if balance.refill_is_today else "")
             + (f" | solar from the {balance.solar_basis}"
@@ -1200,9 +1217,10 @@ class BatteryManager:
             decision.audit_trail = audit
             return decision
         audit.append(("IMPORT", (
-            "skipped — no forecast and no recent average, so nothing is planned for tomorrow"
+            "skipped — no forecast and no recent average, so nothing is planned for "
+            f"{_refill_word(balance)}"
             if balance.solar_basis == SOLAR_BASIS_UNKNOWN else
-            "skipped — import_needed=False (battery+solar covers tomorrow)")))
+            f"skipped — import_needed=False (battery+solar covers {_refill_word(balance)})")))
 
         # 5. Daytime solar overflow: export surplus PV that would otherwise be clipped
         # v3.11 — set when the bank-first gate is what refused, so plugin.py can log the
@@ -1273,10 +1291,11 @@ class BatteryManager:
             action          = ACTION_SELF_CONSUMPTION,
             reason          = (
                 # A day that could not be judged must not read as "24h sufficient".
-                ("Tomorrow cannot be judged" + _forecast_note(balance))
+                (f"{_refill_word(balance, capital=True)} cannot be judged"
+                 + _forecast_note(balance))
                 if balance.solar_basis == SOLAR_BASIS_UNKNOWN else
                 (f"24h sufficient — surplus {balance.surplus_kwh:.1f} kWh | "
-                 f"tomorrow: {balance.available_tomorrow_kwh:.1f} kWh avail, "
+                 f"{_refill_word(balance)}: {balance.available_tomorrow_kwh:.1f} kWh avail, "
                  f"need {balance.tomorrow_need_kwh:.1f} kWh"
                  + _balance_extras(balance)
                  + _forecast_note(balance))
@@ -1440,10 +1459,10 @@ class BatteryManager:
             return Decision(
                 action = ACTION_SELF_CONSUMPTION,
                 reason = ("Saving Session window, but not exporting: "
-                          + ("the solar forecast is unavailable, so tomorrow cannot "
-                             "be shown to be covered"
+                          + (f"the solar forecast is unavailable, so {_refill_word(balance)} "
+                             "cannot be shown to be covered"
                              if balance.solar_basis != SOLAR_BASIS_FORECAST else
-                             "tomorrow already needs a grid import"
+                             f"{_refill_word(balance)} already needs a grid import"
                              if balance.import_needed else
                              f"only {balance.battery_at_dawn_kwh:.1f} kWh projected at dawn "
                              f"against a {reserve_pct:.0f}% reserve"
@@ -1660,9 +1679,7 @@ class BatteryManager:
                 break
 
         if dawn_dt is None:
-            dawn_dt = datetime(
-                now.year, now.month, now.day, 7, 0, 0, tzinfo=now.tzinfo
-            ) + timedelta(days=1)
+            dawn_dt = self._fallback_dawn(now, local_now)
 
         hours_to_dawn  = max(0.0, (dawn_dt - now).total_seconds() / 3600.0)
         overnight_kwh  = self._estimate_consumption_until(
@@ -1822,10 +1839,23 @@ class BatteryManager:
                 _mean = None
             if _mean is not None and math.isfinite(_mean) and _mean >= 0.0:
                 solar_basis, solar_used_kwh = SOLAR_BASIS_AVERAGE, _mean
+                # A partial fetch still says something: scaled up to all the
+                # arrays it is an estimate of the day, and a dull day it has seen
+                # must not be planned on a sunny week's mean. The lower one wins.
+                _scaled = self._partial_forecast_day_kwh(snapshot, refill_date)
+                if _scaled is not None:
+                    solar_used_kwh = min(_mean, _scaled)
             else:
                 solar_basis, solar_used_kwh = SOLAR_BASIS_UNKNOWN, 0.0
 
-        available_tomorrow_kwh = battery_at_dawn + solar_used_kwh
+        # review 06-12-2026 (finding 29). The house stops drawing the battery at the
+        # discharge reserve, so what sits under it at dawn is not there to be used.
+        # It was counted as available, which understated the shortfall by up to the
+        # whole reserve (about 5 kWh at 15%). battery_at_dawn keeps the health
+        # floor as its physical clamp; only the part above the reserve is spent.
+        reserve_kwh = (max(snapshot.health_cutoff_pct, snapshot.reserve_floor_pct)
+                       / 100.0 * cap_kwh)
+        available_tomorrow_kwh = max(0.0, battery_at_dawn - reserve_kwh) + solar_used_kwh
         import_kwh             = max(0.0, tomorrow_need_kwh - available_tomorrow_kwh)
         import_kwh_grid        = import_kwh / max(0.01, snapshot.efficiency)
         # v3.12 hysteresis: MIN_IMPORT_KWH to START a plan, any shortfall at all to
@@ -1872,6 +1902,48 @@ class BatteryManager:
     # ================================================================
     # Solar Helper
     # ================================================================
+
+    @staticmethod
+    def _fallback_dawn(now: datetime, local_now: datetime) -> datetime:
+        """The next 07:00 London time after `now`, for when no dawn time is known.
+
+        review 06-12-2026 (finding 30). This was 07:00 on the NEXT calendar day in
+        the zone of `now` (UTC), so at 03:00 the "night" ran about 28 hours and the
+        projection fell to the floor. Before 07:00 local the next dawn is today's.
+        """
+        naive = local_now.replace(tzinfo=None, hour=7, minute=0, second=0, microsecond=0)
+        if local_now.replace(tzinfo=None) >= naive:
+            naive += timedelta(days=1)
+        if now.tzinfo is None:                 # a naive clock is already local
+            return naive
+        dawn = _london_localise(naive)
+        if dawn is None:                       # no zone database: keep the wall clock
+            dawn = naive.replace(tzinfo=local_now.tzinfo or now.tzinfo)
+        return dawn
+
+    @classmethod
+    def _partial_forecast_day_kwh(cls, snapshot: ManagerSnapshot, day) -> Optional[float]:
+        """A partial forecast's total for `day`, scaled up to every array (kWh).
+
+        None unless the forecast held is a partial fetch (some arrays answered,
+        not all) that covers `day`. No array at all is no information, and so is
+        a figure that is missing, negative or not a number.
+        """
+        try:
+            ok    = int(snapshot.forecast_arrays_ok)
+            total = int(snapshot.forecast_arrays_total)
+        except (TypeError, ValueError):
+            return None
+        if ok <= 0 or total <= ok:
+            return None
+        part = cls._forecast_day_kwh(snapshot, day)
+        try:
+            part = None if part is None else float(part)
+        except (TypeError, ValueError):
+            return None
+        if part is None or not math.isfinite(part) or part < 0.0:
+            return None
+        return part * total / ok
 
     @staticmethod
     def _forecast_day_kwh(snapshot: ManagerSnapshot, day) -> Optional[float]:
@@ -2086,7 +2158,8 @@ class BatteryManager:
             wants.append((floor, f"the {floor:.0f}% minimum"))
         if balance.import_needed:
             wants.append((self._household_import_target(snapshot, balance),
-                          f"tomorrow ({balance.import_kwh_grid:.0f} kWh short)"))
+                          f"{_refill_word(balance)} "
+                          f"({balance.import_kwh_grid:.0f} kWh short)"))
         if soc < snapshot.dawn_target_pct:
             wants.append((min(snapshot.dawn_target_pct + 2.0, 98.0), "the reserve"))
         target  = max([level for level, _ in wants] or [0.0])
@@ -2183,7 +2256,8 @@ class BatteryManager:
             return Decision(
                 action         = ACTION_START_IMPORT,
                 reason         = (
-                    f"Tomorrow is short by about {short_kwh:.0f} kWh, buying it now in "
+                    f"{_refill_word(balance, capital=True)} is short by about "
+                    f"{short_kwh:.0f} kWh, buying it now in "
                     f"the cheap window ({_spoken_hm(cheap_start)} to "
                     f"{_spoken_hm(cheap_end)})"
                 ),
@@ -2220,7 +2294,8 @@ class BatteryManager:
             snapshot.day_profiles)
         lasts     = (snapshot.current_soc_pct / 100.0 * cap_kwh) - drain >= floor_kwh
         window_words = _spoken_hm(cheap_start)
-        reason = (f"Tomorrow is short by about {short_kwh:.0f} kWh, buying it in the "
+        reason = (f"{_refill_word(balance, capital=True)} is short by about "
+                  f"{short_kwh:.0f} kWh, buying it in the "
                   f"cheap window from {window_words}")
         if not lasts:
             reason += (". The battery will run low before then and the house will "
@@ -2252,7 +2327,8 @@ class BatteryManager:
                 else f"in the cheap window from {_spoken_hm(cheap_start)}")
         return Decision(
             action = ACTION_SELF_CONSUMPTION,
-            reason = (f"Tomorrow is short by about {balance.import_kwh_grid:.0f} kWh. "
+            reason = (f"{_refill_word(balance, capital=True)} is short by about "
+                      f"{balance.import_kwh_grid:.0f} kWh. "
                       f"The Flux controller buys it {when}"),
         )
 
@@ -2316,7 +2392,8 @@ class BatteryManager:
                 return Decision(
                     action         = ACTION_SCHEDULE_IMPORT,
                     reason         = (
-                        f"Tomorrow at risk — Tracker rate tomorrow {tomorrow_rate:.2f}p "
+                        f"{_refill_word(balance, capital=True)} at risk — Tracker rate "
+                        f"tomorrow {tomorrow_rate:.2f}p "
                         f"({saving_p:.2f}p/kWh cheaper than today {today_rate:.2f}p, "
                         f"exceeds ~1.4p/kWh efficiency loss). Deferring import to 00:05"
                     ),
@@ -2331,7 +2408,8 @@ class BatteryManager:
         return Decision(
             action          = ACTION_SELF_CONSUMPTION,
             reason          = (
-                f"Tomorrow shortfall ({balance.available_tomorrow_kwh:.1f} kWh avail, "
+                f"{_refill_word(balance, capital=True)} shortfall "
+                f"({balance.available_tomorrow_kwh:.1f} kWh avail, "
                 f"need {balance.tomorrow_need_kwh:.1f}) — Tracker flat rate ({rate_str}). "
                 f"Grid imports direct to house; pre-charging wastes ~6% conversion loss "
                 f"with no rate benefit"
@@ -2357,7 +2435,8 @@ class BatteryManager:
                       f"at dawn) — top-up HELD: {why}. The battery keeps what it has "
                       f"until a price is available")
         else:
-            reason = (f"Tomorrow shortfall ({balance.available_tomorrow_kwh:.1f} kWh avail, "
+            reason = (f"{_refill_word(balance, capital=True)} shortfall "
+                      f"({balance.available_tomorrow_kwh:.1f} kWh avail, "
                       f"need {balance.tomorrow_need_kwh:.1f}) — import HELD: {why}. "
                       f"Grid supplies the house directly until a price is available")
         return Decision(
@@ -2471,7 +2550,8 @@ class BatteryManager:
             return Decision(
                 action          = ACTION_SELF_CONSUMPTION,
                 reason          = (
-                    f"Tomorrow shortfall — cheapest Agile block {span} averages "
+                    f"{_refill_word(balance, capital=True)} shortfall — cheapest Agile "
+                    f"block {span} averages "
                     f"{mean_p:.2f}p, {effective:.2f}p after "
                     f"~{(1 - snapshot.efficiency) * 100:.0f}% conversion loss, vs "
                     f"{reference:.2f}p daytime average. Grid imports direct to house "
@@ -2484,7 +2564,7 @@ class BatteryManager:
             head = "Reserve short"
             tail = f" to hold {snapshot.dawn_target_pct:.0f}% at dawn"
         else:
-            head, tail = "Tomorrow at risk", ""
+            head, tail = f"{_refill_word(balance, capital=True)} at risk", ""
         if start_dt <= now + timedelta(minutes=5):
             return Decision(
                 action         = ACTION_START_IMPORT,
@@ -2551,7 +2631,8 @@ class BatteryManager:
         return Decision(
             action          = ACTION_SELF_CONSUMPTION,
             reason          = (
-                f"Tomorrow shortfall ({balance.available_tomorrow_kwh:.1f} kWh avail, "
+                f"{_refill_word(balance, capital=True)} shortfall "
+                f"({balance.available_tomorrow_kwh:.1f} kWh avail, "
                 f"need {balance.tomorrow_need_kwh:.1f}) — Flexible flat rate ({rate_str}). "
                 f"Grid imports direct to house; pre-charging wastes ~6% conversion loss "
                 f"with no rate benefit"

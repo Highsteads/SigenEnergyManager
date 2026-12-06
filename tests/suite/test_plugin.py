@@ -224,16 +224,29 @@ class TestDriveVppExport(unittest.TestCase):
 
     @staticmethod
     def solar_day_forecast():
-        """_dawn_times + hourly slots for 07-Sep-2026: generating 08:00 to 19:00 local."""
+        """_dawn_times + hourly slots for 07-Sep-2026: generating 08:00 to 19:00 local.
+
+        With the 8th as "tomorrow", as every real forecast carries it: MIDNIGHT
+        below is 00:30 BST on the 8th, and since the 06-12-2026 review a forecast
+        that says nothing about the day in question is unknown (so daylight), not
+        dark. The fixture used to describe the 7th alone.
+        """
         return {
             "_dawn_times": {
                 "2026-09-07": plugin._london_localise(datetime(2026, 9, 7, 8, 0)),
+                "2026-09-08": plugin._london_localise(datetime(2026, 9, 8, 8, 0)),
             },
             "_hourly_p50_today": {
                 "2026-09-07 08:00:00": 500,
                 "2026-09-07 13:00:00": 5000,
                 "2026-09-07 19:00:00": 520,
                 "2026-09-07 20:00:00": 0,
+            },
+            "_hourly_p50_tomorrow": {
+                "2026-09-08 08:00:00": 500,
+                "2026-09-08 13:00:00": 5000,
+                "2026-09-08 19:00:00": 520,
+                "2026-09-08 20:00:00": 0,
             },
         }
 
@@ -6959,9 +6972,13 @@ class TestExportIsDaylight(unittest.TestCase):
                 self.assertTrue(p._export_is_daylight(TestDriveVppExport.MIDNIGHT))
 
     def test_a_forecast_with_no_solar_that_day_is_dark(self):
-        """A forecast that HAS data and says no sun is a real answer, not an absence."""
-        p = self._mk({"_dawn_times": {"2026-01-01": None},
-                      "_hourly_p50_today": {"2026-01-01 12:00:00": 0}})
+        """A forecast that HAS data and says no sun is a real answer, not an absence.
+
+        Dated on NOON's own day since the 06-12-2026 review: it was dated 1 January
+        against a September clock, which is a forecast eight months old, and that
+        is now unknown (daylight), the fault finding 45 describes."""
+        p = self._mk({"_dawn_times": {"2026-09-07": None},
+                      "_hourly_p50_today": {"2026-09-07 12:00:00": 0}})
         self.assertFalse(p._export_is_daylight(TestDriveVppExport.NOON))
 
     def test_a_broken_forecast_assumes_daylight(self):

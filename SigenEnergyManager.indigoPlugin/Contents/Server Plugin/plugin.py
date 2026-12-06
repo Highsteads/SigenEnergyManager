@@ -128,8 +128,9 @@
 #              Claude Sonnet 5.5 (5.150.18 - the last VPP, ledger and Flux helpers move to their mixins, unchanged)
 #              Claude Fable 5.2 (5.150.19 - deep review batch A: after-midnight import day, unknown forecast, pause hand-back, Flux restart bar, Kraken tariff fallback, settings range checks)
 #              Claude Fable 5.2 (5.150.20 - deep review batch B: tick isolation, history lock, half-hourly anchors)
+#              Claude Fable 5.2 (5.150.21 - deep review batch C: an unknown reading is not zero)
 # Date:        06-12-2026 UK
-# Version:     5.150.20
+# Version:     5.150.21
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of
@@ -319,6 +320,7 @@ from daily_energy import (DailyEnergy,
                           readings_from_data,  # noqa: F401  (used by the methods in plugin_accounting.py)
                           recovery_from_data,  # noqa: F401  (used by the methods in plugin_accounting.py)
                           local_midnight_epoch,  # noqa: F401  (used by the methods in plugin_accounting.py)
+                          MAX_PLAUSIBLE_DAILY_KWH,  # noqa: F401  (used by the methods in plugin_accounting.py)
                           KEYS as ENERGY_KEYS)  # noqa: F401  (used by the methods in plugin_accounting.py)
 from openmeteo_forecast import OpenMeteoForecast
 from forecast_blend import BLEND_MODELS
@@ -560,6 +562,9 @@ VPP_POLL_ACTIVE_INTERVAL  = 60    # 1 minute (near/during event)
 FLUX_OBSERVATION_MAX_AGE_S = 6.0
 # This is observation freshness at commit, not a physical hardware watchdog.
 FLUX_OBSERVATION_LEASE_S   = _FLUX_MAX_OBSERVATION_AGE_S
+# A running plan is handed back on this many missed readings in a row, not on the
+# first (review 06-12-2026): one dropped read cost ten seconds of a paid export.
+FLUX_OBSERVATION_MISS_LIMIT = 3
 # After being pre-empted by a manual action, a VPP window, a storm or anything
 # else that outranks Flux, the supervisor stays out for at least this long AND
 # until the pre-empting condition has been clear for FLUX_RECLAIM_TICKS
@@ -769,8 +774,14 @@ _PCT_OF_CHARGE = "Enter a percentage of battery charge between 0 and 100."
 PREF_RANGE_CHECKS = (
     ("batteryEfficiency",            50.0, 100.0,
      "Enter the round-trip efficiency as a percentage between 50 and 100 (e.g. 94, not 0.94)."),
+    # 0 is refused, on purpose (review 06-12-2026): the planner reads it as a site
+    # that can import nothing and defers every plan (flux_strategy._validate needs
+    # at least 1 W), it does not read it as "no limit". Blank is the way to say
+    # that: _flux_site then plans on the inverter rating, and the verify pass
+    # writes no cap to register 40040.
     ("fluxSiteImportLimitKw",         1.0, 100.0,
-     "Enter the most the site can import in kW (1-100, e.g. 10.0)."),
+     "Enter the most the site can import in kW, between 1 and 100 (e.g. 16.0). "
+     "0 does not mean no limit: leave the box blank for that."),
     ("fluxReservePct",                0.0, 100.0, _PCT_OF_CHARGE),
     ("winterBufferPct",               0.0, 100.0, _PCT_OF_CHARGE),
     ("batteryHealthCutoff",           0.0, 100.0, _PCT_OF_CHARGE),
@@ -1865,6 +1876,12 @@ def _finite_or_none(value, places):
     return round(number, places) if math.isfinite(number) else None
 
 
+def _whole_or_none(value):
+    """A real, finite number as a whole number, or None."""
+    number = _finite_or_none(value, 0)
+    return None if number is None else int(number)
+
+
 def _join_and(items):
     """a, b and c."""
     items = [str(i) for i in items]
@@ -2359,6 +2376,10 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
         # runs the stuck-mode recovery, which returns the inverter to
         # self-consumption anyway, so a stale True would be noise.
         self.store["vpp_handback_pending"] = False
+        # Its companion (review 06-12-2026): a pause or sleep whose hand-back did
+        # not land also owes the discharge floors and the charge ceiling. Paid once
+        # behind the confirmed retry (_settle_handback_floors). Not persisted either.
+        self.store["handback_floors_owed"] = False
 
         # --- Octopus Flux supervisor (draft) ---------------------------------
         # NONE of this is persisted. The durable claim on the hardware belongs to
@@ -4001,8 +4022,14 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
         # The DNO export limit: never more than the inverter can deliver. The
         # ceiling is the rating typed in this same dialog, or 100 kW when that is
         # blank or is itself being refused above.
+        # Review 06-12-2026: not while the box is hidden. It shows only when
+        # "Enable grid export" is ticked, and an error on a box that cannot be
+        # seen is a dialog that will not save and does not say why. A dialog
+        # that sends no exportEnabled at all is checked as before.
         value = values_dict.get("maxExportKw", "")
         raw   = "" if value is None else str(value).strip()
+        if "exportEnabled" in values_dict and not _as_bool(values_dict["exportEnabled"]):
+            raw = ""
         if raw:
             top, whose = 100.0, ""
             try:

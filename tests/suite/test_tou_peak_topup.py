@@ -121,7 +121,9 @@ class TestTheDayBuysNothingForThePeak(unittest.TestCase):
         # 3.15: with Flux not running the window, the manager's cheap-window fallback
         # buys it, and holds the battery to 5am.
         self.assertEqual(d.import_purpose, "cheap_window")
-        self.assertIn("for tomorrow", d.reason)
+        # At 3am the day the charge is for is today (batch C of the 06-12-2026
+        # review: the reason names the day in view, not always "tomorrow").
+        self.assertIn("for today", d.reason)
 
     def test_an_unknown_cheap_window_holds_rather_than_buying_now(self):
         """One failed Octopus slot fetch used to mean 10 kW at once, at any hour."""
@@ -175,8 +177,10 @@ class TestImportNeededHysteresis(unittest.TestCase):
     def _short_by(self, grid_kwh, pending):
         # Night, so the balance is battery - drain to dawn. 03:00 -> 07:00 drains
         # 2.4 kWh; tomorrow needs 14.4 with no sun. Pick the SOC that leaves the
-        # grid-side shortfall at grid_kwh.
-        need_at_dawn = 14.4 - grid_kwh * EFF
+        # grid-side shortfall at grid_kwh. Batch C of the 06-12-2026 review
+        # (finding 29): the 20% reserve of these snapshots cannot be drawn, so the
+        # battery must hold that much more at dawn for the same shortfall.
+        need_at_dawn = 14.4 - grid_kwh * EFF + 0.20 * CAP
         soc = (need_at_dawn + 2.4) / CAP * 100.0
         return self.bm._calculate_24h_balance(
             _snap(soc, 3, 0, import_pending=pending))

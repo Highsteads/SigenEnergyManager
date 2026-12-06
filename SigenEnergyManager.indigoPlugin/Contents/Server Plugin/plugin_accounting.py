@@ -356,9 +356,32 @@ class AccountingMixin:
             log(f"[Energy] Lifetime counter went BACKWARDS for {', '.join(de.last_backwards)} "
                 f"— the plant re-based it; re-anchored from here, so today's figure for it "
                 f"restarts at zero", level="WARNING")
+        # Review 06-12-2026: and the two ways a figure can be too large to be a
+        # day's energy. Each is said once, in words: a number that size in the
+        # daily history would be believed.
+        if de.last_jumps:
+            log(f"[Energy] The inverter's lifetime counter for "
+                f"{self._energy_words(de.last_jumps)} rose by more than a day's energy "
+                f"between two readings and stayed there. Today's figure for it is "
+                f"counted again from the new value.", level="WARNING")
+        odd = tuple(de.today().get("implausible") or ())
+        if odd and self.store.get("energy_implausible_logged") != (today, odd):
+            log(f"[Energy] Today's figure for {self._energy_words(odd)} works out at more "
+                f"than {MAX_PLAUSIBLE_DAILY_KWH:.0f} kWh, which a day cannot hold, "
+                f"so it is shown as not known until the readings agree again.",
+                level="WARNING")
+        self.store["energy_implausible_logged"] = (today, odd) if odd else None
         self._project_daily_energy(data)
         self._reconcile_daily_energy(data, today)
         self._track_energy_extremes(data)
+
+    ENERGY_KEY_WORDS = {"pv": "solar", "home": "the house", "gridImport": "grid import",
+                        "gridExport": "grid export", "batteryCharge": "battery charge",
+                        "batteryDischarge": "battery discharge"}
+
+    def _energy_words(self, keys):
+        """The daily-energy keys as a person says them: solar, the house and grid import."""
+        return _join_and([self.ENERGY_KEY_WORDS.get(k, f'"{k}"') for k in keys])
 
     def _project_daily_energy(self, data=None):
         """Write DailyEnergy's figures into the legacy store keys (read-only projection)."""

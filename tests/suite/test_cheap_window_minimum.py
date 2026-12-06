@@ -254,15 +254,19 @@ class TestTheManagerKeepsTheMinimumWhenFluxCannot(unittest.TestCase):
         return self.bm.evaluate(replace(_snap(soc, hh, mm, **kw),
                                         cheap_window_min_pct=minimum))
 
+    # Batch C of the 06-12-2026 review (finding 29): the 20% reserve is no longer
+    # counted as energy for the day, so a sunless day is now short by more than the
+    # minimum buys. These two give the day 20 kWh of sun, as the first of October
+    # had, so that the minimum is still what sets the level.
     def test_1_october_at_03_38_charges_on_to_fifty(self):
-        d = self._eval(40.8, 3, 38)
+        d = self._eval(40.8, 3, 38, today_kwh=20.0)
         self.assertEqual(d.action, ACTION_START_IMPORT)
         self.assertEqual(d.import_purpose, CHEAP_WINDOW_PURPOSE)
         self.assertGreaterEqual(d.target_soc_pct, 50.0)
         self.assertIn("50% minimum", d.reason)
 
     def test_above_the_minimum_it_holds_rather_than_discharging(self):
-        d = self._eval(55.0, 4, 30)
+        d = self._eval(55.0, 4, 30, today_kwh=20.0)
         self.assertEqual(d.action, ACTION_START_IMPORT)
         self.assertEqual(d.import_purpose, CHEAP_WINDOW_PURPOSE)
         self.assertLessEqual(d.target_soc_pct, 55.0)
@@ -271,7 +275,9 @@ class TestTheManagerKeepsTheMinimumWhenFluxCannot(unittest.TestCase):
     def test_tomorrow_wins_when_it_needs_more(self):
         d = self._eval(12.0, 3, 0, minimum=20.0)
         self.assertGreater(d.target_soc_pct, 20.0)
-        self.assertIn("for tomorrow", d.reason)
+        # At 3am the day the charge is for is today (batch C of the 06-12-2026
+        # review: the reason names the day in view, not always "tomorrow").
+        self.assertIn("for today", d.reason)
         self.assertNotIn("minimum", d.reason)
 
     def test_a_free_hour_day_has_no_minimum_but_still_holds(self):

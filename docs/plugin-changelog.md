@@ -21,6 +21,21 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.150.21 - 6 December 2026
+
+Deep review 06-Dec-2026, batch C (unknown is not zero, and control lows): findings 29, 30, 31, 32, 35, 42, 43, 44, 45, 46, 54, 65, 72, 73, 84, 120, 121, 122, 123, 124, 125, the free-hour credit item, and the batch A audit notes. Finding 33 is a comment correction only. The S32 sentinel and phase-current signedness item is left: nothing in the repo settles it.
+
+- `battery_manager.py`: the reserve is left out of `available_tomorrow_kwh` (29); `_fallback_dawn` is the next 7am London (30); `_refill_word` names the day in view, so the reason says "today" after midnight; `_partial_forecast_day_kwh` uses min(week mean, partial total scaled by the arrays that answered).
+- `plugin_import.py`: `_verify_ems_registers` keeps a stored 0 W limit (31); a scheduled import that will not start is retried and then reported (32); `_disengage_to_safe_baseline` records `handback_floors_owed` and `plugin_vpp._settle_handback_floors` writes the 100% cut-off and the policy floors once after a confirmed Self Consumption write.
+- `plugin_flux.py`: a missed reading holds the running plan for up to three misses (`FLUX_OBSERVATION_MISS_LIMIT`) and says so once (35); a refused baseline is said once (42).
+- `plugin_vpp.py`: the pre-charge check does not read unknown as empty (43); the window summary leaves out missing readings (44); a forecast that does not cover today is not dark (45); dawn mid-window changes to panels first (46). `vpp_ledger.integrate_window_kwh` needs the whole window (54).
+- `daily_energy.py`: a day can never be the size of the lifetime counter; an impossible day is said once (65).
+- `sigenergy_modbus.py`: 3 s one-retry timeout set before the probe (72); exception codes 5, 6, 10 and 11 are not strikes and a latched block is retried every 3 hours (73); a stop request is not a verified write (120); the limit is written before the mode (121); a failed asked-for slow read is asked for again (122); an import cap above 100 kW is refused and the export limit is clamped to the inverter rating (123); a 16-bit write refuses a value that is not one register (124); reconnect waits 30 s, 60 s, then 2 minutes (125).
+- `plugin_dashboard.py`, `dashboard.html`: the status payload carries None for a reading it does not have and the page shows a dash (84).
+- `free_hour_credits.assign_credits`: a credit named only as a Saving Session is left unassigned unless it matches a claim.
+- `plugin.py` `validatePrefsConfigUi`: `maxExportKw` is not checked while export is disabled; `fluxSiteImportLimitKw` 0 is still refused (the planner reads 0 as cannot import) and the message says to leave the box blank. `plugin_profile._recent_pv_mean_kwh` re-reads once yesterday's record exists.
+- Tests: `tests/suite/test_review_2026_12_06_unknown.py` (119). Six existing test files changed to follow finding 29, the day word, finding 54 and finding 45. Suite 3216 to 3335.
+
 ## v5.150.20 - 6 December 2026
 
 Deep review 06-Dec-2026, batch B (tick and threads): findings 1, 2, 8, 9, 10, 13, 14, 25, 26, 28, 36, 37, 61, 66, 67, 68, 69, 92, 104, 136, 141.

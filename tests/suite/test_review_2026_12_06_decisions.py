@@ -32,6 +32,9 @@ from battery_manager import (              # noqa: E402
 
 LONDON = ZoneInfo("Europe/London")
 CAP    = 35.04
+# The 1% health cutoff of these snapshots, in kWh. Since finding 29 (batch C) what
+# sits under the discharge floor at dawn is not counted as there to be used.
+FLOOR  = 0.01 * CAP
 
 
 def _local(y, m, d, hh, mm=0):
@@ -87,10 +90,10 @@ class TestImportCheckUsesTheDayTheDawnFallsOn(unittest.TestCase):
         snap = _snap(self.NOW, self.DAWN, today_kwh=2.0, tomorrow_kwh=40.0,
                      forecast_date="2026-12-08")
         bal = self.bm._calculate_24h_balance(snap)
-        # 10.51 kWh now, less five hours at 0.6 kWh = 7.51 at dawn, plus 2 of sun,
-        # against a 22 kWh Tuesday: 12.49 kWh short.
+        # 10.51 kWh now, less five hours at 0.6 kWh = 7.51 at dawn, of which the
+        # floor's 0.35 cannot be drawn, plus 2 of sun, against a 22 kWh Tuesday.
         self.assertTrue(bal.import_needed)
-        self.assertAlmostEqual(bal.import_kwh, 12.49, places=1)
+        self.assertAlmostEqual(bal.import_kwh, 12.49 + FLOOR, places=1)
         self.assertAlmostEqual(bal.tomorrow_solar_kwh, 2.0)
 
     def test_the_cheap_window_fallback_charge_is_sized_from_today(self):
@@ -99,7 +102,8 @@ class TestImportCheckUsesTheDayTheDawnFallsOn(unittest.TestCase):
                      forecast_date="2026-12-08")
         d = self.bm.evaluate(dull)
         self.assertEqual(d.action, ACTION_START_IMPORT)
-        self.assertAlmostEqual(d.target_soc_pct, 30.0 + 12.49 / CAP * 100.0 + 2.0, delta=0.3)
+        self.assertAlmostEqual(d.target_soc_pct, 30.0 + (12.49 + FLOOR) / CAP * 100.0 + 2.0,
+                               delta=0.3)
         sunny = _snap(self.NOW, self.DAWN, today_kwh=40.0, tomorrow_kwh=2.0,
                       forecast_date="2026-12-08")
         d = self.bm.evaluate(sunny)
@@ -115,7 +119,7 @@ class TestImportCheckUsesTheDayTheDawnFallsOn(unittest.TestCase):
         bal = self.bm._calculate_24h_balance(
             _snap(now, dawn, today_kwh=5.0, tomorrow_kwh=5.0, forecast_date="2026-12-12"))
         self.assertAlmostEqual(bal.tomorrow_need_kwh, 30.0)
-        self.assertAlmostEqual(bal.import_kwh, 30.0 - (7.51 + 5.0), places=1)
+        self.assertAlmostEqual(bal.import_kwh, 30.0 - (7.51 - FLOOR + 5.0), places=1)
 
     def test_the_need_is_todays_measured_one_when_it_was_measured(self):
         """Used so far plus the profile's remainder, as need_24h_kwh already is."""
@@ -135,7 +139,7 @@ class TestImportCheckUsesTheDayTheDawnFallsOn(unittest.TestCase):
         self.assertAlmostEqual(bal.tomorrow_solar_kwh, 2.0)
         self.assertAlmostEqual(bal.tomorrow_need_kwh, 30.0)      # Saturday's
         # 10.51 kWh less ten hours at 0.6 = 4.51 at dawn, plus 2: 23.49 short.
-        self.assertAlmostEqual(bal.import_kwh, 30.0 - (4.51 + 2.0), places=1)
+        self.assertAlmostEqual(bal.import_kwh, 30.0 - (4.51 - FLOOR + 2.0), places=1)
         # And a snapshot with no forecast date (every older harness) reads the same.
         legacy = _snap(now, dawn, today_kwh=40.0, tomorrow_kwh=2.0)
         self.assertEqual(self.bm._calculate_24h_balance(legacy), bal)
@@ -157,7 +161,7 @@ class TestImportCheckUsesTheDayTheDawnFallsOn(unittest.TestCase):
         bal = self.bm._calculate_24h_balance(dull)
         self.assertTrue(bal.import_needed)
         # 10.51 less four and a half hours at 0.6 = 7.81 at dawn, plus 3, against 22.
-        self.assertAlmostEqual(bal.import_kwh, 22.0 - (7.81 + 3.0), places=1)
+        self.assertAlmostEqual(bal.import_kwh, 22.0 - (7.81 - FLOOR + 3.0), places=1)
 
     def test_a_forecast_still_dated_yesterday_gives_todays_sun_from_its_tomorrow(self):
         """00:10, before the first fetch of the new day: the forecast held is still

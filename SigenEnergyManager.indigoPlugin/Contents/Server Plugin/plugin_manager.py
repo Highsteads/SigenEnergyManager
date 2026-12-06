@@ -731,6 +731,7 @@ class ManagerMixin:
         _fc_date, _fc_valid = self._forecast_validity()
         _recent_pv = (None if (_fc_valid and _fc_date == _local_today_str())
                       else self._recent_pv_mean_kwh())
+        _arrays_ok, _arrays_total = self._partial_forecast_arrays()
 
         return ManagerSnapshot(
             current_soc_pct    = soc_pct,
@@ -778,6 +779,8 @@ class ManagerMixin:
             forecast_date           = _fc_date,
             forecast_valid          = _fc_valid,
             recent_pv_mean_kwh      = _recent_pv,
+            forecast_arrays_ok      = _arrays_ok,
+            forecast_arrays_total   = _arrays_total,
             consumption_profile     = self.store.get("consumption_profile", []),
             day_profiles            = self._day_profiles(
                 {0: monday_pref, 1: weekday_pref, 2: weekday_pref, 3: weekday_pref,

@@ -268,6 +268,17 @@ MAX_FLOW_AGE_S      = 120            # power flows, for site headroom
 # percentile 1.12, 90th 1.32, worst 2.02 (21-Sep). A kWh displaced loses about
 # 14.6p - 9.7p plus losses; a kWh not bought forgoes the 10.1p margin, so the
 # guard sits near the 90th percentile rather than at the worst case.
+#
+# WHAT IT MULTIPLIES (review 06-12-2026, finding 33). Since v2.7 the charge plan
+# hands this guard the forecast already dimmed by CHARGE_PV_FACTOR, so the
+# "brighter day" it tests is pv.scaled(CHARGE_PV_FACTOR * RESALE_PV_OPTIMISM):
+# 0.8 x 1.35 = 1.08 times the published forecast, not 1.35 times, and below the
+# 75th percentile (1.12) measured above. That was done knowingly (the v2.7 header:
+# the charge is sized on a dimmer day, and CliveS accepted that a bright surprise
+# costs a little) and test_flux_strategy pins it. The v2.7 replay of 161 days ran
+# this compounded code and earned the same as before. Making the guard read the
+# published forecast again (or setting this to 1.35 / 0.8) buys less for resale
+# on bright nights and changes what the 2am charge buys: re-run the replay first.
 RESALE_PV_OPTIMISM       = 1.35
 RESALE_SPILL_TOLERANCE   = 0.2          # kWh of displaced energy ignored
 MIN_TRADE_KWH            = 0.5

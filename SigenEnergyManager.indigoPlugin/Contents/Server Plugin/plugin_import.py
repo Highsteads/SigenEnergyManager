@@ -640,7 +640,11 @@ class ImportControlMixin:
         # During solar overflow the charge limit is intentionally reduced.
         # Use the stored cap as the expected value so verify() doesn't fight it.
         if self.store.get("import_active"):
-            expected_charge_w = int(self.store.get("import_power_w") or inv_max_w)
+            # Review 06-12-2026: a stored 0 W is a real rate (the cheap window sizes
+            # the charge to the site headroom, and no headroom is 0), not a missing
+            # one. `or inv_max_w` read it as missing and put the full rate back.
+            _stored_w = self.store.get("import_power_w")
+            expected_charge_w = inv_max_w if _stored_w is None else int(_stored_w)
         elif self.store.get("cold_warmup_active"):
             expected_charge_w = COLD_WARMUP_W          # 5.147.0: the warm-up's cap
         elif self.store.get("solar_overflow_active"):
@@ -972,6 +976,7 @@ class ImportControlMixin:
                     "doing the cheap-window charge")
                 self.store["import_scheduled_time"]   = None
                 self.store["import_scheduled_logged"] = False
+                self._forget_scheduled_import_attempts()
                 return
             # 5.124.0: a cheap-window charge that a VPP hold pushed past the end of
             # the window no longer fires in the day. CliveS, 27-Sep-2026: the day
@@ -981,12 +986,34 @@ class ImportControlMixin:
                     "and the house does not buy at the day rate")
                 self.store["import_scheduled_time"]   = None
                 self.store["import_scheduled_logged"] = False
+                self._forget_scheduled_import_attempts()
                 return
-            log("[Manager] Scheduled import window reached - starting import")
+            # Review 06-12-2026: a fire that fails leaves the schedule armed, and
+            # this runs on every 10 s tick. It used to log the start, stand Flux
+            # down and send the charge again on each one. With the link down there
+            # is nothing to send: say so once and wait, Flux untouched.
+            if not (self.modbus and self.modbus.connected):
+                if not self.store.get("import_scheduled_offline_logged"):
+                    self.store["import_scheduled_offline_logged"] = True
+                    log("[Manager] The scheduled grid import is due, but the inverter "
+                        "is not answering. It will start when the link is back, if its "
+                        "cheap window is still open.", level="WARNING")
+                return
+            self.store["import_scheduled_offline_logged"] = False
+            # A refused charge is tried again once a minute, not every tick.
+            if time.time() < float(self.store.get("import_scheduled_retry_at") or 0.0):
+                return
+            first_try = self.store.get("import_scheduled_fire_logged") != str(scheduled)
+            if first_try:
+                self.store["import_scheduled_fire_logged"] = str(scheduled)
+                log("[Manager] Scheduled import window reached - starting import")
             # This path writes to the inverter straight from the tick, outside
             # the manager's evaluate, so it needs its own pre-emption: Flux lets
-            # go before the charge command, not after it.
-            self._flux_preempt("a scheduled grid import")
+            # go before the charge command, not after it. Once per schedule, and
+            # again only if Flux has taken the inverter back between two tries:
+            # every pre-emption restarts Flux's five-minute stand-down.
+            if first_try or self._flux_owns_control():
+                self._flux_preempt("a scheduled grid import")
             # v5.65.0: `(target_soc or 100.0)` turned a target of 0.0 into a 100%
             # charge cutoff — and 0.0 is exactly what an intervening completed
             # import leaves behind. The backstop meant to STOP a runaway import
@@ -999,14 +1026,35 @@ class ImportControlMixin:
             power_w = int(_as_float(self.pluginPrefs.get("inverterMaxKw"), 10.0) * 1000)
             if self.modbus and self._force_charge(power_w, cutoff):
                 self.store["import_active"]      = True
+                self.store["export_active"]      = False  # as START_IMPORT does
                 self.store["import_target_soc"]  = target_soc
                 self.store["import_until"]       = self._import_window_end_utc(now_utc)
                 self.store["import_scheduled_time"] = None
                 self.store["had_import_today"]   = True   # daily history flag
+                self._forget_scheduled_import_attempts()
                 self._note_day_rate_import()
                 self._set_import_cutoff(cutoff)
                 if _is_reserve_import(self.store.pop("import_scheduled_purpose", None)):
                     self._trigger_event("emergencyImportTriggered")
+            else:
+                self.store["import_scheduled_retry_at"] = (
+                    time.time() + self.SCHEDULED_IMPORT_RETRY_S)
+                if first_try:
+                    log("[Manager] The inverter did not take the scheduled grid import. "
+                        "Trying again once a minute until it starts or its cheap "
+                        "window closes.", level="WARNING")
+
+    # Review 06-12-2026: how long a refused scheduled import waits before it is
+    # sent again. The tick is 10 s; a minute is still prompt for a charge that has
+    # hours to run, and it is one log line and one stand-down, not six a minute.
+    SCHEDULED_IMPORT_RETRY_S = 60
+
+    def _forget_scheduled_import_attempts(self):
+        """Clear the bookkeeping of a scheduled import that has started or been
+        dropped, so the next schedule logs and waits for itself."""
+        self.store["import_scheduled_retry_at"]       = 0.0
+        self.store["import_scheduled_fire_logged"]    = None
+        self.store["import_scheduled_offline_logged"] = False
 
     def _reassert_raised_floor(self):
         """Put a raised 40048 floor back ONCE after a restart (5.141.0).
@@ -1135,8 +1183,13 @@ class ImportControlMixin:
         #    tick, paused or not, and stops at the first confirmed write.
         if handed_back:
             self.store["vpp_handback_pending"] = False
+            self.store["handback_floors_owed"] = False
         else:
             self.store["vpp_handback_pending"] = True
+            # Step 2 never ran, or ran against an inverter that refused: the
+            # discharge floors and the charge ceiling it resets are owed too, and
+            # the retry writes them once behind the confirmed Self Consumption.
+            self.store["handback_floors_owed"] = True
             log(f"[{reason}] Hand-back to Self Consumption was NOT confirmed "
                 f"({'the inverter refused the write' if (self.modbus and self.modbus.connected) else 'Modbus is offline'}) "
                 f"- retrying on every tick until it lands", level="WARNING")
