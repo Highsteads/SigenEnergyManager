@@ -130,8 +130,9 @@
 #              Claude Fable 5.2 (5.150.20 - deep review batch B: tick isolation, history lock, half-hourly anchors)
 #              Claude Fable 5.2 (5.150.21 - deep review batch C: an unknown reading is not zero)
 #              Claude Fable 5.2 (5.150.22 - deep review batch D: messages kept and retried, plain alert text, export-stopped event)
+#              Claude Fable 5.2 (5.150.23 - deep review batch E: Octopus, Axle and money)
 # Date:        06-12-2026 UK
-# Version:     5.150.22
+# Version:     5.150.23
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of
@@ -2761,6 +2762,10 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
         # read as OCCUPIED (see _is_away for why that is the safe direction).
         self.store["away_active"]            = False
         self.store["away_warned"]            = False
+        # True once the house has read as empty at any poll of the local day;
+        # the day's history record carries it, so an empty-house day is not
+        # counted as an ordinary one when day uplifts and shapes are measured.
+        self.store["away_seen_today"]        = False
 
         self._load_accumulators()
         self._load_home_profile()   # restore accumulated inverter profile from disk

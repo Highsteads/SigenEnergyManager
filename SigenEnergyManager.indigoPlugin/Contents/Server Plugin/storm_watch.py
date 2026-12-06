@@ -130,16 +130,23 @@ def _warning_covers_location(entry, ns, lat, lon):
       one polygon contains our point.
     - If the entry has NO polygon element (some entries omit it), return True
       conservatively so we do not silently miss a warning without area data.
+    - If it has polygon elements but not one of them can be read as an area
+      (empty text, another separator, fewer than three points), that is also
+      "no area data", so it also returns True. Before 06-12-2026 such an entry
+      was dropped as "elsewhere", and the day read as all clear.
     """
     polygons = entry.findall(".//cap:polygon", ns)
     if not polygons:
         return True   # No polygon — include conservatively
+    any_readable = False
     for poly_el in polygons:
         if poly_el.text:
             pts = _parse_cap_polygon(poly_el.text)
-            if pts and _point_in_polygon(lat, lon, pts):
-                return True
-    return False
+            if len(pts) >= 3:
+                any_readable = True
+                if _point_in_polygon(lat, lon, pts):
+                    return True
+    return not any_readable
 
 
 # ============================================================
@@ -422,6 +429,21 @@ def check_storm_level(lat, lon, location_name="your location"):
 
 MET_OFFICE_WARNINGS_URL = "https://www.metoffice.gov.uk/public/data/PWSCache/WarningsRSS/Region/UK"
 
+# The region names the Met Office uses for its warnings. A name on this list that
+# matches no item in the feed is a real "no warnings for that region". A name that
+# is NOT on it and matches nothing cannot be told from a spelling mistake, so it
+# reads as unknown (see check_met_office_level). Only "North East England" is taken
+# from a real feed (24-Oct-2026); the others are the Met Office's published region
+# names and were not checked against a live feed. A wrong one fails safe: that
+# region reads unknown, and MeteoAlarm decides alone.
+MET_OFFICE_REGIONS = frozenset(name.lower() for name in (
+    "Orkney & Shetland", "Highlands & Eilean Siar", "Grampian", "Strathclyde",
+    "Central, Tayside & Fife", "SW Scotland, Lothian Borders", "Northern Ireland",
+    "Wales", "North West England", "North East England", "Yorkshire & Humber",
+    "West Midlands", "East Midlands", "East of England", "South West England",
+    "London & South East England",
+))
+
 # Title shape: "Amber warning of wind affecting North East England"
 _MO_TITLE_RE = re.compile(r"^(yellow|amber|red)\s+warning\s+of\s+(.+?)\s+affecting\s+(.+)$", re.I)
 # Description shape: "... valid from 2000 Sat 24 Oct to 2100 Sun 25 Oct" (UTC, no year).
@@ -473,6 +495,15 @@ def check_met_office_level(region, now_utc=None, xml_bytes=None):
 
     Returns (level, reason) like check_storm_level. level is None when the feed
     could not be read, which means "unknown", not all-clear.
+
+    06-12-2026: "none" used to be returned whenever no item named the region,
+    which could not tell "no warnings for my region" from "my region name matched
+    nothing". A mistyped region, or a change to the feed's title wording, was a
+    confident all-clear for ever. Now, when the feed holds items and none of them
+    names the region, the answer is "none" only if the region is one the Met
+    Office is known to use (MET_OFFICE_REGIONS); otherwise it is None, and the
+    reason names the regions the feed did carry. Items whose titles cannot be
+    read at all are unknown too.
     """
     now_utc = now_utc or datetime.now(timezone.utc)
     if xml_bytes is None:
@@ -500,11 +531,21 @@ def check_met_office_level(region, now_utc=None, xml_bytes=None):
     warnings    = []   # the same warnings as records (see StormReason)
     pending     = []
 
-    for item in channel.findall("item"):
+    items        = channel.findall("item")
+    regions_seen = []     # the region of every item whose title could be read
+    matched      = False  # at least one item named the wanted region
+
+    for item in items:
         title = (item.findtext("title") or "").strip()
         m = _MO_TITLE_RE.match(title)
-        if not m or m.group(3).strip().lower() != wanted:
+        if not m:
             continue
+        item_region = m.group(3).strip()
+        if item_region not in regions_seen:
+            regions_seen.append(item_region)
+        if item_region.lower() != wanted:
+            continue
+        matched = True
         colour, hazard = m.group(1).lower(), m.group(2)
         if not _HAZARD_RE.search(_normalise_hazard(hazard)):
             continue   # fog, heat, etc. carry no power-cut risk
@@ -528,9 +569,28 @@ def check_met_office_level(region, now_utc=None, xml_bytes=None):
         else:
             reasons.append(f"Met Office {colour.upper()} {hazard}: {title}")
 
+    if items and not regions_seen:
+        # Items are there and not one title reads as "<colour> warning of <hazard>
+        # affecting <region>": the wording has changed, so nothing is known.
+        return None, (f"Met Office: none of the {len(items)} warning titles in the feed "
+                      f"could be read, so nothing is known for {region}")
+    if items and not matched and wanted not in MET_OFFICE_REGIONS:
+        seen = _join_and(sorted(regions_seen)[:6])
+        return None, (f"Met Office: no warning in the feed names the region '{region}', "
+                      f"and it is not a region name the Met Office is known to use. "
+                      f"The feed names {seen}. Check the Met Office region in Configure")
+
     if highest == "none":
         base = f"Met Office: no active wind/storm warnings for {region}"
         if pending:
             base += " | " + " | ".join(pending[:2])
         return "none", base
     return highest, StormReason(" | ".join(reasons[:3]), warnings)
+
+
+def _join_and(names):
+    """'a', 'a and b', 'a, b and c'."""
+    names = [str(n) for n in names]
+    if len(names) <= 1:
+        return "".join(names)
+    return ", ".join(names[:-1]) + " and " + names[-1]

@@ -6,7 +6,10 @@
 #              credits in, a verdict and the plain-English words out.
 # Author:      CliveS & Claude Opus 5.5
 # Date:        02-10-2026
-# Version:     1.5 (06-12-2026, Claude Fable 5.2: a credit named only as a Saving Session counts
+# Version:     1.6 (06-12-2026, Claude Fable 5.2: such a credit that fits nothing a fortnight after
+#              it was posted is left for good and named once; until then, and after, it is listed
+#              with the other credits since the hour, where it had been in neither list)
+#              1.5 (06-12-2026, Claude Fable 5.2: a credit named only as a Saving Session counts
 #              when its sum fits an hour or a day owed, never as a part payment of the oldest claim)
 #              1.4 (10-11-2026, Claude Fable 5.2: the notes say "free hour" for a day with one hour)
 #              1.3 (02-11-2026: settled hours stay settled, credits match their own hour, ledger version 3)
@@ -41,7 +44,10 @@
 #   matches within 5p, else to the oldest claim with a known sum outstanding. A credit
 #   is never counted twice, and one with no such claim waits for the next run rather
 #   than landing on a MEASURING claim. A credit that only a Saving Session name
-#   lets in stops at the second step: it is never a part payment (1.5).
+#   lets in stops at the second step: it is never a part payment (1.5). One that
+#   still fits nothing SESSION_CREDIT_WAIT_DAYS after it was posted is left for
+#   good and named once (1.6); until then, and after, it is listed with the other
+#   credits since the hour.
 # * An hour whose claim has been dropped is remembered in settled_hours until it is
 #   past the look-back, so a settled Sunday cannot come back as unpaid.
 # * A claim still MEASURING 30 days after its last hour (CLAIM_LOOKBACK_DAYS — the
@@ -64,6 +70,12 @@ LATE_AFTER_DAYS       = 14
 KEEP_PAID_DAYS        = 14
 KEEP_NOTHING_DUE_DAYS = 7
 CLAIM_LOOKBACK_DAYS   = 30
+# How long a credit named only as a Saving Session is offered to the record before
+# it is left for good. A free hour's meter reading settles in a day or two, and a
+# credit that has paid nothing a fortnight after it was posted is not going to:
+# the same fortnight after which an unpaid free hour is called late.
+SESSION_CREDIT_WAIT_DAYS = 14
+LEFT_KEYS_KEPT           = 100       # Octopus is asked for its newest 40 transactions
 NOTHING_DUE_P         = 1          # under a penny owed is nothing owed
 
 # A credit Octopus calls one of these is a free-electricity payment.
@@ -312,14 +324,42 @@ def _named_only_as_a_saving_session(credit):
             or any(t in title for t in _SESSION_TITLES))
 
 
-def assign_credits(ledger, credits):
+def _waited_too_long(credit, now):
+    """True when the credit was posted more than SESSION_CREDIT_WAIT_DAYS ago.
+
+    False when there is no date to judge by: an unknown age is not an old one.
+    """
+    if now is None:
+        return False
+    try:
+        posted = datetime.strptime(str(credit.get("posted")), "%Y-%m-%d").date()
+    except ValueError:
+        return False
+    return (now.date() - posted).days > SESSION_CREDIT_WAIT_DAYS
+
+
+def _leave(ledger, credit, left):
+    """Remember that this credit is not to be offered again, and hand it back once."""
+    keys = ledger.setdefault("left_credit_keys", [])
+    keys.append(credit_key(credit))
+    del keys[:-LEFT_KEYS_KEPT]
+    if left is not None:
+        left.append(credit)
+
+
+def assign_credits(ledger, credits, now=None, left=None):
     """Attach new free-electricity credits to the oldest open claim they can pay.
 
     credits: [{"id", "posted": "YYYY-MM-DD", "amount_p": int, "title", "reason",
                "reversed": bool}]
+    now:  when given, a credit named only as a Saving Session that still fits
+          nothing SESSION_CREDIT_WAIT_DAYS after it was posted is left for good.
+    left: when given, a list that receives each credit left on THIS call, so the
+          caller can say so once. The ledger remembers them (left_credit_keys).
     Returns the credits that were assigned on this call.
     """
     seen = Counter(ledger.setdefault("assigned_credit_keys", []))
+    given_up = set(ledger.get("left_credit_keys") or [])
     fresh = []
     for c in sorted((c for c in credits if is_free_hour_credit(c)
                      and _num(c.get("amount_p")) is not None),
@@ -331,6 +371,9 @@ def assign_credits(ledger, credits):
             fresh.append(c)
     assigned = []
     for c in fresh:
+        if credit_key(c) in given_up:
+            continue                           # left for good on an earlier run
+        session_only = _named_only_as_a_saving_session(c)
         amount = int(round(_num(c["amount_p"])))
         found = _hour_paid_by(ledger, amount, str(c.get("posted")))
         if found is not None:
@@ -356,16 +399,23 @@ def assign_credits(ledger, credits):
             if paid >= exp - MATCH_TOLERANCE_P:
                 continue                       # already paid in full
             candidates.append((claim, exp - paid))
-        if not candidates:
-            continue
         exact = [cl for cl, owed in candidates if abs(owed - amount) <= MATCH_TOLERANCE_P]
-        if not exact and _named_only_as_a_saving_session(c):
+        if not exact and session_only:
             # review 06-12-2026: "the oldest claim with money outstanding" takes a
             # credit of any size. That is right for a part payment under a
             # free-electricity name, and wrong for a credit that may be a Saving
             # Session's own reward: it would mark a free hour part paid with money
             # that was never for it. Left unassigned; it is still listed with the
             # other credits posted since the hour, where a person can see it.
+            # It is offered again on each run while a meter reading may still
+            # settle and make a sum fit, and no longer than that (1.6): it came
+            # back on every run for as long as Octopus listed it, and a sum that
+            # happened to fit months later would have taken it.
+            if _waited_too_long(c, now) and credit_key(c) not in given_up:
+                _leave(ledger, c, left)
+                given_up.add(credit_key(c))
+            continue
+        if not candidates:
             continue
         claim = exact[0] if exact else candidates[0][0]
         _attach(ledger, claim, c, amount, None)
@@ -542,6 +592,17 @@ def _windows(claim):
     return out
 
 
+def _session_credit_not_counted(ledger, credit):
+    """True for a credit named only as a Saving Session that no claim has taken.
+
+    It passes is_free_hour_credit, so it was in neither list on the page: not with
+    a claim's own credits, because it was not counted, and not with the others,
+    because those were everything that is NOT a free-hour credit.
+    """
+    return (_named_only_as_a_saving_session(credit)
+            and credit_key(credit) not in (ledger.get("assigned_credit_keys") or []))
+
+
 def for_display(ledger, now, other_credits=()):
     """What the dashboard shows: one row per Sunday, newest first."""
     rows = []
@@ -551,7 +612,8 @@ def for_display(ledger, now, other_credits=()):
         starts = sorted(_parse(h["start"]) for h in claim["hours"].values())
         ends   = sorted(_parse(h["end"]) for h in claim["hours"].values())
         others = [c for c in other_credits
-                  if str(c.get("posted")) >= day and not is_free_hour_credit(c)
+                  if str(c.get("posted")) >= day
+                  and (not is_free_hour_credit(c) or _session_credit_not_counted(ledger, c))
                   and not c.get("reversed")
                   and not any(r in str(c.get("reason") or "").upper() for r in _NOT_REASONS)]
         rows.append({

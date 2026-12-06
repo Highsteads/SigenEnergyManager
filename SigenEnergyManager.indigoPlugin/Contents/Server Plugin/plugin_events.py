@@ -939,9 +939,20 @@ class OctopusEventsMixin:
             for hid, kwh in readings.items():
                 _fh_credits.set_meter_kwh(ledger, hid, kwh)
             if credits is not None:
-                for c in _fh_credits.assign_credits(ledger, credits):
+                left = []
+                for c in _fh_credits.assign_credits(ledger, credits, now=now, left=left):
                     log(f"[FreeHour] Octopus credit of {_fh_credits.money(c['amount_p'])} "
                         f"on {c['posted']} ('{c.get('title')}') matched to a free hour")
+                # Said once: the ledger remembers which credits it has left, and
+                # it is saved a few lines down whatever else happens.
+                for c in left:
+                    log(f"[FreeHour] Octopus credit of {_fh_credits.money(c['amount_p'])} "
+                        f"on {_fh_credits.day_words(str(c.get('posted')))} "
+                        f"('{c.get('title')}') is named as a Saving Session and its sum "
+                        f"fits no free hour and no free day that is owed. It has waited "
+                        f"more than {_fh_credits.SESSION_CREDIT_WAIT_DAYS} days, so it is "
+                        f"left out of the free-hour record for good and will not be tried "
+                        f"again. It is still listed with the other credits.")
                 self.store["account_credits"] = credits
             # Held, not dropped, in quiet hours: notifications() marks what it
             # returns as sent, so it is only asked once a message can go out.

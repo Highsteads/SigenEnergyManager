@@ -8,7 +8,7 @@
 #              ran between two moments: cost = change in pounds / change in kWh.
 # Author:      CliveS & Claude Opus 5.5
 # Date:        28-11-2026
-# Version:     1.0
+# Version:     1.1
 #
 # Why: Appliance Monitor priced every washing machine cycle at the grid import
 # rate in force when the cycle ended (25.6p), although the house ran on battery
@@ -22,16 +22,33 @@
 #   house cost. Solar covers the rest of the house, at no cost.
 # The battery is a pool: a charge from the grid adds its cost at the rate in
 # force, a charge from solar adds energy at no cost, and a discharge takes
-# energy at the pool's average price. After each step the pool's energy is set
-# to what the battery's state of charge says (keeping the average price), so
-# drift in the power readings never builds up, and the energy lost in charging
-# is carried in the price of what is left.
+# energy at the pool's average price. After each step the pool's ENERGY is set
+# to what the battery's state of charge says, so drift in the power readings
+# never builds up. What happens to the pool's COST at that point depends on how
+# far the two disagree (review 06-12-2026, finding 64):
+#   - by a little (LOSS_STEP_MAX_KWH or less): the cost is kept. Energy the
+#     battery took in or gave out that never showed in its state of charge is
+#     a loss, and the money paid for it stays in the pool, so it raises the
+#     price of what is left. Version 1.0 scaled the cost down with the energy,
+#     which kept the price and dropped the cost of every loss, so battery
+#     energy came out about a round trip's loss too cheap. A reading that only
+#     moves in coarse steps is handled the same way and settles to the same
+#     price: the cost is counted continuously and only the energy steps.
+#   - by more than that, or after a gap in the readings: the price is kept and
+#     the cost follows the energy, as before. That much in one step is a jump
+#     in the reading or energy that moved unseen, not a loss, and its price is
+#     not known; the pool's own average is the best guess.
+# Not covered: energy lost between the meter and the battery during a grid
+# charge. Only the battery's own charge is priced into the pool, because the
+# readings give no separate figure for the conversion loss.
 #
 # Pure: no indigo, no I/O. plugin.py feeds it readings and saves its state.
 
-MAX_STEP_S      = 300.0   # a longer gap between readings is not integrated
-MIN_POOL_KWH    = 0.05    # below this the pool has no meaningful average price
-STATE_VERSION   = 1
+MAX_STEP_S        = 300.0   # a longer gap between readings is not integrated
+MIN_POOL_KWH      = 0.05    # below this the pool has no meaningful average price
+LOSS_STEP_MAX_KWH = 0.5     # the most one step's disagreement with the state of
+                            # charge may be and still be treated as a loss
+STATE_VERSION     = 1
 
 
 def _num(value, default=None):
@@ -126,9 +143,13 @@ class HouseCostLedger:
 
         prev, self.last_ts = self.last_ts, now
         if prev is None or rate is None:
+            self._follow_soc_at_the_same_price(target_kwh)
             return False
         dt = now - prev
         if dt <= 0 or dt > MAX_STEP_S:
+            # Whatever moved while nobody was reading is taken at the pool's
+            # own price: it was not seen, so it cannot be called a loss.
+            self._follow_soc_at_the_same_price(target_kwh)
             return False
 
         h       = dt / 3600.0 / 1000.0            # kWh per watt over this step
@@ -159,6 +180,25 @@ class HouseCostLedger:
                     # Empty, or as good as: what is left of it carries the price
                     # of whatever charged it last, or the rate in force.
                     price = (grid_to_batt * rate / charge) if charge > 0 else rate
-                self.pool_kwh    = target_kwh
-                self.pool_cost_p = target_kwh * price
+                    self.pool_kwh    = target_kwh
+                    self.pool_cost_p = target_kwh * price
+                elif (target_kwh >= MIN_POOL_KWH
+                        and abs(target_kwh - self.pool_kwh) <= LOSS_STEP_MAX_KWH):
+                    # A small disagreement is a loss (or a coarse reading
+                    # catching up): the energy follows the state of charge and
+                    # the money stays, so the loss is carried in the price.
+                    self.pool_kwh = target_kwh
+                else:
+                    self.pool_kwh    = target_kwh
+                    self.pool_cost_p = target_kwh * price
         return True
+
+    def _follow_soc_at_the_same_price(self, target_kwh):
+        """Set the pool's energy to the state of charge, keeping its price."""
+        if target_kwh is None or self.pool_kwh is None:
+            return
+        price = self.battery_price_p()
+        if price is None:
+            return               # nothing to keep; the next full step prices it
+        self.pool_kwh    = target_kwh
+        self.pool_cost_p = target_kwh * price

@@ -299,6 +299,11 @@ class TestPublishedRate(unittest.TestCase):
             "product_code": "FLUX-IMPORT-23-02-14",
             "tariff_code": "E-1R-FLUX-IMPORT-23-02-14-F"})
         api._fetch_rate_schedule = MagicMock(return_value=slots)
+        # Review 06-12-2026 (finding 60): a past moment is priced on the agreement
+        # in force then, read from the account, so the fixture has to hold one.
+        api.get_account_agreements = MagicMock(return_value={"import_agreements": [
+            {"tariff_code": "E-1R-FLUX-IMPORT-23-02-14-F",
+             "valid_from": "2026-09-16T23:00:00Z", "valid_to": None}]})
         return api
 
     def test_the_slot_covering_the_moment_wins(self):
@@ -317,6 +322,7 @@ class TestPublishedRate(unittest.TestCase):
     def test_no_tariff_means_no_price(self):
         api = self._api([])
         api.get_current_tariff.return_value = None
+        api.get_account_agreements.return_value = {}      # nor any agreement on the account
         self.assertIsNone(api.get_import_rate_at(datetime(2026, 10, 4, 10, tzinfo=UTC)))
 
 

@@ -116,10 +116,14 @@ class AccountingMixin:
               "rows": [
                 {"date", "sigen_kwh", "octopus_kwh", "diff_kwh",
                  "diff_pct", "status", "slots"}, ...
+                status: ok, drift, unsettled, fetch_error, no_sigen_record or
+                partial (the day's export was first read after midnight, so
+                the plugin's figure is short; left out of every sum)
               ],
               "summary": {
                 "days_compared":  int,
                 "days_unsettled": int,
+                "days_partial":   int,   # the plugin's figure covers part of the day
                 "avg_diff_pct":   float | None,
                 "worst": {"date", "diff_pct"} | None,
                 "all_within_tolerance": bool,
@@ -147,6 +151,7 @@ class AccountingMixin:
             "summary":       {
                 "days_compared":  0,
                 "days_unsettled": 0,
+                "days_partial":   0,
                 "avg_diff_pct":   None,
                 "worst":          None,
                 "all_within_tolerance": True,
@@ -195,11 +200,20 @@ class AccountingMixin:
 
             sigen_rec = history_by_date.get(date_str)
             sigen_kwh = None
-            if sigen_rec is not None:
+            part_day  = False
+            if isinstance(sigen_rec, dict):
                 try:
-                    sigen_kwh = float(sigen_rec.get("grid_export_kwh", 0.0))
+                    # A record with no export figure has none: it is not 0 kWh.
+                    sigen_kwh = float(sigen_rec.get("grid_export_kwh"))
                 except (TypeError, ValueError):
                     sigen_kwh = None
+                # The export counter has no second counter to recover a missed
+                # midnight from, so a day it was first read late ("late"), or
+                # never ("absent"), holds only part of the day's export. That
+                # is not a figure to hold against Octopus's whole day.
+                sources  = sigen_rec.get("energy_sources")
+                part_day = (isinstance(sources, dict)
+                            and sources.get("gridExport") in ("late", "absent"))
 
             try:
                 octo = self.octopus.get_export_kwh_for_date(
@@ -227,7 +241,9 @@ class AccountingMixin:
                     row["status"] = "unsettled"
                 else:
                     row["octopus_kwh"] = round(float(octo["kwh"]), 2)
-                    if sigen_kwh is not None:
+                    if part_day:
+                        row["status"] = "partial"      # shown, never compared
+                    elif sigen_kwh is not None:
                         diff = sigen_kwh - row["octopus_kwh"]
                         row["diff_kwh"] = round(diff, 2)
                         # Use the LARGER of the two as the denominator —
@@ -259,6 +275,8 @@ class AccountingMixin:
         unsettled   = [r for r in result["rows"] if r["status"] == "unsettled"]
         result["summary"]["days_compared"]  = len(compared)
         result["summary"]["days_unsettled"] = len(unsettled)
+        result["summary"]["days_partial"]   = sum(
+            1 for r in result["rows"] if r["status"] == "partial")
         if diffs_for_avg:
             result["summary"]["avg_diff_pct"] = round(
                 sum(diffs_for_avg) / len(diffs_for_avg), 2
@@ -308,6 +326,13 @@ class AccountingMixin:
             if s["avg_diff_pct"] is not None else "n/a"
         )
         flag = "" if s["all_within_tolerance"] else "  [DRIFT >5%]"
+        left_out = int(s.get("days_partial") or 0)
+        if left_out == 1:
+            flag += ("  One day was left out: the plugin's export figure for it "
+                     "covers only part of the day.")
+        elif left_out > 1:
+            flag += (f"  {left_out} days were left out: the plugin's export figures "
+                     f"for them cover only part of each day.")
         log(
             f"[ExportSync] {s['days_compared']}d avg diff {avg_str}"
             f"{worst_str}{flag}"
@@ -382,6 +407,25 @@ class AccountingMixin:
     def _energy_words(self, keys):
         """The daily-energy keys as a person says them: solar, the house and grid import."""
         return _join_and([self.ENERGY_KEY_WORDS.get(k, f'"{k}"') for k in keys])
+
+    @staticmethod
+    def _implausible_latch(value, as_json=False):
+        """The "said once" record for an implausible daily figure, in one shape.
+
+        In the store it is (day, (key, ...)) or None, and the check compares it
+        to exactly that. JSON has no tuple, so a saved one comes back as
+        [day, [key, ...]], which never equals the tuple: read back as it stood
+        the line would be said again after every restart. `as_json` gives the
+        form to save. Anything that is not a day and a run of names is None.
+        """
+        if not isinstance(value, (list, tuple)) or len(value) != 2:
+            return None
+        day, keys = value
+        if not isinstance(day, str) or not isinstance(keys, (list, tuple)) or not keys:
+            return None
+        if not all(isinstance(k, str) for k in keys):
+            return None
+        return [day, list(keys)] if as_json else (day, tuple(keys))
 
     def _project_daily_energy(self, data=None):
         """Write DailyEnergy's figures into the legacy store keys (read-only projection)."""
@@ -894,12 +938,15 @@ class AccountingMixin:
     def _forecast_kwh_for(self, date_str):
         """The raw PV forecast total for one local day (5.142.0).
 
-        The live forecast when it is for that day, else the last one seen for it
-        (see _refresh_forecast), else the live figure as before.
+        The live forecast when it is for that day and whole, else the last whole
+        one seen for it (see _refresh_forecast), else the live figure as before.
+        A live forecast built from only some of the arrays is passed over for
+        the kept one; _forecast_for_day_is_partial says when it had to be used.
         """
         fc = self.latest_forecast_data or {}
         try:
-            if str(fc.get("forecastDate") or "") == date_str:
+            if (str(fc.get("forecastDate") or "") == date_str
+                    and self._forecast_is_whole(fc)):
                 return float(fc.get("todayKwh", 0.0) or 0.0)
             kept = (self.store.get("forecast_kwh_by_date") or {}).get(date_str)
             if kept is not None:
@@ -907,6 +954,15 @@ class AccountingMixin:
             return float(fc.get("todayKwh", 0.0) or 0.0)
         except (TypeError, ValueError):
             return 0.0
+
+    def _forecast_for_day_is_partial(self, date_str):
+        """True when the only forecast held for the day came from some of the
+        arrays, so the figure _forecast_kwh_for gives is known to be low."""
+        fc = self.latest_forecast_data or {}
+        if (self.store.get("forecast_kwh_by_date") or {}).get(date_str) is not None:
+            return False
+        return (str(fc.get("forecastDate") or "") == date_str
+                and not self._forecast_is_whole(fc))
 
     def _write_daily_history(self, date_str, prefetched=None):
         """Append today's totals to the all-time daily history.
@@ -987,6 +1043,9 @@ class AccountingMixin:
             "month":                date_str[:7],
             "pv_kwh":               round(totals["pv"], 2),
             "pv_forecast_kwh":      round(self._forecast_kwh_for(date_str), 2),
+            # True when no whole forecast was had all day, so the figure above
+            # is the total of only some of the arrays and reads low.
+            "pv_forecast_partial":  self._forecast_for_day_is_partial(date_str),
             "grid_import_kwh":      round(totals["gridImport"], 2),
             "grid_export_kwh":      round(totals["gridExport"], 2),
             "home_kwh":             round(totals["home"], 2),
@@ -1019,6 +1078,10 @@ class AccountingMixin:
             "import_events": 1 if self.store.get("had_import_today", False) else 0,
             "export_events": self.store.get("export_count_today", 0),
             "vpp_event":  self.store.get("had_vpp_today", False),
+            # True when the house read as empty at any time in the day, so the
+            # day is left out when ordinary days are measured (review 06-12-2026).
+            "away":       bool(self.store.get("away_seen_today")
+                               or self.store.get("away_active")),
             "solar_overflow_shadow": {
                 "enabled": bool(self.pluginPrefs.get("solarOverflowShadowEnabled", True)),
                 # v5.106.0: READ, never literals. These were hardcoded 90.0/95.0 and
@@ -1144,6 +1207,8 @@ class AccountingMixin:
         self.store["had_import_today"]   = False
         self.store["export_count_today"] = 0
         self.store["had_vpp_today"]      = False
+        # The new day starts as the house stands now: still empty, still away.
+        self.store["away_seen_today"]    = bool(self.store.get("away_active"))
         self.store["shadow_95_export_foregone_kwh"] = 0.0
         self.store["shadow_95_samples"]             = 0
         self.store["shadow_skip_reason"]            = ""
@@ -1661,13 +1726,7 @@ class AccountingMixin:
         """
         rates   = self.latest_rates_data or {}
         tracker = rates.get("tracker", {})
-        export_rate_p = DEFAULT_EXPORT_RATE_P
-        try:
-            rates_export = float(rates.get("export_rate_p", 0.0))
-            if rates_export > 0:
-                export_rate_p = rates_export
-        except (TypeError, ValueError):
-            pass
+        export_rate_p = self._export_rate_live_p()
         import_rate_p = None
         try:
             r = float(tracker.get("today_p") or 0.0)
@@ -1933,6 +1992,7 @@ class AccountingMixin:
             # Daily event flags must survive a same-day restart after dispatch.
             "had_vpp_today":             bool(self.store.get("had_vpp_today", False)),
             "had_import_today":          bool(self.store.get("had_import_today", False)),
+            "away_seen_today":           bool(self.store.get("away_seen_today", False)),
             # Review 02-10-2026: the export count was lost on a same-day restart,
             # so the day's export_events under-reported.
             "export_count_today":        int(self.store.get("export_count_today", 0) or 0),
@@ -1944,6 +2004,11 @@ class AccountingMixin:
             "energy_balance_kwh":          self.store.get("energy_balance_kwh", 0.0),
             "energy_day_partial":          bool(self.store.get("energy_day_partial", False)),
             "energy_reconcile_warned":     self.store.get("energy_reconcile_warned", ""),
+            # Review 06-12-2026: the "more than a day can hold" line is said once
+            # per day and set of figures. It was not saved, so every restart on
+            # such a day said it again. JSON has no tuple: see _implausible_latch.
+            "energy_implausible_logged":   self._implausible_latch(
+                self.store.get("energy_implausible_logged"), as_json=True),
             "energy_yesterday_projection": self.store.get("energy_yesterday_projection"),
             # v5.90.0: the intraday tracking accumulators (the morning survives a restart)
             "pv_track_date":               self.store.get("pv_track_date", ""),
@@ -2036,6 +2101,10 @@ class AccountingMixin:
                 list(self.store.get("vpp_settled_unpaid_seen") or [])[-200:],
             "vpp_email_refusal_seen":
                 list(self.store.get("vpp_email_refusal_seen") or [])[-200:],
+            # Review 06-12-2026 (finding 50): the Axle site this ledger has been
+            # read for. Kept across restarts, or the first sign-in link found
+            # after a restart, whoever's it was, would become the account.
+            "axle_site_id":              str(self.store.get("axle_site_id") or ""),
             # Happy Hour: the anchor is the ONLY way the free-kWh figure survives a
             # restart mid-window without double-counting, so it is persisted on entry.
             "happy_hour_import_active":  bool(self.store.get("happy_hour_import_active")),
@@ -2152,6 +2221,8 @@ class AccountingMixin:
                        "vpp_email_refusal_seen"):
                 if data.get(_k):
                     self.store[_k] = {str(x) for x in list(data[_k])[-200:]}
+            if _axle_account.valid_site_id(data.get("axle_site_id")):
+                self.store["axle_site_id"] = data["axle_site_id"]
             # Restore a Happy Hour that was mid-window when we stopped. The overrun
             # backstop then ends it on the first tick if the window has since closed.
             if data.get("happy_hour_import_active"):
@@ -2288,7 +2359,7 @@ class AccountingMixin:
             if saved_day in (today, yesterday) and saved_day:
                 restore_day = saved_day
                 # Same day (or the day just ended) — restore accumulators and lifetime anchors
-                for event_flag in ("had_vpp_today", "had_import_today"):
+                for event_flag in ("had_vpp_today", "had_import_today", "away_seen_today"):
                     self.store[event_flag] = bool(data.get(event_flag, False))
                 try:
                     self.store["export_count_today"] = int(data.get("export_count_today", 0) or 0)
@@ -2315,6 +2386,8 @@ class AccountingMixin:
                             "pv_track_clipped_min", "pv_track_last_hour"):
                     if _ek in data:
                         self.store[_ek] = data[_ek]
+                self.store["energy_implausible_logged"] = self._implausible_latch(
+                    data.get("energy_implausible_logged"))
                 # v5.89.0 upgrade path: a pre-5.89 file has no daily_energy block, but
                 # its lifetime anchors ARE today's midnight boundary for three keys.
                 # The other three recover from the inverter's own daily counters on

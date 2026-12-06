@@ -5,9 +5,16 @@
 #              already post through the door in their own emails. No login, no
 #              stored credential, and two layers so the fragile one cannot fail
 #              quietly.
-# Author:      CliveS & Claude Opus 5; 1.1 Claude Opus 5.5
-# Date:        12-09-2026; 1.1 01-11-2026
-# Version:     1.1 (01-11-2026: a network error's text has its query string removed
+# Author:      CliveS & Claude Opus 5; 1.1 Claude Opus 5.5; 1.2 Claude Fable 5.2
+# Date:        12-09-2026; 1.1 01-11-2026; 1.2 06-12-2026
+# Version:     1.2 (06-12-2026, deep review: a token is taken only from a mail whose
+#              From address is at axle.energy; an `exp` that is not a plain finite
+#              number, or is more than eight days ahead, is skipped where it used
+#              to raise out of the walk; the site id must look like an id and is
+#              escaped in both URLs; a held site id is preferred to any other; the
+#              single-fetch decoder is bounded in depth and size, and fetch_account
+#              turns every decode failure into a note.)
+#              1.1 (01-11-2026: a network error's text has its query string removed
 #              before it becomes a note, so the ?token= sign-in link can never reach
 #              the log. The 120-character cut happened to hide it; this does not
 #              depend on that.)
@@ -57,11 +64,15 @@ import email.policy
 import email.utils
 import glob
 import json
+import math
 import os
 import re
 import time
+import urllib.parse
 
 from datetime import datetime, timedelta, timezone
+
+from axle_email import _from_axle
 
 
 API_HOST     = "https://api.axle.energy"
@@ -80,7 +91,21 @@ MAIL_ROOT_GLOB = "~/Library/Mail/V*"
 TOKEN_LOOKBACK_DAYS = 14
 
 _PREFILTER   = b"axle.energy"
+_PREFILTER_BYTES = 16384         # as axle_email: long header blocks pass 4 KB
 _RE_TOKEN    = re.compile(r"token=([A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+)")
+
+# A real token lives seven days, so one that claims to expire more than eight days
+# from now was not minted by Axle for this purpose. The bound matters because the
+# claims are read WITHOUT the signature: the token with the latest expiry wins, so
+# a made-up one dated years ahead would win every time and every read would then
+# fail with a 401 while a good token sat unused beside it.
+TOKEN_MAX_LIFE_DAYS = 8
+
+# What a site id may look like. It goes into a URL path and a query string, and it
+# comes out of a mailbox. The only real one seen is a short id of letters, digits
+# and hyphens; the exact shape Axle use is not written down anywhere, so anything
+# else is skipped, never fitted in.
+_RE_SITE_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 HTTP_TIMEOUT = 20
 
@@ -91,6 +116,12 @@ HTTP_TIMEOUT = 20
 MAX_ROW_PENCE      = 100000      # GBP 1000
 MAX_TRANSACTIONS   = 2000
 BALANCE_TOLERANCE  = 0           # pence; the rows must sum EXACTLY to the total
+
+# Bounds on the single-fetch decoder (see decode_single_fetch). 2000 transactions
+# of about ten fields each, the most validate_account_payload accepts, is about
+# 45,000 values, so the cap is several times anything that could be believed.
+DECODE_MAX_DEPTH   = 100
+DECODE_MAX_NODES   = 250000
 
 
 # ======================================================================
@@ -114,6 +145,32 @@ def _decode_jwt_claims(token):
     return claims if isinstance(claims, dict) else None
 
 
+def valid_site_id(site_id):
+    """True when `site_id` is a short plain id that is safe to put in a URL."""
+    return isinstance(site_id, str) and bool(_RE_SITE_ID.match(site_id))
+
+
+def _expiry(exp, now_ts):
+    """The `exp` claim as an aware datetime, or None when it cannot be believed.
+
+    Never raises (review 06-12-2026). The claim comes from a mailbox: json.loads
+    accepts NaN and Infinity, and 1e20 or a date past year 9999 makes
+    datetime.fromtimestamp raise, which used to end the whole walk so that a
+    good token in a later file was never reached. A bool is not a time. An
+    expiry more than TOKEN_MAX_LIFE_DAYS ahead is refused (see that constant).
+    """
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+        return None
+    if not math.isfinite(exp):
+        return None
+    if exp > now_ts + TOKEN_MAX_LIFE_DAYS * 86400:
+        return None
+    try:
+        return datetime.fromtimestamp(exp, timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 def iter_mail_tokens(root_glob=MAIL_ROOT_GLOB, since_days=TOKEN_LOOKBACK_DAYS, now=None):
     """Yield (token, expires_at, site_id) for every Axle account token in the
     local Mail store, newest file first is NOT guaranteed - the caller sorts.
@@ -122,7 +179,8 @@ def iter_mail_tokens(root_glob=MAIL_ROOT_GLOB, since_days=TOKEN_LOOKBACK_DAYS, n
     change is skipped, exactly as the settlement-mail walk does: a mail scan
     must not be able to take the plugin down with it.
     """
-    cutoff = (now if now is not None else time.time()) - since_days * 86400
+    now_ts = now if now is not None else time.time()
+    cutoff = now_ts - since_days * 86400
     for root in sorted(glob.glob(os.path.expanduser(root_glob))):
         for dirpath, _dirnames, filenames in os.walk(root):
             for name in filenames:
@@ -133,8 +191,8 @@ def iter_mail_tokens(root_glob=MAIL_ROOT_GLOB, since_days=TOKEN_LOOKBACK_DAYS, n
                     if os.path.getmtime(path) < cutoff:
                         continue
                     with open(path, "rb") as fh:
-                        head = fh.read(4096)
-                        if _PREFILTER not in head:
+                        head = fh.read(_PREFILTER_BYTES)
+                        if _PREFILTER not in head.lower():
                             continue
                         raw = head + fh.read()
                 except (OSError, ValueError):
@@ -142,6 +200,16 @@ def iter_mail_tokens(root_glob=MAIL_ROOT_GLOB, since_days=TOKEN_LOOKBACK_DAYS, n
                 try:
                     nl  = raw.index(b"\n")
                     msg = email.message_from_bytes(raw[nl + 1:], policy=email.policy.default)
+                except Exception:
+                    continue
+                # Review 06-12-2026: only a mail FROM Axle may supply a token. The
+                # byte prefilter above passes any message that merely mentions
+                # axle.energy, and the token chosen decides which account is read.
+                # A From line can be forged; this stops the easy cases, and the
+                # expiry bound and the held site id (newest_live_token) do the rest.
+                try:
+                    if not _from_axle(msg.get("From")):
+                        continue
                 except Exception:
                     continue
                 body = ""
@@ -159,15 +227,19 @@ def iter_mail_tokens(root_glob=MAIL_ROOT_GLOB, since_days=TOKEN_LOOKBACK_DAYS, n
                     claims = _decode_jwt_claims(token)
                     if not claims:
                         continue
-                    exp = claims.get("exp")
-                    sid = claims.get("internal_site_id")
-                    if not isinstance(exp, (int, float)) or not sid:
+                    expires = _expiry(claims.get("exp"), now_ts)
+                    sid     = claims.get("internal_site_id")
+                    if expires is None or isinstance(sid, bool) \
+                            or not isinstance(sid, (str, int)):
                         continue
-                    yield (token, datetime.fromtimestamp(exp, timezone.utc), str(sid))
+                    sid = str(sid)
+                    if not valid_site_id(sid):
+                        continue
+                    yield (token, expires, sid)
 
 
 def newest_live_token(root_glob=MAIL_ROOT_GLOB, since_days=TOKEN_LOOKBACK_DAYS,
-                      now=None, iterator=None):
+                      now=None, iterator=None, site_id=None):
     """The account token with the latest expiry that has not expired yet.
 
     Returns (token, expires_at, site_id), or None when nothing usable is on
@@ -176,15 +248,28 @@ def newest_live_token(root_glob=MAIL_ROOT_GLOB, since_days=TOKEN_LOOKBACK_DAYS,
     A token that expires within a minute is treated as dead: the request it
     would be used for has to complete, and starting one that is certain to 401
     tells us nothing except that we were slow.
+
+    `site_id` (review 06-12-2026): the site this ledger has already been read
+    for. When given, only a token for that site is returned. Without it, a token
+    for somebody else's site with a later expiry would win, and that account's
+    events and balance would be merged into this ledger. A token that claims to
+    live longer than TOKEN_MAX_LIFE_DAYS, or whose site id is not a plain id, is
+    never chosen, whichever way it arrived.
     """
     when = datetime.fromtimestamp(now, timezone.utc) if now is not None else datetime.now(timezone.utc)
     walk = iterator if iterator is not None else iter_mail_tokens(root_glob, since_days, now)
     best = None
-    for token, expires, site_id in walk:
+    for token, expires, token_site in walk:
         if expires <= when + timedelta(minutes=1):
             continue
+        if expires > when + timedelta(days=TOKEN_MAX_LIFE_DAYS):
+            continue
+        if not valid_site_id(token_site):
+            continue
+        if site_id and token_site != site_id:
+            continue
         if best is None or expires > best[1]:
-            best = (token, expires, site_id)
+            best = (token, expires, token_site)
     return best
 
 
@@ -222,7 +307,10 @@ def fetch_events(site_id, token, timeout=HTTP_TIMEOUT, getter=None):
     Only the keys the ledger understands are carried through. Axle also return
     image and map URLs; those are of no use here and would bloat the file.
     """
-    url = f"{API_HOST}/vpp/site/{site_id}/events"
+    if not valid_site_id(site_id):
+        return {"events": None,
+                "note": "the site id in the sign-in link is not a plain id, so it was not used"}
+    url = f"{API_HOST}/vpp/site/{urllib.parse.quote(site_id, safe='')}/events"
     status, text = _http_get(url, token, timeout, getter)
     if status != 200:
         detail = (text or "")[:120].replace("\n", " ")
@@ -274,23 +362,41 @@ def decode_single_fetch(text):
 
     Raises ValueError on anything it cannot walk; the caller turns that into a
     note. Cycles resolve to None rather than recursing for ever.
+
+    BOUNDED (review 06-12-2026). The walk used to be unlimited in depth and in
+    output. A chain nested past Python's recursion limit raised RecursionError,
+    which is not a ValueError, so it escaped the caller's note. A table in which
+    each entry points twice at the next grows as 2 to the n and would have held
+    the plugin's only thread, the one that also runs the battery, for as long as
+    it took. Now the nesting may not pass DECODE_MAX_DEPTH and the walk may not
+    visit more than DECODE_MAX_NODES values; past either it is a ValueError, like
+    any other payload this cannot read. The real payload nests about six deep
+    and holds a few hundred values.
     """
     try:
         arr = json.loads(text)
+    except RecursionError:
+        raise ValueError("the JSON is nested too deeply to read")
     except Exception as exc:
         raise ValueError(f"not JSON ({exc})")
     if not isinstance(arr, list) or not arr:
         raise ValueError("not a single-fetch array")
 
-    limit = len(arr)
+    limit   = len(arr)
+    visited = [0]
 
-    def resolve(ref, seen):
+    def resolve(ref, seen, depth):
         if not isinstance(ref, int) or isinstance(ref, bool):
             return ref
         if ref < 0:                      # sentinels: null/undefined/NaN/etc
             return None
         if ref >= limit or ref in seen:
             return None
+        if depth > DECODE_MAX_DEPTH:
+            raise ValueError(f"it is nested more than {DECODE_MAX_DEPTH} levels deep")
+        visited[0] += 1
+        if visited[0] > DECODE_MAX_NODES:
+            raise ValueError(f"it holds more than {DECODE_MAX_NODES} values")
         value = arr[ref]
         nxt   = seen | {ref}
         if isinstance(value, dict):
@@ -298,19 +404,20 @@ def decode_single_fetch(text):
             for key, val in value.items():
                 if key.startswith("_"):
                     try:
-                        name = resolve(int(key[1:]), nxt)
+                        index = int(key[1:])
                     except ValueError:
                         continue
+                    name = resolve(index, nxt, depth + 1)
                 else:
                     name = key
                 if isinstance(name, str):
-                    out[name] = resolve(val, nxt)
+                    out[name] = resolve(val, nxt, depth + 1)
             return out
         if isinstance(value, list):
-            return [resolve(x, nxt) for x in value]
+            return [resolve(x, nxt, depth + 1) for x in value]
         return value
 
-    return resolve(0, frozenset())
+    return resolve(0, frozenset(), 0)
 
 
 def _find_owner(obj, key, out, depth=0):
@@ -394,8 +501,12 @@ def fetch_account(site_id, token, timeout=HTTP_TIMEOUT, getter=None):
     be our arithmetic wearing their name - the one rule the whole axle side
     turns on. Nothing reads it.
     """
+    if not valid_site_id(site_id):
+        return {"payload": None,
+                "note": "the site id in the sign-in link is not a plain id, so it was not used"}
     url = (f"{ACCOUNT_HOST}/app/account/balance.data"
-           f"?token={token}&siteId={site_id}")
+           f"?token={urllib.parse.quote(str(token), safe='')}"
+           f"&siteId={urllib.parse.quote(site_id, safe='')}")
     # The account host takes the token in the query string, as the browser does;
     # the bearer header is harmless and keeps one code path.
     status, text = _http_get(url, token, timeout, getter)
@@ -406,8 +517,9 @@ def fetch_account(site_id, token, timeout=HTTP_TIMEOUT, getter=None):
 
     try:
         root = decode_single_fetch(text)
-    except ValueError as exc:
-        return {"payload": None, "note": f"the account payload could not be decoded ({exc})"}
+    except (ValueError, RecursionError, MemoryError) as exc:
+        detail = str(exc) or type(exc).__name__
+        return {"payload": None, "note": f"the account payload could not be decoded ({detail})"}
 
     owners = []
     _find_owner(root, "transactions", owners)

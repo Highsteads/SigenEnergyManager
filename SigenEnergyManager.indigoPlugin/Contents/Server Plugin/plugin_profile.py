@@ -207,7 +207,9 @@ class ProfileMixin:
                       - timedelta(days=DAY_UPLIFT_WINDOW_DAYS)).strftime("%Y-%m-%d")
             for r in records:
                 d = str(r.get("date") or "")
-                if d < cutoff or d >= today or r.get("energy_partial"):
+                # An away day is not an ordinary Monday or Saturday: day_shape's
+                # contract is whole days with the house occupied.
+                if d < cutoff or d >= today or r.get("energy_partial") or r.get("away"):
                     continue
                 try:
                     h = float(r.get("home_kwh") or 0.0)
@@ -384,6 +386,24 @@ class ProfileMixin:
     # Solar Forecast Refresh
     # ================================================================
 
+    @staticmethod
+    def _forecast_is_whole(data):
+        """False for a forecast with no data, or one built from only some of the
+        solar arrays ("Partial 3/4"): its day total is short by the arrays whose
+        fetch failed, so it is not the figure to record for the day."""
+        if not isinstance(data, dict):
+            return False
+        status = str(data.get("forecastStatus", ""))
+        if "No data" in status or status.startswith("Partial"):
+            return False
+        try:
+            ok, total = data.get("arrays_ok"), data.get("arrays_total")
+            if ok is not None and total is not None and float(ok) < float(total):
+                return False
+        except (TypeError, ValueError):
+            pass
+        return True
+
     def _refresh_forecast(self, force=False):
         """Fetch updated solar forecast from Open-Meteo."""
         if not self.forecast:
@@ -397,7 +417,10 @@ class ProfileMixin:
         # task put the NEW day's forecast into the day that had just ended.
         try:
             _fc_date = str((data or {}).get("forecastDate") or "")
-            if _fc_date and "No data" not in str((data or {}).get("forecastStatus", "")):
+            # A forecast built from only some of the arrays is not that day's
+            # forecast: its total is low by the arrays that failed. It is not
+            # kept, so a whole one fetched earlier in the day stands.
+            if _fc_date and self._forecast_is_whole(data):
                 _by_date = dict(self.store.get("forecast_kwh_by_date") or {})
                 _by_date[_fc_date] = float(data.get("todayKwh", 0.0) or 0.0)
                 for _old in sorted(_by_date)[:-3]:
@@ -488,6 +511,8 @@ class ProfileMixin:
         """
         now_away = self._is_away()
         was_away = bool(self.store.get("away_active", False))
+        if now_away:
+            self.store["away_seen_today"] = True      # any part of the day counts
         if now_away != was_away:
             self.store["away_active"] = now_away
             counts   = self.store["away_profile_count" if now_away else "home_profile_count"]
@@ -621,7 +646,8 @@ class ProfileMixin:
                 except (TypeError, ValueError):
                     continue
                 if cutoff <= d < today and d.weekday() in SHAPED_WEEKDAYS \
-                        and not r.get("energy_partial") and h >= 2.0:
+                        and not r.get("energy_partial") and not r.get("away") \
+                        and h >= 2.0:
                     dates.add(d)
             db_path = os.path.join(self.data_dir, "energy_timeseries.db")
             rows = []

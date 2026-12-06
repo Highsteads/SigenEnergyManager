@@ -970,6 +970,13 @@ class SufficiencyBalance:
     refill_is_today:          bool  = False
     solar_basis:              str   = SOLAR_BASIS_FORECAST
     solar_used_kwh:           float = 0.0
+    # review 06-12-2026 (batch C audit). How far the dawn projection runs UNDER the
+    # discharge reserve, 0.0 when it does not. The battery itself stops at the
+    # reserve and the grid carries the house for this much; a charge bought now is
+    # drawn on in the grid's place, so this much of it is gone again by dawn. It is
+    # not part of the day's shortfall (import_kwh): it is added to the level a
+    # household charge is taken to (_household_import_target).
+    drawn_before_dawn_kwh:    float = 0.0
 
 
 @dataclass
@@ -1795,10 +1802,14 @@ class BatteryManager:
             else:
                 drain_dusk_to_dawn = overnight_kwh
 
-            battery_at_dawn = max(health_floor, battery_at_dusk - drain_dusk_to_dawn)
+            dawn_projection = battery_at_dusk - drain_dusk_to_dawn
         else:
             # Nighttime: straightforward drain from now to dawn
-            battery_at_dawn = max(health_floor, current_soc_kwh - overnight_kwh)
+            dawn_projection = current_soc_kwh - overnight_kwh
+        # battery_at_dawn is the physical figure, held at the health floor.
+        # dawn_projection is the sum before that hold: it can run under the reserve
+        # and under the floor, and by how much is what drawn_before_dawn_kwh reads.
+        battery_at_dawn = max(health_floor, dawn_projection)
 
         # ── The refill day: import check ────────────────────────────────────
         # review 06-12-2026 (finding 3). The battery is projected to the NEXT dawn,
@@ -1858,6 +1869,18 @@ class BatteryManager:
         available_tomorrow_kwh = max(0.0, battery_at_dawn - reserve_kwh) + solar_used_kwh
         import_kwh             = max(0.0, tomorrow_need_kwh - available_tomorrow_kwh)
         import_kwh_grid        = import_kwh / max(0.01, snapshot.efficiency)
+        # review 06-12-2026 (batch C audit). The clamp above is right for the DAY:
+        # with nothing bought the battery stops at the reserve, the grid carries
+        # the house for the rest of the night, and the day starts with nothing
+        # above the reserve. It is not the whole of what a CHARGE has to be. A
+        # charge bought now sits in the battery while the house is still drawing
+        # on it, so the house takes out of the charge what the grid would have
+        # carried: the amount the projection runs under the reserve. Left out, the
+        # level wanted depended on the SOC it was asked at (78% at 19%, 84% at 30%
+        # on the same night) and the cheap-window charge, which asks every tick,
+        # climbed to the higher figure in steps. It is kept apart from import_kwh
+        # so that it can never turn a day that is not short into an import.
+        drawn_before_dawn_kwh  = max(0.0, reserve_kwh - dawn_projection)
         # v3.12 hysteresis: MIN_IMPORT_KWH to START a plan, any shortfall at all to
         # KEEP one. A plan already running or queued only lets go once the
         # shortfall is genuinely gone, so a 1.6 -> 0.4 kWh wobble in the forecast
@@ -1895,6 +1918,7 @@ class BatteryManager:
                                         if need_today_used_kwh is not None else None),
             need_today_measured      = need_today_measured,
             refill_is_today          = refill_is_today,
+            drawn_before_dawn_kwh    = round(drawn_before_dawn_kwh, 2),
             solar_basis              = solar_basis,
             solar_used_kwh           = round(solar_used_kwh, 2),
         )
@@ -2122,10 +2146,19 @@ class BatteryManager:
     @staticmethod
     def _household_import_target(snapshot: ManagerSnapshot,
                                  balance: SufficiencyBalance) -> float:
-        """Target SOC: current SOC + the net import deficit. +2% safety buffer;
-        capped at 98% to preserve solar headroom at sunrise."""
+        """Target SOC: current SOC + the day's shortfall + what the house takes
+        back out of the charge before dawn (drawn_before_dawn_kwh: 0.0 on a night
+        whose dawn projection is above the reserve, where the shortfall already
+        allows for the night's drain). +2% safety buffer; capped at 98% to
+        preserve solar headroom at sunrise.
+
+        The result does not depend on the SOC now: it is the reserve, the house's
+        use from now to dawn, and the day's need less its sun. A worked case with
+        every term is in tests/suite/test_review_2026_12_06_unknown.py
+        (TestTheChargeCarriesWhatTheHouseTakesBackBeforeDawn)."""
         battery_kwh = snapshot.current_soc_pct / 100.0 * snapshot.capacity_kwh
-        target_kwh  = battery_kwh + balance.import_kwh
+        target_kwh  = (battery_kwh + balance.import_kwh
+                       + max(0.0, float(balance.drawn_before_dawn_kwh or 0.0)))
         return min(98.0, target_kwh / max(1.0, snapshot.capacity_kwh) * 100.0 + 2.0)
 
     def _check_cheap_window_fallback(self, snapshot: ManagerSnapshot,
@@ -2157,9 +2190,15 @@ class BatteryManager:
         if floor > 0:
             wants.append((floor, f"the {floor:.0f}% minimum"))
         if balance.import_needed:
+            # The charge is bigger than the shortfall when the battery would run
+            # under the reserve before dawn; say why, or the two figures in one
+            # sentence look like a mistake.
+            _back = float(balance.drawn_before_dawn_kwh or 0.0)
+            _more = (f", and about {_back:.0f} kWh more that the house will use "
+                     f"before sunrise" if _back >= 0.5 else "")
             wants.append((self._household_import_target(snapshot, balance),
                           f"{_refill_word(balance)} "
-                          f"({balance.import_kwh_grid:.0f} kWh short)"))
+                          f"({balance.import_kwh_grid:.0f} kWh short{_more})"))
         if soc < snapshot.dawn_target_pct:
             wants.append((min(snapshot.dawn_target_pct + 2.0, 98.0), "the reserve"))
         target  = max([level for level, _ in wants] or [0.0])

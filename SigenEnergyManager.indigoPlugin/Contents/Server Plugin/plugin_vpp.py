@@ -45,7 +45,14 @@ class VppMixin:
         machinery its own earlier rounds had added; the lesson taken here is to
         confirm the one write that matters and stop there.
         """
-        if not self.store.get("vpp_handback_pending"):
+        # Review 06-12-2026 (audit of batch C): the floors debt can outlive the
+        # Self Consumption debt. If the link dropped during the ceiling or floor
+        # write, vpp_handback_pending was already False and this returned at
+        # once, so the debt waited for some later, unrelated hand-back. Either
+        # debt now carries the retry, behind the same gates.
+        pending = bool(self.store.get("vpp_handback_pending"))
+        owed    = bool(self.store.get("handback_floors_owed"))
+        if not (pending or owed):
             return
         if self.store.get("vpp_state", VPP_IDLE) != VPP_IDLE:
             self._drop_handback_debt()
@@ -62,6 +69,11 @@ class VppMixin:
             return
         if not (self.modbus and self.modbus.connected):
             return          # nothing to do until the socket is back
+        if not pending:
+            # Self Consumption was confirmed on an earlier pass; only the floors
+            # and the ceiling are still owed, and the link is back.
+            self._settle_handback_floors()
+            return
         if self.modbus.set_self_consumption():
             self.store["vpp_handback_pending"] = False
             vpp_log("[VPP] Hand-back to Self Consumption confirmed on retry — "
@@ -186,6 +198,14 @@ class VppMixin:
         overlap_end   = min(end_dt,   day_end)
         if overlap_end <= overlap_start:
             return 0.0
+        # Review 06-12-2026 (finding 110): the length is ELAPSED time. Two aware
+        # datetimes in the same zone subtract as wall-clock values, so a window
+        # across the hour the clocks change came out an hour long or short. The
+        # day's edges above stay local midnights; only the subtraction moves to
+        # UTC. Naive values (no zone library at all) are left as they were.
+        if overlap_start.tzinfo is not None and overlap_end.tzinfo is not None:
+            overlap_start = overlap_start.astimezone(timezone.utc)
+            overlap_end   = overlap_end.astimezone(timezone.utc)
         return (overlap_end - overlap_start).total_seconds() / 3600.0
 
     def _verify_vpp_export_registers(self, ems_mode=None, charge_w=None,
@@ -515,7 +535,22 @@ class VppMixin:
         if not _as_bool(self.pluginPrefs.get("axleEnabled"), False):
             return
 
-        found = _axle_account.newest_live_token()
+        # Review 06-12-2026 (finding 50): once an account has been read for a
+        # site, only a sign-in link for THAT site is used. The link is found in a
+        # mailbox and its claims are read without the signature, so the first
+        # site read is the one this ledger belongs to; a link for any other site
+        # would merge somebody else's events and balance into it.
+        held  = self.store.get("axle_site_id") or None
+        if held and not _axle_account.valid_site_id(held):
+            held = None
+        found = _axle_account.newest_live_token(site_id=held)
+        if not found and held and _axle_account.newest_live_token():
+            self._note_account_problem(
+                "the only live Axle sign-in link in Apple Mail is for a different site "
+                "from the one this ledger has been read for, so it was not used. If "
+                "Axle have moved the account to a new site, remove the axle_site_id "
+                "entry from the plugin's saved state and restart it")
+            return
         if not found:
             # Known and permanent unless Axle bring the link back, so it is
             # recorded, not logged: the warning came back at every plugin
@@ -541,6 +576,8 @@ class VppMixin:
             self._note_account_problem(f"the event list could not be filed ({exc})")
             return
         self._note_account_problem("")
+        if not held:
+            self.store["axle_site_id"] = site_id      # saved with the accumulators
         vpp_log(f"[VPP] Axle account read: {len(events['events'])} event(s), "
                 f"sign-in link good until {_local_time(expires, '%d/%m %H:%M')}.")
 
@@ -946,9 +983,11 @@ class VppMixin:
     def _poll_vpp(self):
         """Poll Axle API and advance VPP state machine."""
         if not self.pluginPrefs.get("axleEnabled", False):
+            self._stand_down_unstarted_vpp_window("Axle is switched off in Configure")
             return
         if not self.axle:
             self._record_vpp_api_status("No API token configured")
+            self._stand_down_unstarted_vpp_window("there is no Axle API token")
             return
         # While the manager is paused the VPP state machine must not advance — pause
         # already stood down any active window and disengaged the inverter, so a
@@ -973,6 +1012,34 @@ class VppMixin:
                     and self.store.get("vpp_event")):
                 event = self.store["vpp_event"]
             self._apply_vpp_event(event)
+
+    def _stand_down_unstarted_vpp_window(self, why):
+        """Drop an announced or pre-charging window when Axle can no longer be polled.
+
+        Review 06-12-2026 (finding 49). _poll_vpp returns before the state
+        machine when Axle is unticked or its token is gone, so a window that was
+        ANNOUNCED or PRE_CHARGING at that moment stayed stored: the manager kept
+        about 4 kWh reserved for it, and the flood-prevention sums kept its
+        export, until the plugin was restarted. Nothing will ever start that
+        window now, so it is stood down the way a cancelled one is. A window
+        already ACTIVE is left to its own stored end and the over-run backstop.
+        """
+        with self._state_lock:
+            state = self.store.get("vpp_state", VPP_IDLE)
+            if state not in (VPP_ANNOUNCED, VPP_PRE_CHARGING):
+                return
+            event = self.store.get("vpp_event") or {}
+            start = event.get("start_time")
+            when  = f" for {_local_time(start)}" if start is not None else ""
+            vpp_log(f"[VPP] The Axle event announced{when} is dropped, because {why}. "
+                    f"Nothing is held back for it any more.")
+            if self.store.get("vpp_cutoff_raised"):
+                self._restore_discharge_cutoff()
+            self.store["vpp_charge_stopped"] = False
+            self._vpp_transition(VPP_IDLE)
+            self.store["vpp_active"] = False
+            self.store["vpp_event"]  = None
+            self._update_vpp_device()
 
     def _check_vpp_overrun(self):
         """Force-end a VPP window that is running long past its own end time.
@@ -1208,9 +1275,23 @@ class VppMixin:
             if now >= stored_end + timedelta(minutes=2):
                 # Our timer drives the stop (+2-min tail past the window). We do not
                 # wait for Axle to release anything — we never handed it over.
-                # A future event returned above is picked up on the next poll, once
-                # this transition has put us back in IDLE.
                 self._end_vpp_export(now, stored)
+                # Review 06-12-2026 (finding 48): the event the API returned may be
+                # the NEXT window. It used to wait for the next poll, and an idle
+                # poll is ten minutes away, so a window that followed straight on
+                # was picked up as much as ten minutes late. Now that this one is
+                # closed and the state is IDLE, the returned event is applied on
+                # this same poll: a window already under way goes through late
+                # detection, and a later one is announced and polled every minute.
+                nxt_start = event.get("start_time")
+                nxt_end   = event.get("end_time")
+                if (self.store.get("vpp_state") == VPP_IDLE
+                        and event is not stored
+                        and nxt_start is not None and nxt_end is not None
+                        and nxt_start != stored.get("start_time")
+                        and now < nxt_end):
+                    self._apply_vpp_event(event)
+                    return
 
         self._update_vpp_device()
 
@@ -2203,6 +2284,53 @@ class VppMixin:
             f"(Axle API not required; cutoff-raised="
             f"{self.store.get('vpp_cutoff_raised', False)})")
 
+    def _export_daylight_view(self, now_utc=None):
+        """ "sun", "dark" or "assumed": what _export_is_daylight answers, and why.
+
+        "assumed" is the unknown case (no forecast, one that does not describe
+        today, half a solar day, or a check that failed). It is driven as daylight,
+        at any hour, for the reason set out in _export_is_daylight: panels first
+        with no sun does what battery first does. But it is not SEEN daylight, and
+        a log line must not say the sun is up at 1am because a forecast is two days
+        old (review 06-12-2026, batch C audit). The driver reads this for its
+        words only; the mode it picks is _export_is_daylight's, unchanged.
+        """
+        fcast = self.latest_forecast_data or {}
+        if not fcast.get("_dawn_times") and not fcast.get("_hourly_p50_today"):
+            return "assumed"   # no forecast to reason from: assume sun, the cheap error
+        try:
+            now = now_utc or datetime.now(timezone.utc)
+            # Review 06-12-2026: a forecast that HAS data but does not describe
+            # today is unknown too, and _event_is_daytime answers "night" for it.
+            # That is right for its other callers and wrong here (see above).
+            day   = _to_london(now).strftime("%Y-%m-%d")
+            slots = [watts
+                     for key in ("_hourly_p50_today", "_hourly_p50_tomorrow")
+                     for slot, watts in (fcast.get(key) or {}).items()
+                     if str(slot).startswith(day)]
+            dawn     = (fcast.get("_dawn_times") or {}).get(day)
+            has_dusk = any(isinstance(w, (int, float)) and w > 0 for w in slots)
+            if dawn is not None and has_dusk:
+                # A whole solar day.
+                return "sun" if self._event_is_daytime(now) else "dark"
+            if dawn is not None or not slots:
+                # Half a day (a dawn and no dusk), or a forecast more than a day
+                # old that says nothing about today: unknown, so daylight.
+                return "assumed"
+            # The forecast covers today and no hour reaches generating level: a
+            # real answer (a very dull day), so dark, unless the panels themselves
+            # say otherwise. A reading that is absent overrules nothing.
+            try:
+                pv_w = float((getattr(self, "latest_inverter_data", None) or {})
+                             .get("pvPowerWatts"))
+            except (TypeError, ValueError):
+                pv_w = None
+            return ("sun" if pv_w is not None and pv_w > self.EXPORT_DAYLIGHT_PV_W
+                    else "dark")
+        except Exception as exc:
+            self.logger.debug(f"[VPP] Daylight check failed ({exc}) — assuming daylight")
+            return "assumed"
+
     def _drive_vpp_export(self, now_utc=None):
         """Self-drive the export, re-evaluated each manager tick while a window runs.
 
@@ -2240,6 +2368,10 @@ class VppMixin:
         inv_max_w  = int(_as_float(self.pluginPrefs.get("inverterMaxKw"), 10.0) * 1000)
         target_w   = int(_as_float(self.pluginPrefs.get("maxExportKw"), 4.0) * 1000)
         daytime    = self._export_is_daylight(now_utc)
+
+        def assumed():
+            """Daylight driven on an unknown, not seen: for the words only."""
+            return daytime and self._export_daylight_view(now_utc) == "assumed"
 
         inv       = self.latest_inverter_data or {}
         pv_w      = int(inv.get("pvPowerWatts", 0))
@@ -2306,7 +2438,11 @@ class VppMixin:
                     vpp_log(f"[VPP] Discharge export — PV {pv_w}W, home {home_w}W, surplus "
                         f"{surplus_w}W < target {target_w}W: mode "
                         f"{'0x05 PV-first' if daytime else '0x06 ESS-first'}, battery tops "
-                        f"the export up to {target_w}W.")
+                        f"the export up to {target_w}W."
+                        + (" The solar forecast does not cover today, so whether it is "
+                           "light is not known and panels first is used to be safe: "
+                           "with no sun it does what battery first does."
+                           if assumed() else ""))
             elif daytime and self.store.get("vpp_export_mode") == 0x06:
                 # Review 06-12-2026: the mode used to be chosen only on ENTRY to this
                 # sub-mode, so a window that began in the dark and ran past dawn
@@ -2317,10 +2453,18 @@ class VppMixin:
                 if ok:
                     self.store["vpp_export_mode"]       = 0x05
                     self.store["vpp_bank_charge_cap_w"] = -1
-                    vpp_log("[VPP] The sun is up, so the export changes from battery "
-                            "first to panels first (mode 0x05). The panels are no "
-                            "longer held back, and the battery still tops the export "
-                            f"up to {target_w} W.")
+                    if assumed():
+                        vpp_log("[VPP] The solar forecast does not cover today, so "
+                                "whether it is light is not known. The export changes "
+                                "from battery first to panels first (mode 0x05) to be "
+                                "safe: with no sun the two do the same, and with sun "
+                                "the panels are not held back. The battery still tops "
+                                f"the export up to {target_w} W.")
+                    else:
+                        vpp_log("[VPP] The sun is up, so the export changes from battery "
+                                "first to panels first (mode 0x05). The panels are no "
+                                "longer held back, and the battery still tops the export "
+                                f"up to {target_w} W.")
 
         if not ok:
             self.store["vpp_export_submode"] = None
@@ -2378,19 +2522,26 @@ class VppMixin:
         return _vpp_ledger.ledger_path(self.data_dir)
 
     def _vpp_ledger_summary(self):
-        """The ledger view, re-read when the file changes.
+        """The ledger view, re-read when the file changes or the hour does.
 
         Three dashboard pages poll /api/status, so this is on a hot path. The
-        cache is keyed on mtime rather than a timer: an import must show up
-        immediately, and nothing else writes the file.
+        cache is keyed on mtime, so an import shows up immediately, and on the
+        clock hour, so the figures counted from now keep moving.
         """
         path = self._vpp_ledger_path()
         try:
             mtime = os.path.getmtime(path)
         except OSError:
             mtime = 0.0
+        # Review 06-12-2026 (finding 55): keyed on the clock hour as well as the
+        # file. The summary carries ages counted from now (how long the oldest
+        # unpaid event has waited, how old the last import is) and the month to
+        # date. Keyed on the file alone they froze until something wrote it, so
+        # with nothing arriving the seven-day alarms could never be reached and
+        # the tile kept last month's figure: the dead feed read healthy.
+        hour   = int(time.time() // 3600)
         cached = getattr(self, "_vpp_ledger_cache", None)
-        if cached and cached[0] == mtime:
+        if cached and len(cached) >= 3 and cached[0] == mtime and cached[2] == hour:
             return cached[1]
         try:
             summary = _vpp_ledger.summarise(_vpp_ledger.load_ledger(path))
@@ -2399,7 +2550,7 @@ class VppMixin:
             # and must not read as "no earnings" either.
             vpp_log(f"[VPP] Ledger summary failed: {exc}", level="WARNING")
             summary = {"load_error": f"{type(exc).__name__}: {exc}"}
-        self._vpp_ledger_cache = (mtime, summary)
+        self._vpp_ledger_cache = (mtime, summary, hour)
         return summary
 
     def _record_vpp_ledger_event(self, event, export_kwh, driver="", log_path="",
@@ -2919,6 +3070,14 @@ class VppMixin:
         Matches on the LOCAL calendar date, because that is the date the email
         names ("Sun 16th August"), while the rows are stored in UTC - a summer
         evening event at 19:00 UTC is the 16th in both, but a late one is not.
+
+        Review 06-12-2026 (finding 53): a date with ONE window returns that
+        (start, end) pair, as before. A date with several returns a list of
+        (start, end, kwh), one per window, where kwh is this plugin's own
+        figure for the paid hour (window_kwh, else export_kwh, else None). The
+        first match used to be returned, so both settlement mails of a
+        two-event day were keyed to one window. axle_email picks by the kWh or
+        refuses and names them.
         """
         try:
             ledger = _vpp_ledger.load_ledger(self._vpp_ledger_path())
@@ -2933,18 +3092,37 @@ class VppMixin:
         rows = list(ledger.get("local") or [])
         rows += [e for e in ((ledger.get("axle") or {}).get("events") or [])
                  if isinstance(e, dict)]
+        matches = {}      # the UTC minute the window opens -> [start, end, kwh]
         for row in rows:
             start = row.get("start_time")
             end   = row.get("end_time")
             if not start or not end:
                 continue
             try:
-                local = _to_london(datetime.fromisoformat(str(start)))
+                opened = datetime.fromisoformat(str(start).replace("Z", "+00:00"))
+                local  = _to_london(opened)
             except (TypeError, ValueError):
                 continue
-            if local.date() == event_date:
-                return (str(start), str(end))
-        return None
+            if local.date() != event_date:
+                continue
+            # One entry per window: our own row and Axle's event for the same
+            # hour are the same event, and ours (listed first) carries the kWh.
+            key = (opened.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M")
+                   if opened.tzinfo else str(start)[:16])
+            if key in matches:
+                continue
+            kwh = row.get("window_kwh")
+            if kwh is None:
+                kwh = row.get("export_kwh")
+            if isinstance(kwh, bool) or not isinstance(kwh, (int, float)):
+                kwh = None
+            matches[key] = (str(start), str(end), kwh)
+        if not matches:
+            return None
+        if len(matches) == 1:
+            only = next(iter(matches.values()))
+            return (only[0], only[1])
+        return [matches[k] for k in sorted(matches)]
 
     def _ledger_has_figure_for(self, start_iso):
         """Does the ledger already hold Axle's own settled figure for this window?
@@ -3067,39 +3245,7 @@ class VppMixin:
         The latched store flag is left alone: the post-window summary wants
         "was this a daylight window", decided once, and that is a fair question.
         """
-        fcast = self.latest_forecast_data or {}
-        if not fcast.get("_dawn_times") and not fcast.get("_hourly_p50_today"):
-            return True   # no forecast to reason from — assume sun, the cheap error
-        try:
-            now = now_utc or datetime.now(timezone.utc)
-            # Review 06-12-2026: a forecast that HAS data but does not describe
-            # today is unknown too, and _event_is_daytime answers "night" for it.
-            # That is right for its other callers and wrong here (see above).
-            day   = _to_london(now).strftime("%Y-%m-%d")
-            slots = [watts
-                     for key in ("_hourly_p50_today", "_hourly_p50_tomorrow")
-                     for slot, watts in (fcast.get(key) or {}).items()
-                     if str(slot).startswith(day)]
-            dawn     = (fcast.get("_dawn_times") or {}).get(day)
-            has_dusk = any(isinstance(w, (int, float)) and w > 0 for w in slots)
-            if dawn is not None and has_dusk:
-                return bool(self._event_is_daytime(now))      # a whole solar day
-            if dawn is not None or not slots:
-                # Half a day (a dawn and no dusk), or a forecast more than a day
-                # old that says nothing about today: unknown, so daylight.
-                return True
-            # The forecast covers today and no hour reaches generating level: a
-            # real answer (a very dull day), so dark, unless the panels themselves
-            # say otherwise. A reading that is absent overrules nothing.
-            try:
-                pv_w = float((getattr(self, "latest_inverter_data", None) or {})
-                             .get("pvPowerWatts"))
-            except (TypeError, ValueError):
-                pv_w = None
-            return pv_w is not None and pv_w > self.EXPORT_DAYLIGHT_PV_W
-        except Exception as exc:
-            self.logger.debug(f"[VPP] Daylight check failed ({exc}) — assuming daylight")
-            return True
+        return self._export_daylight_view(now_utc) != "dark"
 
     # Live PV above this is sun on the roof whatever a dull-day forecast said.
     # The same 100 W the window summary uses for "the panels ran".

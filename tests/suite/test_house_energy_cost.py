@@ -157,10 +157,14 @@ class TestPluginWiring(unittest.TestCase):
 
     def test_readings_reach_the_ledger_and_survive_a_save(self):
         p = self._plugin()
+        # The state of charge falls with the discharge (1 kW for 10 s is 0.0079%
+        # of 35.04 kWh). Held still, the ledger would read the energy that left
+        # without the reading moving as a correction (review 06-12-2026, 64).
+        per_step = 1000 * 10 / 3600.0 / 1000.0 / CAP * 100.0
         for i in range(7):
             p._house_cost_step({"_read_at": 1000.0 + i * 10, "gridPowerWatts": 0,
                                 "batteryPowerWatts": -1000, "homePowerWatts": 1000,
-                                "batterySoc": 60.0})
+                                "batterySoc": 60.0 - i * per_step})
         self.assertAlmostEqual(p.house_cost.house_kwh, 60 / 3600, places=6)
         self.assertAlmostEqual(p.house_cost.battery_price_p(), 15.47, places=6)
         self.assertAlmostEqual(p.house_cost.house_cost_p / p.house_cost.house_kwh,

@@ -113,6 +113,27 @@ class AxleAPI:
         self._last_quiet_shape = shape
         self.logger.debug(f"Axle poll: no event scheduled ({shape})")
 
+    def _log_opted_out(self, start_time, end_time):
+        """Say once per event that Axle mark it opted out, so it is not driven."""
+        key = (start_time, end_time)
+        if getattr(self, "_opted_out_logged", None) == key:
+            return
+        self._opted_out_logged = key
+        self.logger.warning(
+            f"Axle say this house has opted out of the event from "
+            f"{start_time:%d %b %H:%M} to {end_time:%H:%M} UTC, so the plugin will "
+            f"not export for it. Axle do not pay for an event that was opted out of.")
+
+    def _log_odd_opted_out(self, value):
+        """Say once that `opted_out` holds something other than true or false."""
+        if getattr(self, "_odd_opted_out_logged", False):
+            return
+        self._odd_opted_out_logged = True
+        self.logger.warning(
+            f"Axle's reply marks the event's opted_out as {str(value)[:40]!r}, which is "
+            f"neither true nor false and has not been seen before. The event is "
+            f"driven as usual; check the Axle account.")
+
     def get_next_event(self):
         """Fetch the next VPP event from the Axle API.
 
@@ -203,6 +224,21 @@ class AxleAPI:
                     f"Axle API: missing or unparseable timestamps in response: {data}"
                 )
                 return None
+
+            # Review 06-12-2026 (finding 52). `opted_out` is in every reply and has
+            # only ever been false. If Axle say this house has opted out of the
+            # event, they will not pay for it, so it is not driven: the answer
+            # is "no event", which also stands down a window announced earlier.
+            # ONLY a plain true does this. What an opted-out reply really looks
+            # like has never been seen, so any other value is said once and the
+            # event is driven as before; guessing at it could switch every event
+            # off.
+            opted_out = data.get("opted_out")
+            if opted_out is True:
+                self._log_opted_out(start_time, end_time)
+                return None
+            if opted_out not in (None, False):
+                self._log_odd_opted_out(opted_out)
 
             duration_hrs = (end_time - start_time).total_seconds() / 3600.0
 

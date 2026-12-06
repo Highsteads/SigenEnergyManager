@@ -763,7 +763,7 @@ class ManagerMixin:
             export_enabled     = export_enabled,
             max_export_kw      = _as_float(prefs.get("maxExportKw"), 4.0),
             inverter_max_kw    = _as_float(prefs.get("inverterMaxKw"), 10.0),
-            export_rate_p      = _as_float((self.latest_rates_data or {}).get("export_rate_p"), DEFAULT_EXPORT_RATE_P),
+            export_rate_p      = self._export_rate_live_p(),
             weekday_kwh        = weekday_pref,
             monday_kwh         = monday_pref,
             saturday_kwh       = saturday_pref,

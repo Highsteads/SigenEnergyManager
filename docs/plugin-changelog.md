@@ -21,6 +21,19 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.150.23 - 6 December 2026
+
+Deep review 06-Dec-2026, batch E (Octopus, Axle and money): findings 38, 39, 48, 49, 50, 51, 52, 53, 55, 56, 57, 58, 59, 60, 62, 63, 64, 71, 74, 75, 110, 111, 112, 113, 114, 115, 116, 126, and the two points from the audit of batch C.
+
+- `storm_watch`: a Met Office region that matches nothing, and a polygon that cannot be read, are said and not taken for "no warning" (38, 39).
+- Axle: `_poll_vpp` picks up the next window on the same poll (48) and stands down a window nobody will start (49); `axle_account` uses only a live token for the site already read, with `valid_site_id` and a bounded decoder (50, 51, 56); an opted-out event is stood down only on a plain true (52, shape unverified); two windows on one date are told apart (53); the ledger view ages with the clock (55); `vpp_ledger` month-to-date, a ledger file in the wrong shape, the clock-change overlap and the mail prefilter (110-113).
+- `octopus_api`: rate caches know which day they hold (`_dated_cache`, 57); an unknown booking error is retried before it is permanent (58, shape unverified); nulls in the Kraken reply (59); `get_import_rate_at` prices a past moment on that day's tariff (60); `_paginate` stays inside the Octopus API (114); the unused UTC consumption profile is deleted (115); a failed Flexible rate is not an answer (116).
+- `plugin_tariffs._export_rate_live_p`: the export price is read at the minute by the manager snapshot, the dashboard and the cost variables (62).
+- `economics`: a banded day with no price of its own is skipped, shown as unknown and re-priced once its half-hour record exists (63). `house_energy_cost.step` follows a SOC correction at the same price (64, in part). A part day's export is not compared (71).
+- `plugin_profile`: away days are marked in daily_history and left out of the uplifts and day shapes (74); a partial forecast is flagged `pv_forecast_partial` (126). `openmeteo_forecast._apply_blend` fills an hour the raw series lacks (75).
+- Batch C audit: `_retry_vpp_handback` carries on when `handback_floors_owed` alone is set. `_calculate_24h_balance` gains `drawn_before_dawn_kwh` (how far the dawn projection runs under the reserve); only the charge level adds it, never `import_kwh`. A Saving Session credit that fits nothing after 14 days is left and said once; `_export_daylight_view` says "assumed" for an old forecast; the impossible-day latch is saved.
+- Tests: `tests/suite/test_review_2026_12_06_money.py`, more in `test_review_2026_12_06_unknown.py`; two fixtures changed. Suite 3466 to 3647.
+
 ## v5.150.22 - 6 December 2026
 
 Deep review 06-Dec-2026, batch D (notifications, events and menus): findings 22, 27, 40, 41, 47, 76, 77, 78, 79, 80, 81, 87, 88, 90, 127, and the four points from the audit of batch B.

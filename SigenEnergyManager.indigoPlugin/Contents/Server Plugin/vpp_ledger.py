@@ -4,11 +4,16 @@
 # Description: The VPP earnings ledger - what Axle has actually settled, held
 #              beside what we observed ourselves, and never merged into one
 #              ambiguous number.
-# Author:      CliveS & Claude Opus 5; 1.4 Claude Opus 5.5
-# Date:        02-10-2026; 1.4 01-11-2026; 1.5 06-11-2026
-# Version:     1.5 (06-11-2026: unidentified_transactions, so a caller can say when
+# Author:      CliveS & Claude Opus 5; 1.4 Claude Opus 5.5; 1.6 Claude Fable 5.2
+# Date:        02-10-2026; 1.4 01-11-2026; 1.5 06-11-2026; 1.6 06-12-2026
+# Version:     1.6 (06-12-2026, deep review: a stored `axle` block that is not an
+#              object is a load error, and a balance that is not an object is
+#              not known; an event Axle mark opted out is neither pending nor
+#              settled; the month to date files a row by its London month and
+#              leaves withdrawals out)
+# Previous:    1.5 (06-11-2026: unidentified_transactions, so a caller can say when
 #              the import left rows out for want of a transaction_id)
-# Previous:    1.4 (01-11-2026: load_ledger keeps axle.last_new_row_at, which every
+#              1.4 (01-11-2026: load_ledger keeps axle.last_new_row_at, which every
 #              reload used to drop, so "when did Axle last send something new"
 #              never showed past one tick)
 #              1.3 (review 02-10-2026: an email- stand-in never evicts Axle's real row)
@@ -127,14 +132,42 @@ def load_ledger(path):
     base = empty_ledger()
     base.update({k: v for k, v in data.items() if k in base or k == "load_error"})
     axle = data.get("axle") or {}
+    # Review 06-12-2026 (finding 112): a wrongly shaped block is said, not walked
+    # into. A list or a string here raised AttributeError on the next line, so a
+    # hand-edited file was reported as a code fault, and a merge was refused with
+    # that text instead of the deliberate "did not parse". Marked as a load
+    # error, the summary says the file could not be read and no merge writes
+    # over it.
+    problems = []
+    if not isinstance(axle, dict):
+        problems.append("its 'axle' block is not an object")
+        axle = {}
+    rows = {}
+    for key in ("transactions", "events"):
+        value = axle.get(key)
+        if value is not None and not isinstance(value, list):
+            problems.append(f"its Axle '{key}' entry is not a list")
+            value = []
+        rows[key] = list(value or [])
+    local = data.get("local")
+    if local is not None and not isinstance(local, list):
+        problems.append("its 'local' entry is not a list")
+        local = []
+    balance = axle.get("balance")
+    if balance is not None and not isinstance(balance, dict):
+        # Not known, and never walked as if it were: summarise reads .get() on it.
+        problems.append("its Axle balance is not an object")
+        balance = None
     base["axle"] = {
         "fetched_at":      axle.get("fetched_at"),
-        "balance":         axle.get("balance"),
-        "transactions":    list(axle.get("transactions") or []),
-        "events":          list(axle.get("events") or []),
+        "balance":         balance,
+        "transactions":    rows["transactions"],
+        "events":          rows["events"],
         "last_new_row_at": axle.get("last_new_row_at"),
     }
-    base["local"] = list(data.get("local") or [])
+    base["local"] = list(local or [])
+    if problems and not base.get("load_error"):
+        base["load_error"] = "the ledger file is not in the expected shape: " + "; ".join(problems)
     return base
 
 
@@ -538,7 +571,9 @@ def summarise(ledger, now=None, recent=12):
     txs    = [t for t in (axle.get("transactions") or []) if isinstance(t, dict)]
     locals_ = [r for r in (ledger.get("local") or []) if isinstance(r, dict)]
 
-    balance = axle.get("balance") or {}
+    balance = axle.get("balance")
+    if not isinstance(balance, dict):
+        balance = {}                       # not known; every figure from it is None
     lifetime_gbp  = _pence_to_gbp(balance.get("total_earnings_pence"))
     available_gbp = _pence_to_gbp(balance.get("current_balance_pence"))
     threshold_gbp = _pence_to_gbp(balance.get("minimum_withdrawal_threshold_pence"))
@@ -600,20 +635,24 @@ def summarise(ledger, now=None, recent=12):
             if key:
                 windows[key] = {"start": ev.get("start_time"),
                                 "end":   ev.get("end_time"),
-                                "settled_via": ev.get("settled_via")}
+                                "settled_via": ev.get("settled_via"),
+                                # Axle's own mark that this house opted out of the
+                                # event. None on every event seen so far; any other
+                                # value is taken as "opted out" (finding 52).
+                                "opted_out": bool(ev.get("opted_out_at"))}
     for tx in txs:
         if (tx.get("transaction_type") or "").strip() in FLEX_EVENT_TYPES:
             key = _window_key(tx.get("start_time"))
             if key and key not in windows:
                 windows[key] = {"start": tx.get("start_time"),
                                 "end":   tx.get("end_time"),
-                                "settled_via": None}
+                                "settled_via": None, "opted_out": False}
     for row in locals_:
         key = _window_key(row.get("start_time"))
         if key and key not in windows:
             windows[key] = {"start": row.get("start_time"),
                             "end":   row.get("end_time"),
-                            "settled_via": None}
+                            "settled_via": None, "opted_out": False}
 
     local_by_start = {}
     for row in locals_:
@@ -667,10 +706,18 @@ def summarise(ledger, now=None, recent=12):
                             if (measured_in_window and our_kwh is not None
                                 and paid_kwh is not None) else None),
             "settled_via": win.get("settled_via"),
+            "opted_out":   bool(win.get("opted_out")),
             "driver":      (loc or {}).get("driver") or "",
         })
 
-    pending = [e for e in events if not e["settled"]]
+    # Review 06-12-2026 (finding 52): an event Axle mark as opted out will never
+    # be settled, so it is not "waiting for a settlement figure". Counted as
+    # pending, it would raise the seven-day alarm about money nobody owes. If
+    # Axle do publish a figure for it after all, it counts as settled like any
+    # other.
+    pending   = [e for e in events if not e["settled"] and not e["opted_out"]]
+    settled_n = sum(1 for e in events if e["settled"])
+    opted_out_n = sum(1 for e in events if e["opted_out"] and not e["settled"])
 
     # HOW LONG HAS THE OLDEST UNPAID EVENT BEEN WAITING. This is the backstop
     # that owes nothing to any feed: it moves only when Axle settle something,
@@ -688,12 +735,22 @@ def summarise(ledger, now=None, recent=12):
 
     # Month to date, on Axle's settled rows only. An estimate has no business
     # in a figure presented as earnings.
-    month_key = to_london(now).strftime("%Y-%m") if now else None
+    # Review 06-12-2026 (finding 111). Both sides are London months now: the
+    # row's month used to be read in UTC against a London "this month", so an
+    # event starting between midnight and 1am BST on the 1st was filed under
+    # the month before, for good. WHAT IT COUNTS: everything Axle credited whose
+    # start falls in this London month, which is events, top-ups and bonuses,
+    # as "Earned This Month" on the device says. A withdrawal is money taken
+    # out, not earned, so it is left out; none has ever been seen, and its sign
+    # is not known.
+    month_key = _month_key(now)
     month_gbp = 0.0
     month_has_rows = False
     for tx in txs:
-        stamp = _window_key(tx.get("start_time"))
-        if stamp and month_key and stamp[:7] == month_key:
+        if (tx.get("transaction_type") or "").strip() in WITHDRAWAL_TYPES:
+            continue
+        stamp = _month_key(tx.get("start_time"))
+        if stamp and month_key and stamp == month_key:
             month_gbp += _pence_to_gbp(tx.get("credit_pence")) or 0.0
             month_has_rows = True
 
@@ -710,8 +767,9 @@ def summarise(ledger, now=None, recent=12):
         "rows_total_gbp":     rows_total_gbp,
         "balance_behind_gbp": balance_behind_gbp,
         "events_total":       len(events),
-        "events_settled":     len(events) - len(pending),
+        "events_settled":     settled_n,
         "events_pending":     len(pending),
+        "events_opted_out":   opted_out_n,
         # None, not 0.0, when this month has no settled rows at all - the two
         # look identical on a tile and mean opposite things in August.
         "month_to_date_gbp":  round(month_gbp, 2) if month_has_rows else None,
@@ -830,6 +888,17 @@ def _window_key(value):
     """A stable per-event key: the UTC minute the window opens."""
     dt = _parse(value)
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M") if dt else None
+
+
+def _month_key(value):
+    """'YYYY-MM' for the London month a moment falls in, or None."""
+    dt = _parse(value)
+    if not dt:
+        return None
+    try:
+        return to_london(dt).strftime("%Y-%m")
+    except Exception:
+        return None
 
 
 def _local_str(value, fmt):

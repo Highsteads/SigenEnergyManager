@@ -27,6 +27,7 @@ import test_cheap_window_minimum as CW         # noqa: E402  (its site-headroom 
 import test_plugin as TP                       # noqa: E402  (its VPP harnesses)
 import test_review_2026_12_06_decisions as RA  # noqa: E402  (batch A's snapshot helpers)
 import test_concurrency as TC                 # noqa: E402  (its dashboard-ready plugin)
+import test_free_hour_plugin as FHP            # noqa: E402  (its free-hour plugin and events)
 import plugin                                  # noqa: E402
 import sigenergy_modbus as sm                  # noqa: E402
 import daily_energy as de                      # noqa: E402
@@ -125,6 +126,154 @@ class TestEnergyUnderTheReserveIsNotCountedAsAvailable(unittest.TestCase):
         self.assertEqual(d.action, ACTION_START_IMPORT)
         short = 22.0 - (18.02 - 0.15 * CAP + 2.0)
         self.assertAlmostEqual(d.target_soc_pct, 60.0 + short / CAP * 100.0 + 2.0, delta=0.3)
+
+
+# ================================================================
+# Batch C audit, C2 - a dawn projection under the reserve, and the charge bought
+# ================================================================
+
+class TestTheChargeCarriesWhatTheHouseTakesBackBeforeDawn(unittest.TestCase):
+    """What is bought tonight is sized so that, at dawn, what sits above the reserve
+    plus the day's sun equals the day's need. That is the rule on every ordinary
+    night, when the dawn projection is above the reserve. When the projection ran
+    UNDER the reserve the charge came out smaller than the rule asks, by exactly
+    the amount under, and the answer changed with the SOC it was asked at.
+
+    The worked case, every term (the fixture: a 35.04 kWh battery, the house on a
+    flat 0.6 kWh an hour, a 15% reserve, charging loss left out of the battery-side
+    sums):
+
+      now                      Tuesday 8 December 2026, 2:00am; dawn at 8:00am
+      SOC now                  19% of 35.04            =  6.658 kWh
+      reserve                  15% of 35.04            =  5.256 kWh
+      above the reserve now    6.658 - 5.256           =  1.402 kWh
+      house, 2am to dawn       6 hours at 0.6          =  3.600 kWh
+      projection at dawn       6.658 - 3.600           =  3.058 kWh
+      under the reserve by     5.256 - 3.058           =  2.198 kWh
+      Tuesday's need           the weekday figure      = 22.000 kWh
+      Tuesday's sun            the forecast            =  2.000 kWh
+
+    With nothing bought the battery does not go to 3.058 kWh: it stops at the
+    reserve and the grid carries the house for the last 2.198 kWh. So the day
+    starts with nothing above the reserve and has its 2.0 kWh of sun:
+
+      available for the day    0 + 2.000               =  2.000 kWh
+      the day is short by      22.000 - 2.000          = 20.000 kWh   (unchanged)
+
+    A charge bought now is in the battery while the house is still drawing on it,
+    so the house takes those 2.198 kWh out of the CHARGE instead of from the grid:
+
+      taken back before dawn                           =  2.198 kWh
+      to buy                   20.000 + 2.198          = 22.198 kWh
+      level to charge to       6.658 + 22.198          = 28.856 kWh = 82.35%
+      with the 2% buffer                               = 84.4%
+
+    Check at dawn: 28.856 - 3.600 = 25.256 kWh, which is 20.000 above the reserve;
+    with 2.000 of sun that is 22.000, Tuesday's need. A night that starts at 30%
+    or 40% is charged to the same 84.4%.
+
+    Before: 6.658 + 20.000 = 26.658 kWh = 76.08%, 78.1% with the buffer, which is
+    17.802 above the reserve at dawn and 2.198 short of the rule. Asked again once
+    2.198 kWh had gone in (25.3%), the same code said 84.4%. The cheap-window
+    charge asks every tick and its level only rises, so with 5 kW going in it went
+    78.1, 80.5, 82.8, 83.5 over the first half hour, with a cutoff write and a log
+    line at each step, and ended within a point of where this starts.
+
+    Why the rule is not tightened instead. The day's need is the whole calendar
+    day's figure, so it still holds the hours before dawn (midnight to 8am here,
+    4.8 kWh at this rate) that the projection has already taken off the battery.
+    That is a margin the rule has on every night, kept on purpose; it is not this
+    fault, and taking it out would cut every night's charge, not only this one.
+    """
+
+    NOW  = _local(2026, 12, 8, 2)                       # Tuesday, 02:00
+    DAWN = datetime(2026, 12, 8, 8, tzinfo=LONDON)
+
+    def setUp(self):
+        self.bm = BatteryManager()
+
+    def _snapshot(self, soc, sun=2.0, now=None):
+        return _snap(now or self.NOW, self.DAWN, soc=soc, today_kwh=sun, tomorrow_kwh=40.0,
+                     forecast_date="2026-12-08", reserve_floor_pct=15.0)
+
+    def test_the_days_shortfall_is_still_twenty(self):
+        """What the day lacks does not change: nothing under the reserve is counted
+        as there, and nothing under it is charged to the day either."""
+        bal = self.bm._calculate_24h_balance(self._snapshot(19.0))
+        self.assertAlmostEqual(bal.battery_at_dawn_kwh, 3.06, places=2)
+        self.assertAlmostEqual(bal.available_tomorrow_kwh, 2.0, places=2)
+        self.assertAlmostEqual(bal.import_kwh, 20.0, places=2)
+        self.assertTrue(bal.import_needed)
+
+    def test_the_balance_says_how_much_of_a_charge_the_house_takes_back(self):
+        bal = self.bm._calculate_24h_balance(self._snapshot(19.0))
+        self.assertAlmostEqual(bal.drawn_before_dawn_kwh, 0.15 * CAP - (0.19 * CAP - 3.6),
+                               places=2)                                   # 2.198
+
+    def test_the_charge_is_the_shortfall_and_what_is_taken_back(self):
+        d = self.bm.evaluate(self._snapshot(19.0))
+        self.assertEqual(d.action, ACTION_START_IMPORT)
+        level_kwh = 0.19 * CAP + 20.0 + (0.15 * CAP - (0.19 * CAP - 3.6))  # 28.856
+        self.assertAlmostEqual(d.target_soc_pct, level_kwh / CAP * 100.0 + 2.0, delta=0.15)
+        self.assertAlmostEqual(d.target_soc_pct, 84.4, delta=0.15)
+        # At dawn: what is above the reserve, with the sun, is the day's need.
+        at_dawn = (d.target_soc_pct - 2.0) / 100.0 * CAP - 3.6
+        self.assertAlmostEqual(at_dawn - 0.15 * CAP + 2.0, 22.0, delta=0.1)
+
+    def test_the_level_is_the_same_whatever_the_soc_it_is_asked_at(self):
+        """19% and 22% project under the reserve at dawn; 30% and 40% do not."""
+        levels = [self.bm.evaluate(self._snapshot(soc)).target_soc_pct
+                  for soc in (19.0, 22.0, 30.0, 40.0)]
+        for level in levels:
+            self.assertAlmostEqual(level, levels[-1], delta=0.15, msg=str(levels))
+
+    def test_a_battery_under_the_reserve_is_brought_up_to_it_as_well(self):
+        """At 10% (3.504 kWh) the charge has 1.752 kWh to put back under the reserve
+        before any of it is above; the level wanted is the same 84.4%."""
+        bal = self.bm._calculate_24h_balance(self._snapshot(10.0))
+        self.assertAlmostEqual(bal.drawn_before_dawn_kwh, 0.15 * CAP - (0.10 * CAP - 3.6),
+                               places=2)                                   # 5.352
+        self.assertAlmostEqual(self.bm.evaluate(self._snapshot(10.0)).target_soc_pct,
+                               84.4, delta=0.15)
+
+    def test_a_projection_above_the_reserve_takes_nothing_back(self):
+        bal = self.bm._calculate_24h_balance(self._snapshot(60.0))
+        self.assertEqual(bal.drawn_before_dawn_kwh, 0.0)
+
+    def test_a_day_that_is_not_short_buys_nothing_for_it(self):
+        """Under the reserve at dawn, but the day has 40 kWh of sun for a 22 kWh
+        need. The grid carries the house to dawn as it would anyway; buying a
+        charge for the house to take straight back out would only add the loss."""
+        snap = self._snapshot(19.0, sun=40.0)
+        bal  = self.bm._calculate_24h_balance(snap)
+        self.assertFalse(bal.import_needed)
+        self.assertEqual(bal.import_kwh, 0.0)
+        d = self.bm.evaluate(snap)
+        self.assertNotIn("short", d.reason)
+        self.assertLess(d.target_soc_pct, 30.0, d.reason)   # the minimum or the reserve only
+
+    def test_a_small_shortfall_does_not_become_an_import_because_of_it(self):
+        """The sun leaves the day 0.2 kWh short: under the size worth starting an
+        import for. What the house would take back is not a shortfall and must not
+        lift it over that size."""
+        snap = self._snapshot(19.0, sun=21.8)
+        bal  = self.bm._calculate_24h_balance(snap)
+        self.assertAlmostEqual(bal.import_kwh, 0.2, places=2)
+        self.assertFalse(bal.import_needed)
+
+    def test_the_reason_says_why_the_charge_is_more_than_the_shortfall(self):
+        low = self.bm.evaluate(self._snapshot(19.0)).reason
+        self.assertIn("21 kWh short, and about 2 kWh more that the house will use "
+                      "before sunrise", low)
+        self.assertNotIn("before sunrise", self.bm.evaluate(self._snapshot(60.0)).reason)
+
+    def test_the_level_never_passes_98(self):
+        """A 30 kWh Saturday on no sun: 5.256 + 3.6 + 30 is over the battery."""
+        now  = _local(2026, 12, 12, 2)
+        dawn = datetime(2026, 12, 12, 8, tzinfo=LONDON)
+        snap = _snap(now, dawn, soc=19.0, today_kwh=0.0, tomorrow_kwh=0.0,
+                     forecast_date="2026-12-12", reserve_floor_pct=15.0)
+        self.assertEqual(self.bm.evaluate(snap).target_soc_pct, 98.0)
 
 
 # ================================================================
@@ -575,6 +724,66 @@ class TestAPauseOfflineOwesTheFloorsToo(unittest.TestCase):
         self._retry(p)
         self.assertTrue(p.store["handback_floors_owed"])
 
+    def test_a_debt_kept_through_a_dropped_link_is_paid_when_the_link_returns(self):
+        """Audit of batch C, point C1. Self Consumption is confirmed, so
+        vpp_handback_pending is cleared, and then the link drops during the
+        ceiling write. The floors are still owed, and the retry used to return
+        at once because nothing was "pending": the debt waited for some later,
+        unrelated hand-back. The owed flag alone now carries the retry."""
+        m = RA._modbus(connected=False)
+        p = self._plugin(m)
+        self._pause(p)
+        m.connected = True
+
+        def _drop(*a, **k):
+            m.connected = False
+            return False
+        m.set_charge_cutoff.side_effect = _drop
+        self._retry(p)
+        self.assertFalse(p.store["vpp_handback_pending"])
+        self.assertTrue(p.store["handback_floors_owed"])
+        self.assertEqual(m.set_charge_cutoff.call_count, 1)
+
+        self._retry(p)                                  # link still down: nothing
+        self.assertEqual(m.set_charge_cutoff.call_count, 1)
+
+        m.connected = True
+        m.set_charge_cutoff.side_effect = None
+        m.set_charge_cutoff.return_value = True
+        cap = self._retry(p)
+        self.assertEqual(m.set_charge_cutoff.call_count, 2)
+        m.set_charge_cutoff.assert_called_with(100.0)
+        self.assertEqual(p._write_policy_floors.call_count, 2)
+        self.assertFalse(p.store["handback_floors_owed"])
+        self.assertTrue(any("discharge floor is reset to 5%" in m_ for m_ in cap.text()),
+                        cap.text())
+        # Self Consumption was confirmed the first time and is not written again.
+        m.set_self_consumption.assert_called_once_with()
+
+        self._retry(p)                                  # paid: and not again
+        self.assertEqual(m.set_charge_cutoff.call_count, 2)
+
+    def test_a_floors_debt_alone_stands_down_for_whoever_has_the_inverter(self):
+        """The owed-only retry keeps every gate the pending one has: an import, an
+        export, a Flux claim or a VPP window writes its own floors."""
+        for label, setup in (
+                ("import running", lambda p: p.store.update({"import_active": True})),
+                ("export running", lambda p: p.store.update({"export_active": True})),
+                ("VPP window",     lambda p: p.store.update({"vpp_state": plugin.VPP_ACTIVE})),
+                ("Flux claim",     lambda p: setattr(p, "flux_executor",
+                                                     MagicMock(owns_control=True)))):
+            with self.subTest(case=label):
+                m = RA._modbus()
+                p = self._plugin(m)
+                p.store.update({"import_active": False, "vpp_handback_pending": False,
+                                "handback_floors_owed": True})
+                setup(p)
+                self._retry(p)
+                m.set_charge_cutoff.assert_not_called()
+                p._write_policy_floors.assert_not_called()
+                m.set_self_consumption.assert_not_called()
+                self.assertFalse(p.store["handback_floors_owed"])
+
     def test_a_confirmed_pause_owes_nothing(self):
         m = RA._modbus()
         p = self._plugin(m)
@@ -865,6 +1074,97 @@ class TestDawnMidWindowChangesToPanelsFirst(unittest.TestCase):
             p._drive_vpp_export(p._now)
         p.modbus.night_export.assert_not_called()
         p.modbus.daytime_export.assert_not_called()
+
+
+# ================================================================
+# Batch C audit, lesser (b) - an old forecast at night: assumed, and said as such
+# ================================================================
+
+class TestAnOldForecastAtNightIsAssumedNotSeen(unittest.TestCase):
+    """A forecast that says nothing about today cannot say it is dark, so the export
+    goes panels first: with no sun that does exactly what battery first does, and
+    with sun it does not hold the panels at zero. That is the safe answer at 1am
+    as much as at 1pm, and it stays. What was wrong is that the plugin then SAID
+    the sun was up."""
+
+    NIGHT = datetime(2026, 9, 8, 0, 30, tzinfo=timezone.utc)      # 1:30am BST
+    NOON  = datetime(2026, 9, 7, 12, 0, tzinfo=timezone.utc)      # 1pm BST
+
+    STALE = {"_dawn_times": {"2026-09-05": plugin._london_localise(datetime(2026, 9, 5, 8))},
+             "_hourly_p50_today": {"2026-09-05 08:00:00": 500, "2026-09-05 13:00:00": 5000},
+             "_hourly_p50_tomorrow": {"2026-09-06 08:00:00": 500}}
+
+    def _p(self, forecast, pv_w=0, mode=None, prev_sub=None):
+        p = TP.TestDriveVppExport()._mk(pv_w=pv_w, home_w=800, prev_sub=prev_sub)
+        p.flux_executor = None
+        p.latest_forecast_data = forecast
+        p.store["vpp_export_mode"] = mode
+        p.modbus.connected = True
+        p.modbus.daytime_export.return_value = True
+        return p
+
+    def test_at_night_an_old_forecast_still_answers_panels_first(self):
+        self.assertTrue(self._p(self.STALE)._export_is_daylight(self.NIGHT))
+        self.assertTrue(self._p({})._export_is_daylight(self.NIGHT))
+
+    def test_the_view_tells_seen_from_assumed(self):
+        whole = TP.TestDriveVppExport.solar_day_forecast()
+        dull  = {"_dawn_times": {"2026-09-06": plugin._london_localise(datetime(2026, 9, 6, 8))},
+                 "_hourly_p50_today": {"2026-09-07 12:00:00": 120, "2026-09-07 13:00:00": 300}}
+        half  = {"_dawn_times": {"2026-09-07": plugin._london_localise(datetime(2026, 9, 7, 8))},
+                 "_hourly_p50_today": {"2026-09-06 13:00:00": 5000}}
+        for forecast, when, pv_w, want in (
+                (self.STALE, self.NIGHT, 0,   "assumed"),
+                (self.STALE, self.NOON,  0,   "assumed"),
+                ({},         self.NIGHT, 0,   "assumed"),
+                (half,       self.NOON,  0,   "assumed"),
+                (whole,      self.NOON,  0,   "sun"),
+                (whole,      TP.TestDriveVppExport.MIDNIGHT, 0, "dark"),
+                (dull,       self.NOON,  40,  "dark"),
+                (dull,       self.NOON,  650, "sun")):
+            p = self._p(forecast, pv_w=pv_w)
+            self.assertEqual(p._export_daylight_view(when), want, (forecast, when, pv_w))
+            self.assertEqual(p._export_is_daylight(when), want != "dark")
+
+    def test_a_running_export_changes_once_and_does_not_say_the_sun_is_up(self):
+        p = self._p(self.STALE, mode=0x06, prev_sub="discharge")
+        with _LogCapture() as cap:
+            p._drive_vpp_export(self.NIGHT)
+        p.modbus.daytime_export.assert_called_once_with(10000)
+        self.assertEqual(p.store["vpp_export_mode"], 0x05)
+        said = cap.text()
+        self.assertEqual(len(said), 1, said)
+        self.assertNotIn("sun is up", said[0])
+        self.assertIn("forecast does not cover today", said[0])
+        self.assertIn("panels first", said[0])
+        with _LogCapture() as cap:
+            p._drive_vpp_export(self.NIGHT)
+        p.modbus.daytime_export.assert_called_once_with(10000)
+        self.assertEqual(cap.text(), [])
+
+    def test_an_export_that_starts_then_never_banks_and_says_it_is_an_assumption(self):
+        p = self._p(self.STALE)
+        with _LogCapture() as cap:
+            p._drive_vpp_export(self.NIGHT)
+        p.modbus.daytime_export.assert_called_once_with(10000)
+        p.modbus.night_export.assert_not_called()
+        p.modbus.set_self_consumption.assert_not_called()
+        self.assertEqual(p.store["vpp_export_submode"], "discharge")
+        said = cap.text()
+        self.assertEqual(len(said), 1, said)
+        self.assertIn("forecast does not cover today", said[0])
+
+    def test_with_a_forecast_that_does_cover_today_the_words_are_as_before(self):
+        p = self._p(TP.TestDriveVppExport.solar_day_forecast(), pv_w=300, mode=0x06,
+                    prev_sub="discharge")
+        with _LogCapture() as cap:
+            p._drive_vpp_export(self.NOON)
+        self.assertTrue(any("sun is up" in m for m in cap.text()), cap.text())
+        self.assertFalse(any("does not cover today" in m for m in cap.text()), cap.text())
+        q = self._p(TP.TestDriveVppExport.solar_day_forecast(), pv_w=300)
+        with _LogCapture() as cap:
+            q._drive_vpp_export(self.NOON)
+        self.assertFalse(any("does not cover today" in m for m in cap.text()), cap.text())
 
 
 # ================================================================
@@ -1165,6 +1465,91 @@ class TestThePluginSaysAnImpossibleDayOnce(unittest.TestCase):
         self.assertIn("200 kWh", said[0])
         self.assertTrue(said[0].isascii())
 
+
+
+# ================================================================
+# Batch C audit, lesser (c) - the "said once" record survives a restart
+# ================================================================
+
+class TestTheImpossibleDayIsNotSaidAgainAfterARestart(unittest.TestCase):
+    """The record of having said it lived only in memory, as (day, (names,)). It was
+    not saved, so a restart on the same day said it again; and saved as it stood
+    it would come back from JSON as [day, [names]], which never equals the tuple
+    the check compares it with, and be said again all the same."""
+
+    def _observe(self, p, pv, at):
+        with patch.object(plugin, "_local_today_str", return_value=DE.D1):
+            p._observe_energy_counters(DE._data(pv=pv, read_at=DE.MID_D1 + at))
+
+    def _impossible(self):
+        """A plugin that has just said, once, that today's solar figure is impossible."""
+        p = _mk()
+        with _LogCapture() as cap:
+            self._observe(p, 7600.0, 20)
+            self._observe(p, 7610.0, 3600)
+            p.daily_energy.anchors[DE.D1]["values"]["pv"] = 12.0     # a wrong anchor
+            for at in (3660, 3720, 3780):
+                self._observe(p, 7610.5, at)
+        self.assertEqual(len([m for m in cap.text("WARNING") if "a day cannot hold" in m]), 1)
+        self.assertEqual(p.store["energy_implausible_logged"], (DE.D1, ("pv",)))
+        return p
+
+    def _restart(self, p):
+        """Save for real, then load into a new plugin on the same folder."""
+        with patch.object(plugin, "_local_today_str", return_value=DE.D1):
+            plugin.Plugin._save_accumulators(p)
+            q = DE._mk(p.data_dir)
+            q.debug = False
+            q._load_accumulators()
+        return q
+
+    def test_the_record_is_saved_in_a_form_json_can_hold(self):
+        p = self._impossible()
+        with patch.object(plugin, "_local_today_str", return_value=DE.D1):
+            plugin.Plugin._save_accumulators(p)
+        with open(os.path.join(p.data_dir, "accumulators.json"), encoding="utf-8") as fh_:
+            self.assertEqual(json.load(fh_)["energy_implausible_logged"], [DE.D1, ["pv"]])
+
+    def test_it_comes_back_as_the_tuple_the_check_compares_with(self):
+        q = self._restart(self._impossible())
+        self.assertEqual(q.store["energy_implausible_logged"], (DE.D1, ("pv",)))
+        self.assertIsInstance(q.store["energy_implausible_logged"], tuple)
+        self.assertIsInstance(q.store["energy_implausible_logged"][1], tuple)
+
+    def test_the_same_impossible_figure_is_not_said_again(self):
+        q = self._restart(self._impossible())
+        with _LogCapture() as cap:
+            for at in (3840, 3900, 3960):
+                self._observe(q, 7610.5, at)
+        self.assertEqual([m for m in cap.text("WARNING") if "a day cannot hold" in m], [],
+                         cap.text())
+
+    def test_a_different_impossible_figure_is_still_said(self):
+        """The record names what was said. Another counter going wrong is news."""
+        q = self._restart(self._impossible())
+        q.store["energy_implausible_logged"] = plugin.Plugin._implausible_latch(
+            [DE.D1, ["grid_import"]])
+        with _LogCapture() as cap:
+            self._observe(q, 7610.5, 3840)
+        self.assertEqual(len([m for m in cap.text("WARNING") if "a day cannot hold" in m]), 1,
+                         cap.text())
+
+    def test_a_record_that_is_not_a_day_and_names_is_no_record(self):
+        latch = plugin.Plugin._implausible_latch
+        for bad in (None, "", "2026-12-06", [], ["2026-12-06"], ["2026-12-06", []],
+                    ["2026-12-06", "pv"], [20261206, ["pv"]], ["2026-12-06", [1]],
+                    {"day": "2026-12-06"}, ["2026-12-06", ["pv"], "more"]):
+            self.assertIsNone(latch(bad), repr(bad))
+        self.assertEqual(latch(["2026-12-06", ["pv", "home"]]), ("2026-12-06", ("pv", "home")))
+        self.assertEqual(latch(("2026-12-06", ("pv",)), as_json=True), ["2026-12-06", ["pv"]])
+
+    def test_a_day_with_nothing_impossible_saves_no_record(self):
+        p = _mk()
+        with _LogCapture():
+            self._observe(p, 7600.0, 20)
+            self._observe(p, 7610.0, 3600)
+        q = self._restart(p)
+        self.assertIsNone(q.store.get("energy_implausible_logged"))
 
 
 # ================================================================
@@ -1748,6 +2133,161 @@ class TestASavingSessionCreditIsNotAPartPayment(unittest.TestCase):
             got = fh.assign_credits(led, [self._credit("f1", 250, reason, title)])
             self.assertEqual(len(got), 1, (reason, title))
             self.assertEqual(self._paid(led), [250])
+
+
+# ================================================================
+# Batch C audit, lesser (a) - a Saving Session credit is not offered for ever
+# ================================================================
+
+class TestASavingSessionCreditIsNotOfferedForEver(unittest.TestCase):
+    """A credit that only a Saving Session name lets in, and whose sum fits no hour
+    and no day, was offered to the record again on every run for as long as Octopus
+    listed it. After 14 days it is left for good, and that is said once."""
+
+    # The same claim and credits as the class above: two free hours, 390p and 293p.
+    DAY     = TestASavingSessionCreditIsNotAPartPayment.DAY
+    H1      = TestASavingSessionCreditIsNotAPartPayment.H1
+    H2      = TestASavingSessionCreditIsNotAPartPayment.H2
+    _ledger = TestASavingSessionCreditIsNotAPartPayment._ledger
+    _credit = staticmethod(TestASavingSessionCreditIsNotAPartPayment._credit)
+    _paid   = TestASavingSessionCreditIsNotAPartPayment._paid
+    POSTED  = datetime(2026, 10, 5, tzinfo=timezone.utc)
+
+    def _session_credit(self, amount_p=250):
+        return self._credit("s1", amount_p, "SAVING_SESSION_REWARD", "Saving Session reward")
+
+    def _run(self, led, credits, days_after):
+        left = []
+        got  = fh.assign_credits(led, credits, now=self.POSTED + timedelta(days=days_after),
+                                 left=left)
+        return got, left
+
+    def test_inside_fourteen_days_it_is_still_waiting(self):
+        led = self._ledger()
+        for days in (0, 1, 13, 14):
+            got, left = self._run(led, [self._session_credit()], days)
+            self.assertEqual((got, left), ([], []), days)
+        self.assertEqual(led.get("left_credit_keys") or [], [])
+
+    def test_after_fourteen_days_it_is_left_and_named_once(self):
+        led = self._ledger()
+        c   = self._session_credit()
+        got, left = self._run(led, [c], 15)
+        self.assertEqual(got, [])
+        self.assertEqual(left, [c])
+        for days in (15, 16, 40):
+            self.assertEqual(self._run(led, [c], days), ([], []), days)
+        self.assertEqual(led["left_credit_keys"], [fh.credit_key(c)])
+        self.assertEqual(self._paid(led), [])
+
+    def test_once_left_it_is_not_taken_up_again_when_a_sum_later_fits(self):
+        """A part payment under a free-electricity name leaves 250p owed, which is
+        the size of the reward left three weeks ago. It is still not for this."""
+        led = self._ledger()
+        c   = self._session_credit(250)
+        self._run(led, [c], 15)
+        part = self._credit("f1", 433, "WEEKEND_HAPPY_HOUR", "Weekend Happy Hour")
+        got, left = self._run(led, [c, part], 21)
+        self.assertEqual(got, [part])
+        self.assertEqual(left, [])
+        self.assertEqual(self._paid(led), [433])
+        self.assertEqual(self._run(led, [c, part], 22), ([], []))
+        self.assertEqual(self._paid(led), [433])
+
+    def test_an_old_credit_seen_for_the_first_time_gets_its_one_try(self):
+        """The plugin was off for three weeks. A sum that fits is still taken."""
+        led = self._ledger()
+        got, left = self._run(led, [self._session_credit(390)], 21)
+        self.assertEqual(len(got), 1)
+        self.assertEqual(left, [])
+        self.assertEqual(self._paid(led), [390])
+        self.assertEqual(led.get("left_credit_keys") or [], [])
+
+    def test_with_no_claim_it_could_pay_it_is_left_the_same_way(self):
+        led = fh.new_ledger()
+        c   = self._session_credit()
+        self.assertEqual(self._run(led, [c], 3), ([], []))
+        self.assertEqual(self._run(led, [c], 15), ([], [c]))
+        self.assertEqual(self._run(led, [c], 16), ([], []))
+
+    def test_a_free_electricity_credit_is_never_left(self):
+        """One under a free-electricity name with no claim to pay waits, as it always
+        has: the meter reading it is waiting for may be the thing that is late."""
+        led  = fh.new_ledger()
+        c    = self._credit("f1", 250, "WEEKEND_HAPPY_HOUR", "Weekend Happy Hour")
+        self.assertEqual(self._run(led, [c], 60), ([], []))
+        self.assertEqual(led.get("left_credit_keys") or [], [])
+
+    def test_a_credit_with_no_date_is_not_called_old(self):
+        led = self._ledger()
+        c   = dict(self._session_credit(), posted="")
+        self.assertEqual(self._run(led, [c], 400), ([], []))
+        self.assertEqual(led.get("left_credit_keys") or [], [])
+
+    def test_a_caller_that_gives_no_date_leaves_nothing(self):
+        led = self._ledger()
+        self.assertEqual(fh.assign_credits(led, [self._session_credit()]), [])
+        self.assertEqual(led.get("left_credit_keys") or [], [])
+
+    def test_the_list_of_left_credits_does_not_grow_for_ever(self):
+        led = fh.new_ledger()
+        for n in range(fh.LEFT_KEYS_KEPT + 30):
+            self._run(led, [self._session_credit(100 + n)], 15)
+        self.assertEqual(len(led["left_credit_keys"]), fh.LEFT_KEYS_KEPT)
+
+    def test_while_it_waits_and_after_it_is_listed_where_a_person_can_see_it(self):
+        """It is not counted, so it belongs with the other credits since the hour."""
+        led = self._ledger()
+        c   = self._session_credit()
+        for days in (1, 15):
+            self._run(led, [c], days)
+            rows = fh.for_display(led, self.POSTED + timedelta(days=days), [c])
+            self.assertEqual([(o["amount_p"], o["title"]) for o in rows[0]["other_credits"]],
+                             [(250, "Saving Session reward")], days)
+
+    def test_one_that_was_counted_is_not_listed_twice(self):
+        led = self._ledger()
+        c   = self._session_credit(390)
+        self._run(led, [c], 1)
+        rows = fh.for_display(led, self.POSTED + timedelta(days=1), [c])
+        self.assertEqual(rows[0]["other_credits"], [])
+        self.assertEqual([x["amount_p"] for x in rows[0]["credits"]], [390])
+
+
+class TestThePluginSaysALeftCreditOnce(unittest.TestCase):
+
+    def _ready(self):
+        p = FHP._plugin()
+        p._record_free_hour_claims(FHP._events(ended_hours_ago=24 * 20))
+        posted = (datetime.now(timezone.utc) - timedelta(days=16)).strftime("%Y-%m-%d")
+        p.octopus = MagicMock()
+        p.octopus.get_import_kwh_between.return_value = 16.0
+        p.octopus.get_account_credits.return_value = [
+            {"id": "s1", "posted": posted, "amount_p": 250, "title": "Saving Session reward",
+             "reason": "SAVING_SESSION_REWARD", "reversed": False}]
+        return p, posted
+
+    def test_it_is_said_once_in_words_and_survives_a_restart(self):
+        p, posted = self._ready()
+        with _LogCapture() as cap:
+            p._check_free_hour_credits()
+            p._check_free_hour_credits()
+        said = [m for m in cap.text() if "Saving Session" in m]
+        self.assertEqual(len(said), 1, cap.text())
+        day = datetime.strptime(posted, "%Y-%m-%d")
+        self.assertIn(f"\u00a32.50 on {day.strftime('%A')} {day.day} {day.strftime('%B')}", said[0])
+        self.assertIn("14 days", said[0])
+        self.assertTrue(said[0].replace("\u00a3", "").isascii())
+        for banned in ("|", "="):
+            self.assertNotIn(banned, said[0])
+        # The record on disk remembers, so a restart does not say it again.
+        self.assertEqual(len(FHP._ledger(p)["left_credit_keys"]), 1)
+        q = FHP._plugin()
+        q.data_dir = p.data_dir
+        q.octopus  = p.octopus
+        with _LogCapture() as cap:
+            q._check_free_hour_credits()
+        self.assertEqual([m for m in cap.text() if "Saving Session" in m], [])
 
 
 # ================================================================

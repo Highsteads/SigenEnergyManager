@@ -3,9 +3,13 @@
 # Filename:    axle_email.py
 # Description: Parse an Axle "Recent grid event - results are in!" settlement
 #              email into the payload shape vpp_ledger.import_axle_payload takes.
-# Author:      CliveS & Claude Opus 5
-# Date:        05-09-2026 23:40
-# Version:     1.1  (5.145.1: the out-of-range refusal writes the pound sign)
+# Author:      CliveS & Claude Opus 5; 1.2 Claude Fable 5.2
+# Date:        05-09-2026 23:40; 1.2 06-12-2026
+# Version:     1.2  (06-12-2026, deep review: the raw-byte prefilter looks only for
+#              "axle.energy", in any case, in the first 16 KB, and the subject is
+#              tested after the headers are parsed; a day with two windows is
+#              settled by the kWh or refused by name, never keyed to the first)
+#              1.1  (5.145.1: the out-of-range refusal writes the pound sign)
 #
 # WHY THIS EXISTS
 # ---------------
@@ -171,12 +175,64 @@ def event_date_from_body(text, received_at):
     return guess
 
 
+# How much nearer the stated kWh must be to one window's own figure than to the
+# next nearest before the mail is keyed to it. Across the settled events the
+# plugin's in-window figure sits about 0.17 kWh from Axle's, so two windows whose
+# own figures are within a few tenths of each other cannot be told apart by it.
+WINDOW_KWH_MARGIN = 0.5
+
+
+def _join_and(items):
+    """'a', 'a and b', 'a, b and c'."""
+    items = [str(i) for i in items]
+    if len(items) <= 1:
+        return "".join(items)
+    return ", ".join(items[:-1]) + " and " + items[-1]
+
+
+def _choose_window(found, kwh):
+    """((start_iso, end_iso) or None, the start times when it cannot be decided).
+
+    `found` is what window_lookup returned: None, one (start, end) pair, or a
+    list of (start, end, our_kwh) candidates for a date with several events.
+    With several, the mail is keyed to the candidate whose own kWh is nearest
+    the mail's figure, but only when every candidate has a figure and the
+    nearest wins by WINDOW_KWH_MARGIN. Otherwise nothing is chosen: the first
+    match used to be taken, so both mails of a two-event day were filed against
+    one window, each overwriting the other's money on every scan.
+    """
+    if not found:
+        return None, []
+    if isinstance(found, tuple) and len(found) == 2 and not isinstance(found[0], (tuple, list)):
+        return (found[0], found[1]), []
+    cands = [c for c in found if isinstance(c, (tuple, list)) and len(c) >= 2]
+    if not cands:
+        return None, []
+    if len(cands) == 1:
+        return (cands[0][0], cands[0][1]), []
+
+    starts = [str(c[0])[:16] for c in cands]
+    scored = []
+    for c in cands:
+        own = c[2] if len(c) > 2 else None
+        if isinstance(own, bool) or not isinstance(own, (int, float)) or kwh is None:
+            return None, starts
+        scored.append((abs(float(own) - kwh), c))
+    scored.sort(key=lambda pair: pair[0])
+    if scored[1][0] - scored[0][0] < WINDOW_KWH_MARGIN:
+        return None, starts
+    best = scored[0][1]
+    return (best[0], best[1]), []
+
+
 def parse_settlement_email(sender, subject, body, received_at, window_lookup=None):
     """Turn one settlement email into an import_axle_payload payload.
 
     window_lookup(date) -> (start_iso, end_iso) or None. The plugin passes a
     lookup over its OWN ledger rows, because it drove the window and already
-    knows it to the second; the email only draws it inside a chart image.
+    knows it to the second; the email only draws it inside a chart image. For
+    a date with more than one event it may return a list of
+    (start_iso, end_iso, our_kwh) instead; see _choose_window.
 
     Returns {"payload": dict|None, "note": str, "window": tuple|None}. `payload`
     is None whenever the message is not a settlement mail or could not be
@@ -200,15 +256,22 @@ def parse_settlement_email(sender, subject, body, received_at, window_lookup=Non
     # themselves stay in their original order, so which refusal fires for a
     # given message is unchanged - only what rides along with it.
     event_date = event_date_from_body(text, received_at)
-    window = window_lookup(event_date) if (window_lookup and event_date) else None
+    found = window_lookup(event_date) if (window_lookup and event_date) else None
+
+    # Review 06-12-2026 (finding 53): the lookup may answer with SEVERAL windows,
+    # [(start, end, our_kwh), ...], when the plugin drove more than one event on
+    # that local date. The mail names only the date, so the kWh it states is the
+    # one thing that can say which event it is about. See _choose_window.
+    m_kwh = _RE_KWH.search(text)
+    kwh_stated = abs(float(m_kwh.group(1))) if m_kwh else None
+    window, ambiguous = _choose_window(found, kwh_stated)
 
     def _refuse(note):
         return {"payload": None, "note": note, "window": window}
 
-    m_kwh = _RE_KWH.search(text)
     if not m_kwh:
         return _refuse("no exported kWh figure in the body")
-    kwh = abs(float(m_kwh.group(1)))     # the nil template writes it as -0.00
+    kwh = kwh_stated                     # abs(): the nil template writes it as -0.00
 
     rate = None
     m_rate = _RE_RATE_LINE.search(text)
@@ -248,6 +311,10 @@ def parse_settlement_email(sender, subject, body, received_at, window_lookup=Non
     if event_date is None:
         return _refuse("no event date in the body")
 
+    if ambiguous:
+        return _refuse(f"settled {kwh} kWh for {event_date.isoformat()}, a day with "
+                       f"{len(ambiguous)} events (starting {_join_and(ambiguous)}), and the "
+                       f"figure does not say which one it is for, so the row cannot be keyed")
     if not window:
         return _refuse(f"settled {kwh} kWh for {event_date.isoformat()} but this plugin has "
                        f"no record of driving a window that day, so the row cannot be keyed")
@@ -290,7 +357,17 @@ def parse_settlement_email(sender, subject, body, received_at, window_lookup=Non
 
 MAIL_ROOT_GLOB = "~/Library/Mail/V*"
 SCAN_WINDOW_DAYS = 45          # a settlement lands ~3 days after its event
-_PREFILTER = (b"noreply@axle.energy", b"results are in")
+
+# The cheap test made on the raw bytes before a message is parsed (review
+# 06-12-2026). It used to need b"noreply@axle.energy" AND b"results are in",
+# exactly as written, in the first 4 KB. A subject sent RFC 2047 encoded, or in
+# another case, or pushed past 4 KB by a long run of Received, ARC and DKIM
+# headers, was dropped here without a word, and the missing event showed up only
+# a week later as a pending-settlement alarm. Now the bytes need only name the
+# sender's domain, in any case, anywhere in the first 16 KB; whether it is a
+# settlement mail is decided by is_settlement_email on the parsed headers.
+_PREFILTER       = b"axle.energy"
+_PREFILTER_BYTES = 16384
 
 
 def mail_roots(root_glob=MAIL_ROOT_GLOB):
@@ -304,7 +381,9 @@ def iter_settlement_messages(root_glob=MAIL_ROOT_GLOB, since_days=SCAN_WINDOW_DA
 
     Two cheap filters before anything is parsed, because the store here holds
     16,000 messages and this runs on the plugin's only thread: an mtime window,
-    then a 4 KB prefilter on the raw bytes. A full walk measured 1.64 s.
+    then a prefilter on the first 16 KB of raw bytes (see _PREFILTER). A full
+    walk measured 1.64 s with the old 4 KB read. Only messages that
+    is_settlement_email accepts, on their parsed From and Subject, are yielded.
 
     Never raises. An unreadable store, a malformed message, a permission change
     — each is skipped, because a mail scan must not be able to take the plugin
@@ -321,8 +400,8 @@ def iter_settlement_messages(root_glob=MAIL_ROOT_GLOB, since_days=SCAN_WINDOW_DA
                     if os.path.getmtime(path) < cutoff:
                         continue
                     with open(path, "rb") as fh:
-                        head = fh.read(4096)
-                        if not all(tok in head for tok in _PREFILTER):
+                        head = fh.read(_PREFILTER_BYTES)
+                        if _PREFILTER not in head.lower():
                             continue
                         raw = head + fh.read()
                 except (OSError, ValueError):
@@ -330,7 +409,13 @@ def iter_settlement_messages(root_glob=MAIL_ROOT_GLOB, since_days=SCAN_WINDOW_DA
                 try:
                     nl = raw.index(b"\n")
                     msg = email.message_from_bytes(raw[nl + 1:], policy=email.policy.default)
+                    sender  = str(msg.get("From") or "")
+                    subject = str(msg.get("Subject") or "")
                 except Exception:
+                    continue
+                # The parsed headers decide, so an encoded or re-cased subject
+                # is read as a person would read it.
+                if not is_settlement_email(sender, subject):
                     continue
                 body = ""
                 try:
@@ -347,4 +432,4 @@ def iter_settlement_messages(root_glob=MAIL_ROOT_GLOB, since_days=SCAN_WINDOW_DA
                     received = email.utils.parsedate_to_datetime(msg.get("Date"))
                 except Exception:
                     received = None
-                yield (str(msg.get("From") or ""), str(msg.get("Subject") or ""), body, received)
+                yield (sender, subject, body, received)

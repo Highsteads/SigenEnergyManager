@@ -125,13 +125,8 @@ class DashboardMixin:
             profile        = store.get("consumption_profile", []) or []
             tomorrow_need  = sum(profile) if len(profile) == 48 else 22.0
             tomorrow_surplus = max(0.0, tomorrow_solar - tomorrow_need)
-            export_rate_p  = DEFAULT_EXPORT_RATE_P
-            try:
-                rates_export = float(rates.get("export_rate_p", 0.0))
-                if rates_export > 0:
-                    export_rate_p = rates_export
-            except (TypeError, ValueError):
-                pass
+            # The price this minute, not the copy the half-hourly refresh left.
+            export_rate_p  = self._export_rate_live_p()
             # On a banded export tariff the surplus is midday sun, so it is valued
             # at the band covering noon tomorrow, not whichever band is live now
             # (at 17:00 that was the 27.7p peak, overstating it nearly threefold).
@@ -502,13 +497,7 @@ class DashboardMixin:
         except (TypeError, ValueError):
             yi = datetime.now().year
         # Resolve export rate same as in get_dashboard_data
-        export_rate_p = DEFAULT_EXPORT_RATE_P
-        try:
-            rates_export = float((self.latest_rates_data or {}).get("export_rate_p", 0.0))
-            if rates_export > 0:
-                export_rate_p = rates_export
-        except (TypeError, ValueError):
-            pass
+        export_rate_p = self._export_rate_live_p()
         # Best-effort current import rate for fallback
         fallback_rate = None
         try:

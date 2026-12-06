@@ -555,6 +555,27 @@ class TariffsMixin:
             pass
         return DEFAULT_EXPORT_RATE_P
 
+    def _export_rate_live_p(self):
+        """The export price this minute, for anything that shows it or reasons with it.
+
+        The copy in latest_rates_data is written once per rate refresh, every
+        half hour, so a reader of that copy quoted the band before for up to
+        half an hour after 4pm and 7pm. The answer is local and cheap to work
+        out, so the manager's snapshot, the dashboard and the published
+        variables ask for it here each time. Never raises: a reader that only
+        wants a price must not fail on it."""
+        try:
+            return float(self._export_rate_now_p())
+        except Exception as exc:                            # noqa: BLE001
+            self.logger.debug(f"[Tariff] live export price unavailable: {exc!r}")
+        try:
+            published = float((self.latest_rates_data or {}).get("export_rate_p", 0.0))
+            if published > 0:
+                return published
+        except (TypeError, ValueError):
+            pass
+        return DEFAULT_EXPORT_RATE_P
+
     def _import_rate_and_basis(self, date_str, fallback_p):
         """(rate, basis) for one day's imports. Mirror of _export_rate_and_basis."""
         return self._banded_rate_and_basis("import", date_str, fallback_p)
@@ -783,7 +804,7 @@ class TariffsMixin:
                 continue
             date_str = str(rec.get("date") or "")
             for side, (rate_key, basis_key) in self._RATE_FIELDS.items():
-                if rec.get(basis_key) != "provisional":
+                if not self._awaits_a_published_price(rec, rate_key, basis_key):
                     continue
                 try:
                     weighted, _why = self._banded_rate_for_day(side, date_str)
@@ -807,12 +828,13 @@ class TariffsMixin:
                 for rec in fresh:
                     if not isinstance(rec, dict) or str(rec.get("date") or "") != date_str:
                         continue
-                    if rec.get(basis_key) != "provisional":
+                    if not self._awaits_a_published_price(rec, rate_key, basis_key):
                         continue
                     old = rec.get(rate_key)
+                    if rec.get(basis_key) == "provisional":
+                        rec[f"{rate_key}_provisional"] = old
                     rec[rate_key]  = weighted
                     rec[basis_key] = "weighted"
-                    rec[f"{rate_key}_provisional"] = old
                     self._resettle_day_money(rec)
                     done.append((date_str, side, weighted, old))
             return len(done)
@@ -828,10 +850,36 @@ class TariffsMixin:
                 shown = f"{shown.day} {shown:%B}"
             except ValueError:
                 shown = date_str
-            log(f"[Economics] {shown} re-priced at the {side} prices Octopus has now "
-                f"published: {float(weighted):.2f}p a kWh, in place of the provisional "
-                f"{float(old or 0):.2f}p.")
+            if old is None:
+                log(f"[Economics] {shown} now has an {side} price: {float(weighted):.2f}p "
+                    f"a kWh, weighed from its half-hour record. It was recorded with "
+                    f"no price because that record was missing at the time.")
+            else:
+                log(f"[Economics] {shown} re-priced at the {side} prices Octopus has now "
+                    f"published: {float(weighted):.2f}p a kWh, in place of the provisional "
+                    f"{float(old):.2f}p.")
         return changed
+
+    @staticmethod
+    def _awaits_a_published_price(rec, rate_key, basis_key):
+        """True for a history row whose rate on one side should be weighed again.
+
+        A "provisional" day was valued at the last published day's prices. An
+        "estimated" day with no rate at all could not be weighed when it was
+        recorded (no half-hour record); it is tried again so that it gets a
+        price of its own, where the cost settle would otherwise have had only
+        the ledger's single band to give it. An estimate that does carry a
+        figure stands."""
+        basis = rec.get(basis_key)
+        if basis == "provisional":
+            return True
+        if basis != "estimated":
+            return False
+        try:
+            float(rec.get(rate_key))
+        except (TypeError, ValueError):
+            return True
+        return False
 
     @staticmethod
     def _export_price_over(a, b, spans):

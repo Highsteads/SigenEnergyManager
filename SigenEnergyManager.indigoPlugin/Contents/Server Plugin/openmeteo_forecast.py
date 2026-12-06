@@ -946,9 +946,14 @@ class OpenMeteoForecast:
         if not day or raw_total < BLEND_MIN_RAW_KWH or day["total"] <= 0:
             return None
         factor = day["total"] / raw_total
+        # Every hour of the blend is written, including one the raw series
+        # lacks (the default model sent no figure for it, so the fetch dropped
+        # the hour). Written only where the bucket already had the hour, the
+        # bucket came up short by that hour's blended yield: its sum x factor
+        # no longer gave the blend's total, and remaining-today and the hourly
+        # PV integrals under-read by up to a midday hour.
         for key, kwh in day["hourly"].items():
-            if key in bucket:
-                bucket[key] = int(round(kwh / factor * 1000))
+            bucket[key] = int(round(kwh / factor * 1000))
         return factor
 
     @staticmethod

@@ -3,9 +3,20 @@
 # Filename:    octopus_api.py
 # Description: Octopus Energy API client - tariff rates for Tracker/Go/Flux/iGo/iFlux
 #              and historical consumption profile for overnight drain prediction
-# Author:      CliveS & Claude Opus 4.8
-# Date:        02-10-2026
-# Version:     1.8 (02-11-2026: get_import_rate_at, the published price for a past moment)
+# Author:      CliveS & Claude Opus 4.8; 1.9 Claude Fable 5.2
+# Date:        02-10-2026; 1.9 06-12-2026
+# Version:     1.9 (06-12-2026: deep review batch E, see below)
+#
+# v1.9 (06-12-2026) — deep review. The rate caches carry the London day they were
+#   filled on: a day-old entry is a miss, and when the refetch fails yesterday's entry
+#   is served only as what it said about today (its "tomorrow"), never as today's.
+#   A failed Flexible rate is no longer cached as an answer. get_import_rate_at
+#   answers None under a tariff override and otherwise prices a past moment on the
+#   agreement in force then. A Happy Hour booking error is a permanent refusal only
+#   for a known refusal code or wording, or after three hourly tries. The Kraken
+#   tariff fallback survives explicit nulls and purges a dead token. A next-page
+#   link is followed only inside the Octopus API, and a missing later page is a
+#   failure, not a short list. The unused get_consumption_profile is gone.
 #
 # v1.8 (02-11-2026) — get_import_rate_at reads the price Octopus published for a past
 #   moment, for a free hour older than the plugin's own two-day band list.
@@ -97,7 +108,6 @@ REQUEST_TIMEOUT   = 15   # seconds
 # Cache TTLs
 RATES_CACHE_TTL       = 1800   # 30 min - rates change daily but check frequently for tomorrow
 RATES_NEG_CACHE_TTL   = 120    # 2 min - debounce failed rate/tariff fetches (keep last good)
-CONSUMPTION_CACHE_TTL = 86400  # 24 hours - consumption profile updated daily
 FINANCIALS_CACHE_TTL  = 1800   # 30 min - standing/unit rates change at most daily; balance slowly
 FINANCIALS_NEG_CACHE_TTL = 120 # 2 min - debounce failures so /api/status can't hammer Kraken
 FINANCIALS_FAIL_WARN_COUNT = 5    # consecutive failures before one WARNING at default level
@@ -283,6 +293,20 @@ _ALREADY_BOOKED_RE = re.compile(
     re.IGNORECASE)
 _BOOKING_LIMIT_RE = re.compile(r"\b(?:maximum|max|limit|no\s+more|too\s+many|other)\b",
                                re.IGNORECASE)
+
+# What makes a Happy Hour booking error a refusal of THIS slot, to be given up on,
+# and not a fault that may have passed in an hour (review 06-12-2026). The two
+# codes are the ones this backend has been seen to give for a Saving Sessions
+# event: OE-1305 (no such event, measured 22-Sep-2026) and OE-1308 (ineligible or
+# full, measured 10-Sep-2026 on the join). The words cover a refusal whose code
+# has not been seen. Anything else is retried, and given up on only after
+# BOOKING_UNKNOWN_REFUSAL_TRIES answers the same way.
+_BOOKING_REFUSAL_CODES = frozenset({"OE-1305", "OE-1308"})
+_BOOKING_REFUSAL_RE = re.compile(
+    r"\b(?:full|fully\s+booked|not\s+found|could\s+not\s+be\s+found|ended|finished|"
+    r"closed|ineligible|not\s+eligible|insufficient|not\s+(?:have\s+)?enough|too\s+few)\b", re.I)
+BOOKING_UNKNOWN_REFUSAL_TRIES = 3
+
 
 class OctopusApiError(Exception):
     pass
@@ -521,8 +545,6 @@ class OctopusAPI:
 
         # In-memory cache
         self._rates_cache      = {}     # tariff_key -> {data, cached_at}
-        self._profile_cache    = None   # consumption profile
-        self._profile_cache_at = 0.0
         self._tariff_cache     = None   # detected tariff info
         self._tariff_cache_at  = 0.0
         self._kraken_token     = None
@@ -852,27 +874,6 @@ class OctopusAPI:
                     if k.startswith("agile_") and k[len("agile_"):] < cutoff]:
             del self._rates_cache[key]
         return result
-
-    # ================================================================
-    # Public: Consumption Profile
-    # ================================================================
-
-    def get_consumption_profile(self, days=30, force=False):
-        """Fetch 30-day consumption history and return 48-slot daily average profile.
-
-        Returns list of 48 floats: average kWh per half-hour slot
-        (slot 0 = 00:00-00:30, slot 1 = 00:30-01:00, ..., slot 47 = 23:30-00:00).
-        Falls back to UK typical flat profile if insufficient data.
-        """
-        now = time.time()
-        if (not force and self._profile_cache
-                and now - self._profile_cache_at < CONSUMPTION_CACHE_TTL):
-            return self._profile_cache
-
-        profile = self._fetch_consumption_profile(days)
-        self._profile_cache    = profile
-        self._profile_cache_at = now
-        return profile
 
     # ================================================================
     # Public: Export-MPAN consumption (v5.19+)
@@ -1494,9 +1495,23 @@ class OctopusAPI:
         """The import price Octopus published for a moment, pence inc VAT as it stood
         then, or None. For an hour already past: the plugin's own band list only holds
         today and tomorrow."""
+        if when_utc is None:
+            return None
+        # Review 06-12-2026 (finding 60). The price is the one on the agreement in
+        # force AT THAT MOMENT, not on today's. Under a tariff override the
+        # "current tariff" is a rehearsal, not what was billed, so there is no
+        # answer. Otherwise the account's own list of agreements for this house's
+        # import meter says which tariff covered the moment; if the account
+        # cannot be read, or no single agreement covers it, the price is not
+        # known, and the caller asks again later.
         tariff = self.get_current_tariff() or {}
-        product_code, tariff_code = tariff.get("product_code"), tariff.get("tariff_code")
-        if not product_code or not tariff_code or when_utc is None:
+        if tariff.get("overridden"):
+            return None
+        tariff_code = self._import_tariff_code_at(when_utc)
+        if not tariff_code:
+            return None
+        product_code = self._product_from_tariff_code(tariff_code)
+        if not product_code:
             return None
         tz = london_tz()
         if tz is None:
@@ -1514,6 +1529,35 @@ class OctopusAPI:
             except (KeyError, TypeError, ValueError):
                 continue
         return None
+
+    def _import_tariff_code_at(self, when_utc):
+        """The tariff code of this house's import agreement in force at a moment.
+
+        None when the account cannot be read, when the import meter cannot be
+        told from the others, or when no single dated agreement covers the
+        moment. Never the current agreement as a stand-in for an older one.
+        """
+        history = (self.get_account_agreements() or {}).get("import_agreements")
+        if not history:
+            return None
+        covering = []
+        for ag in history:
+            if not isinstance(ag, dict):
+                continue
+            try:
+                start = datetime.fromisoformat(str(ag["valid_from"]).replace("Z", "+00:00"))
+                if start.tzinfo is None or start > when_utc:
+                    continue
+                end = ag.get("valid_to")
+                if end:
+                    end = datetime.fromisoformat(str(end).replace("Z", "+00:00"))
+                    if end.tzinfo is None or end <= when_utc:
+                        continue
+            except (KeyError, ValueError, TypeError):
+                continue
+            if ag.get("tariff_code"):
+                covering.append(str(ag["tariff_code"]))
+        return covering[0] if len(set(covering)) == 1 else None
 
     def get_import_kwh_between(self, start_utc, end_utc):
         """Metered grid import between two instants, from Octopus's own half-hourly
@@ -1686,9 +1730,11 @@ class OctopusAPI:
         tokens back is NOT documented and has not been measured, so nothing in
         the plugin cancels — a booking is made only when it is meant.
 
-        Any refusal Octopus gives (a full slot, a finished event, too few tokens)
-        is `permanent` for THIS slot. The caller picks another slot rather than
-        asking again every hour. Network, HTTP and auth failures are transient.
+        A refusal Octopus gives in a code or words known to be one (a full slot,
+        a finished event, too few tokens) is `permanent` for THIS slot. The caller
+        picks another slot rather than asking again every hour. Network, HTTP and
+        auth failures are transient, and so is an error that is not recognised,
+        until it has come back BOOKING_UNKNOWN_REFUSAL_TRIES times running.
         """
         blank = {"ok": False, "already": False, "permanent": False, "reason": ""}
         if not event_code:
@@ -1735,7 +1781,10 @@ class OctopusAPI:
             ext    = err.get("extensions") or {}
             code   = ext.get("errorCode") or "?"
             detail = (ext.get("reason") or err.get("message") or "").strip()
-            if code == "OE-0102":
+            if code == "OE-0102" or str(code).startswith("KT-CT-11"):
+                # OE-0102 is this host's "invalid Authorization header"; KT-CT-11xx
+                # is Kraken's family for an expired or bad token. Either way the
+                # token is dropped and the booking is tried again.
                 self._kraken_token = None
                 return dict(blank, reason=f"auth rejected ({code}): {detail}")
             if _ALREADY_BOOKED_RE.search(detail) and not _BOOKING_LIMIT_RE.search(detail):
@@ -1746,10 +1795,28 @@ class OctopusAPI:
                 # "You have already booked the maximum number of slots" is a
                 # refusal; read as a booking it would have the battery import at
                 # the day rate in an hour that is not free.
+                self._booking_unknown_refusals().pop(event_code, None)
                 return {"ok": True, "already": True, "permanent": False,
                         "reason": "already booked"}
-            return dict(blank, permanent=True,
-                        reason=f"Octopus refused ({code}): {detail}")
+            # Review 06-12-2026 (finding 58): only a KNOWN refusal is permanent on
+            # sight. Every other error used to be, so one internal error from the
+            # backend during a Sunday booking gave the slot up for good. An error
+            # nobody has seen is retried within the hour, as a session join is,
+            # and counts as a refusal only once it has come back
+            # BOOKING_UNKNOWN_REFUSAL_TRIES times running for the same slot, so a
+            # real refusal in words not listed here cannot be asked for ever.
+            if (code in _BOOKING_REFUSAL_CODES or _BOOKING_LIMIT_RE.search(detail)
+                    or _BOOKING_REFUSAL_RE.search(detail)):
+                return dict(blank, permanent=True,
+                            reason=f"Octopus refused ({code}): {detail}")
+            seen  = self._booking_unknown_refusals()
+            tries = seen.get(event_code, 0) + 1
+            seen[event_code] = tries
+            if tries >= BOOKING_UNKNOWN_REFUSAL_TRIES:
+                return dict(blank, permanent=True,
+                            reason=(f"Octopus answered the same way {tries} times running "
+                                    f"({code}): {detail}"))
+            return dict(blank, reason=f"{code}: {detail}")
 
         data   = ((payload or {}).get("data") or {}).get(
             "bookSavingSessionsWeekendHappyHourEvent") or {}
@@ -1762,23 +1829,61 @@ class OctopusAPI:
 
         # Tokens and the joined flag both changed; drop the cached read.
         self._saving_sessions_cache_at = 0.0
+        self._booking_unknown_refusals().pop(event_code, None)
         return {"ok": True, "already": False, "permanent": False, "reason": "booked"}
+
+    def _booking_unknown_refusals(self):
+        """event code -> how many times running an unrecognised error has come back."""
+        seen = getattr(self, "_booking_unknown_seen", None)
+        if seen is None:
+            seen = self._booking_unknown_seen = {}
+        return seen
 
     # ================================================================
     # Internal: Tracker Rates
     # ================================================================
 
+    def _dated_cache(self, cache_key):
+        """(entry or None, age in London days or None) for one rate-cache entry.
+
+        Review 06-12-2026 (finding 57). The entries for "today" and "tomorrow"
+        carried no date, so the one filled at 23:50 was served as today's until
+        00:20, and for as long as Octopus could not be reached after that. Each
+        entry now records the London day it was filled on. Age 0 is today's
+        entry; 1 is yesterday's, whose "tomorrow" is today; anything else, or an
+        entry with no day on it, has nothing to say about today.
+        """
+        cached = self._rates_cache.get(cache_key)
+        if not cached:
+            return None, None
+        day = cached.get("day")
+        try:
+            age = (self._london_today() - day).days
+        except TypeError:
+            age = None
+        return cached, age
+
     def _get_tracker_rates(self, force=False):
         """Fetch Tracker rates for today and (if published) tomorrow."""
         cache_key = "tracker_rates"
         now = time.time()
-        cached = self._rates_cache.get(cache_key)
-        if not force and cached and now - cached["cached_at"] < RATES_CACHE_TTL:
+        cached, age = self._dated_cache(cache_key)
+        if not force and age == 0 and now - cached["cached_at"] < RATES_CACHE_TTL:
             return cached["data"]
+        # What may be served when the fetch cannot be made. Today's own entry as
+        # it stands. Yesterday's entry knows today's price only as its
+        # "tomorrow"; its "today" was yesterday's price and is never today's.
+        if age == 0:
+            last_good = cached["data"]
+        elif age == 1:
+            last_good = {"today_p": (cached["data"] or {}).get("tomorrow_p"),
+                         "tomorrow_p": None}
+        else:
+            last_good = {"today_p": None, "tomorrow_p": None}
         # Failure debounce: after a recent failed fetch serve the last good
         # value without re-hitting the network on every call.
         if not force and now - self._rates_neg_at.get(cache_key, 0.0) < RATES_NEG_CACHE_TTL:
-            return cached["data"] if cached else {"today_p": None, "tomorrow_p": None}
+            return last_good
 
         product_code = self._find_product_code(TARIFF_TRACKER)
         if not product_code:
@@ -1805,9 +1910,10 @@ class OctopusAPI:
             # the debounce retries, instead of pinning the failure for the
             # full 30-min positive TTL (mirrors the v1.2 financials pattern).
             self._rates_neg_at[cache_key] = now
-            return cached["data"] if cached else result
+            return last_good
         self._rates_neg_at.pop(cache_key, None)
-        self._rates_cache[cache_key] = {"data": result, "cached_at": now}
+        self._rates_cache[cache_key] = {"data": result, "cached_at": now,
+                                        "day": self._london_today()}
         return result
 
     def _warn_no_tz(self):
@@ -1846,14 +1952,26 @@ class OctopusAPI:
         """
         cache_key = "active_schedule"
         now = time.time()
-        cached = self._rates_cache.get(cache_key)
-        if not force and cached and now - cached["cached_at"] < RATES_CACHE_TTL:
+        cached, age = self._dated_cache(cache_key)
+        if not force and age == 0 and now - cached["cached_at"] < RATES_CACHE_TTL:
             return cached["data"]
+        # What may be served when the fetch cannot be made (finding 57). These
+        # slots carry dates. Yesterday's entry holds today's slots as its
+        # "tomorrow"; served as it stood, yesterday's slots went out as today's
+        # and today's as tomorrow's. Older than that, nothing in it is today's.
+        if age == 0:
+            last_good = cached["data"]
+        elif age == 1:
+            last_good = {"product_code":   (cached["data"] or {}).get("product_code"),
+                         "today_slots":    list((cached["data"] or {}).get("tomorrow_slots") or []),
+                         "tomorrow_slots": []}
+        else:
+            last_good = None
         # Failure debounce: after a recent failed fetch serve the last good
         # value without re-hitting the network on every call.
         if not force and now - self._rates_neg_at.get(cache_key, 0.0) < RATES_NEG_CACHE_TTL:
-            if cached:
-                return cached["data"]
+            if last_good is not None:
+                return last_good
             return {"product_code": None, "today_slots": [], "tomorrow_slots": []}
 
         tariff_info  = self.get_current_tariff(force=force) or {}
@@ -1877,9 +1995,10 @@ class OctopusAPI:
             # the full 30-min positive TTL. (Tomorrow's slots being empty is
             # normal before ~16:00 and does NOT indicate failure.)
             self._rates_neg_at[cache_key] = now
-            return cached["data"] if cached else result
+            return last_good if last_good is not None else result
         self._rates_neg_at.pop(cache_key, None)
-        self._rates_cache[cache_key] = {"data": result, "cached_at": now}
+        self._rates_cache[cache_key] = {"data": result, "cached_at": now,
+                                        "day": today_date}
         return result
 
     # ================================================================
@@ -1890,8 +2009,13 @@ class OctopusAPI:
         """Fetch time-of-use rates for Go or Flux tariff."""
         cache_key = f"tou_{tariff_key}"
         now = time.time()
-        cached = self._rates_cache.get(cache_key)
-        if not force and cached and now - cached["cached_at"] < RATES_CACHE_TTL:
+        # Finding 57: an entry filled on an earlier London day is refetched, not
+        # served as fresh. It is still what is served when the refetch FAILS,
+        # however old: this result holds no dates, only the band times and
+        # prices, which repeat every day on these tariffs, and without it the
+        # cheap window vanishes and the 2am charge with it (review 02-10-2026).
+        cached, age = self._dated_cache(cache_key)
+        if not force and age == 0 and now - cached["cached_at"] < RATES_CACHE_TTL:
             return cached["data"]
         # review 02-10-2026: a failed refetch used to return {} — the Flux bands and
         # cheap window vanished, the manager's cheap-window and reserve charges held,
@@ -1937,7 +2061,7 @@ class OctopusAPI:
         result = self._parse_tou_slots(slots, window)
 
         self._rates_neg_at.pop(cache_key, None)
-        self._rates_cache[cache_key] = {"data": result, "cached_at": now}
+        self._rates_cache[cache_key] = {"data": result, "cached_at": now, "day": today}
         return result
 
     def _get_flexible_rate(self, tariff_info=None, force=False):
@@ -1951,9 +2075,17 @@ class OctopusAPI:
         """
         cache_key = "flexible_rate"
         now = time.time()
-        cached = self._rates_cache.get(cache_key)
-        if not force and cached and now - cached["cached_at"] < RATES_CACHE_TTL:
+        cached, age = self._dated_cache(cache_key)
+        if not force and age == 0 and now - cached["cached_at"] < RATES_CACHE_TTL:
             return cached["data"]
+        # A flat rate that changes a few times a year: the last one read is the
+        # best answer while a read is failing, whatever day it was read on.
+        last_good = cached["data"] if cached else {"today_p": None}
+        neg_at = getattr(self, "_rates_neg_at", None)
+        if neg_at is None:
+            neg_at = self._rates_neg_at = {}
+        if not force and now - neg_at.get(cache_key, 0.0) < RATES_NEG_CACHE_TTL:
+            return last_good
 
         if not tariff_info:
             tariff_info = self.get_current_tariff()
@@ -1967,9 +2099,16 @@ class OctopusAPI:
 
         rate   = self._fetch_current_rate(product_code, tariff_code)
         result = {"today_p": rate}
-        self._rates_cache[cache_key] = {"data": result, "cached_at": now}
-        if rate is not None:
-            self.logger.debug(f"Flexible rate: {rate:.4f}p/kWh ({product_code})")
+        if rate is None:
+            # Review 06-12-2026 (finding 116): a failed read used to be cached
+            # as the answer for 30 minutes. It is not an answer: keep the last
+            # good rate, and ask again after the short debounce.
+            neg_at[cache_key] = now
+            return last_good
+        neg_at.pop(cache_key, None)
+        self._rates_cache[cache_key] = {"data": result, "cached_at": now,
+                                        "day": self._london_today()}
+        self.logger.debug(f"Flexible rate: {rate:.4f}p/kWh ({product_code})")
         return result
 
     @staticmethod
@@ -2335,18 +2474,25 @@ class OctopusAPI:
             except ValueError as e:
                 self.logger.debug(f"Kraken tariff query malformed JSON: {e}")
                 return None
-            agreements = (
-                (payload or {})
-                .get("data", {})
-                .get("account", {})
-                .get("electricityAgreements", [])
-            )
+            # Review 06-12-2026 (finding 59): `or {}` at every level. GraphQL
+            # answers an auth or resolver error with HTTP 200 and "data": null
+            # or "account": null, and a .get() default does not stand in for an
+            # explicit null: the chain raised AttributeError, the except below
+            # swallowed it, and the purge on the next line was never reached,
+            # so a dead token was resent for up to 55 minutes.
+            if not isinstance(payload, dict):
+                payload = {}
+            account = (payload.get("data") or {}).get("account") or {}
+            agreements = account.get("electricityAgreements") if isinstance(account, dict) else None
+            if not isinstance(agreements, list):
+                agreements = []
             if not agreements and (payload or {}).get("errors"):
                 # Errors + no agreements is auth-shaped — purge the cached JWT
                 # so the next attempt re-runs obtainKrakenToken.
                 self._kraken_token = None
             for agr in agreements or []:
-                agr           = agr or {}
+                if not isinstance(agr, dict):
+                    continue
                 tariff_node   = agr.get("tariff", {}) or {}
                 tariff_code   = tariff_node.get("tariffCode", "")
                 if not tariff_code:
@@ -2481,12 +2627,28 @@ class OctopusAPI:
         imp_ag, imp_mpan = _pick(getattr(self, "mpan", "") or "", False)
         exp_ag, exp_mpan = _pick(getattr(self, "export_mpan", "") or "", True)
 
+        # Every agreement, past and present, on this house's import meter, for
+        # pricing a moment already past (get_import_rate_at). The same rule as
+        # _pick for which meter: the configured MPAN, else the one meter point
+        # that is not an export one. More than one candidate is no answer.
+        wanted = getattr(self, "mpan", "") or ""
+        import_points = [pt for pt in points
+                         if (pt.get("mpan") == wanted if wanted
+                             else not bool(pt.get("is_export")))]
+        import_history = []
+        if len(import_points) == 1:
+            import_history = [
+                {"tariff_code": ag.get("tariff_code"), "valid_from": ag.get("valid_from"),
+                 "valid_to": ag.get("valid_to")}
+                for ag in (import_points[0].get("agreements") or []) if isinstance(ag, dict)]
+
         # valid_FROM matters as much as valid_to: a day BEFORE the agreement
         # started was billed on the previous tariff, and valuing it at today's
         # bands would rewrite history. The switch to Flux is a date, not a mood.
         result = {"fetched_at": now, "import": {}, "export": {},
                   "import_valid_to": "", "export_valid_to": "",
-                  "import_valid_from": "", "export_valid_from": ""}
+                  "import_valid_from": "", "export_valid_from": "",
+                  "import_agreements": import_history}
         if imp_ag:
             info = self._classify_tariff_code(imp_ag.get("tariff_code", ""))
             result["import"] = dict(info, mpan=imp_mpan)
@@ -2667,70 +2829,6 @@ class OctopusAPI:
     # Internal: Consumption Profile
     # ================================================================
 
-    def _fetch_consumption_profile(self, days):
-        """Fetch consumption data and build 48-slot half-hourly average profile."""
-        if not self.mpan or not self.serial:
-            self.logger.warning("MPAN or serial not configured - using default consumption profile")
-            return self._default_consumption_profile()
-
-        end_date   = datetime.now(timezone.utc)
-        start_date = end_date - timedelta(days=days)
-
-        url    = (
-            f"{OCTOPUS_API_BASE}/electricity-meter-points/{self.mpan}/"
-            f"meters/{self.serial}/consumption/"
-        )
-        params = {
-            "period_from": start_date.isoformat().replace("+00:00", "Z"),
-            "period_to":   end_date.isoformat().replace("+00:00", "Z"),
-            "page_size":   25000,
-            "order_by":    "period",
-        }
-
-        try:
-            all_intervals = self._paginate(url, params, authenticated=True)
-        except Exception as e:
-            self.logger.warning(f"Consumption fetch error: {e} - using default profile")
-            return self._default_consumption_profile()
-
-        if not all_intervals:
-            self.logger.warning("No consumption data returned - using default profile")
-            return self._default_consumption_profile()
-
-        # Build 48-slot averages (slot 0 = 00:00, slot 1 = 00:30, ...)
-        slot_totals = [0.0] * 48
-        slot_counts = [0]   * 48
-
-        for interval in all_intervals:
-            try:
-                start_str = interval.get("interval_start", "")
-                kwh       = float(interval.get("consumption", 0))
-                if not start_str or kwh < 0:
-                    continue
-
-                dt    = datetime.fromisoformat(start_str.replace("Z", "+00:00"))
-                slot  = dt.hour * 2 + (1 if dt.minute >= 30 else 0)
-                slot  = max(0, min(47, slot))
-
-                slot_totals[slot] += kwh
-                slot_counts[slot] += 1
-            except (ValueError, TypeError):
-                continue
-
-        profile = []
-        for i in range(48):
-            if slot_counts[i] > 0:
-                profile.append(round(slot_totals[i] / slot_counts[i], 4))
-            else:
-                # Fill missing slots with default
-                profile.append(0.225)  # ~0.45 kWh/hour typical UK
-
-        self.logger.info(
-            f"Built consumption profile from {len(all_intervals)} intervals "
-            f"({days} days). Daily total: {sum(profile):.1f} kWh"
-        )
-        return profile
-
     @staticmethod
     def _default_consumption_profile():
         """Return a UK typical 48-slot half-hourly consumption profile (kWh/slot).
@@ -2807,11 +2905,19 @@ class OctopusAPI:
         all_results = []
         next_url    = url
         next_params = params
+        page        = 0
 
         while next_url:
+            page += 1
             data = self._api_get(next_url, params=next_params, authenticated=authenticated)
             if not data:
-                break
+                if page == 1:
+                    break                   # nothing at this address: an empty answer
+                # Review 06-12-2026 (finding 114): a later page that is missing
+                # leaves a part list, and a part list handed back as the answer
+                # is a smaller total nobody can tell from a real one.
+                raise OctopusApiError(
+                    f"page {page} of the results was missing, so the list is incomplete")
 
             results = data.get("results", [])
             all_results.extend(results)
@@ -2819,6 +2925,12 @@ class OctopusAPI:
             # Follow 'next' link if present
             next_url    = data.get("next")
             next_params = None  # params are encoded in next URL
+            # The link comes from the reply and the request carries the API key,
+            # so it is followed only inside the Octopus API itself.
+            if next_url and not str(next_url).startswith(OCTOPUS_API_BASE + "/"):
+                raise OctopusApiError(
+                    "the next-page link in the reply points outside the Octopus API, "
+                    "so it was not followed and the list is incomplete")
 
             if len(all_results) > 50000:  # safety limit
                 self.logger.warning("Pagination safety limit reached")

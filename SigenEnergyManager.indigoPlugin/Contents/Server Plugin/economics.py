@@ -315,6 +315,22 @@ class Economics:
         }
 
     @staticmethod
+    def _banded_day_without_a_price(rec):
+        """True for a day on a banded tariff that was recorded with no import
+        price: its imports could not be weighed by band (no half-hour record)
+        and nothing stood in for them, so the row says "estimated" and carries
+        no rate. The ledger's unit rate is only the band in force when the
+        ledger was read, so it cannot price that whole day; the price is
+        unknown until the plugin weighs the day (_reprice_provisional_days)."""
+        if not isinstance(rec, dict) or rec.get("import_rate_basis") != "estimated":
+            return False
+        try:
+            float(rec.get("rate_today_p"))
+        except (TypeError, ValueError):
+            return True
+        return False
+
+    @staticmethod
     def _wh_provisional_from_row(rec, elec_standing_p, gas_unit_p,
                                  gas_standing_p, gas_est_kwh, fin_elec_unit_p,
                                  has_gas=True):
@@ -329,6 +345,10 @@ class Economics:
                 return d
         imp_kwh       = _f(rec.get("grid_import_kwh"), 0.0)
         exp_kwh       = _f(rec.get("grid_export_kwh"), 0.0)
+        # A banded day with no price of its own is shown as unknown, not at
+        # whichever band the ledger happened to be read in.
+        if Economics._banded_day_without_a_price(rec):
+            fin_elec_unit_p = None
         elec_unit_p   = _f(rec.get("rate_today_p"), fin_elec_unit_p)
         export_rate_p = _f(rec.get("export_rate_p"), DEFAULT_EXPORT_RATE_P)
         es_p          = _f(rec.get("elec_standing_p_day"), elec_standing_p)
@@ -627,7 +647,8 @@ class Economics:
                     ir = float(r.get("rate_today_p") or 0)
                 except (TypeError, ValueError):
                     ir = 0
-                if ir <= 0 and fallback_import_rate_p is not None:
+                if (ir <= 0 and fallback_import_rate_p is not None
+                        and not self._banded_day_without_a_price(r)):
                     ir = fallback_import_rate_p
                 if ir <= 0:
                     continue   # skip days with no rate info
@@ -773,7 +794,8 @@ class Economics:
                     ir = float(r.get("rate_today_p") or 0)
                 except (TypeError, ValueError):
                     ir = 0
-                if ir <= 0 and fallback_import_rate_p is not None:
+                if (ir <= 0 and fallback_import_rate_p is not None
+                        and not self._banded_day_without_a_price(r)):
                     ir = fallback_import_rate_p
                 if ir <= 0:
                     continue
@@ -913,6 +935,10 @@ class Economics:
             rec = by_date.get(date_str)
             if rec is None or rec.get("cost_settled"):
                 continue
+            if self._banded_day_without_a_price(rec):
+                # No request is spent on a day that could not be settled anyway.
+                self._say_unpriced_day_once(date_str)
+                continue
             waiting.append(date_str)
         asked = getattr(self, "_settle_asked", None)
         if asked is None:
@@ -1023,6 +1049,25 @@ class Economics:
         if settled_n:
             self.logger.info(f"[CostSettle] Settled whole-house cost for {settled_n} day(s)")
 
+    def _say_unpriced_day_once(self, date_str):
+        """One line, once for each day while the plugin runs."""
+        said = getattr(self, "_unpriced_days_said", None)
+        if said is None:
+            said = self._unpriced_days_said = set()
+        if date_str in said:
+            return
+        said.add(date_str)
+        try:
+            day   = datetime.strptime(date_str, "%Y-%m-%d")
+            shown = f"{day.day} {day:%B}"
+        except ValueError:
+            shown = date_str
+        self.logger.info(
+            f"[CostSettle] {shown} has no import price of its own: its half-hour "
+            f"record was missing, so its imports could not be weighed by price band. "
+            f"Its bill is left unsettled and shown as unknown, not worked out at one "
+            f"band's price for the whole day. It settles once the day can be weighed.")
+
     @staticmethod
     def _settled_cost_fields(rec, import_kwh, gas_kwh, gas_m3, ledger):
         """The settled-cost fields for one history row, or None when the row has no
@@ -1033,6 +1078,10 @@ class Economics:
         """
         # Elec unit rate that applied on this day (saved at midnight); fall
         # back to the current ledger rate only if the row never captured one.
+        # Never for a banded day recorded without a price: the ledger holds one
+        # band, and the day ran through several.
+        if Economics._banded_day_without_a_price(rec):
+            return None
         try:
             elec_unit_p = float(rec.get("rate_today_p"))
         except (TypeError, ValueError):
