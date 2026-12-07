@@ -135,8 +135,9 @@
 #              Claude Fable 5.2 (5.150.25 - deep review batch H: audit follow-ups)
 #              Claude Fable 5.2 (5.150.26 - deep review batch I: closing fixes)
 #              Claude Fable 5.2 (5.150.27 - deep review batch J: two audit fixes)
-# Date:        06-12-2026 UK
-# Version:     5.150.27
+#              Claude Opus 5.5 (5.151.0 - inverter and plant alarms named in plain English, with two events)
+# Date:        07-12-2026 UK
+# Version:     5.151.0
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of
@@ -416,6 +417,7 @@ from economics     import DAILY_HISTORY_LOCK as _DAILY_HISTORY_LOCK    # noqa: F
 from economics     import update_daily_history as _update_daily_history  # noqa: F401
 import tick_stages as _tick_stages
 import unsent_pushes as _unsent_pushes
+import sigen_alarms as _sigen_alarms  # noqa: F401  (used by the methods in plugin_devices.py)
 from web_dashboard import (WebDashboard,
                            DASHBOARD_BIND_ALL,  # noqa: F401  (used by the methods in plugin_dashboard.py)
                            DASHBOARD_BIND_LOOPBACK)  # noqa: F401  (used by the methods in plugin_dashboard.py)
@@ -2037,6 +2039,77 @@ def _power_cut_alert_text(kind, when_local, off_grid_status="", outage_seconds=N
     return ("The mains power is back",
             f"The mains power came back at {at}"
             + (f", after a cut of {lasted}." if lasted else "."))
+
+
+def _alarm_names_text(names):
+    """The alarmNames state: "No alarms", or the names joined with "and"."""
+    names = [str(n) for n in (names or ()) if n]
+    if not names:
+        return "No alarms"
+    text = _join_and(names)
+    return text[0].upper() + text[1:]
+
+
+def _alarm_since_text(epoch):
+    """The alarmSince state: London time to the second, or "" when unknown."""
+    if epoch is None:
+        return ""
+    try:
+        return datetime.fromtimestamp(float(epoch), _london_tz()).strftime("%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
+
+
+def _alarm_clock(epoch):
+    return _clock_words(datetime.fromtimestamp(float(epoch), _london_tz()))
+
+
+def _alarm_raised_text(fresh, standing, raised_at, unknown=False, urgent=False):
+    """(title, body) of the push for alarms newly raised (5.151.0).
+
+    `fresh` the names this push is about, `standing` every alarm now standing
+    (so one already told is mentioned, not repeated as news), `raised_at` name
+    -> epoch. The title carries the answer; every figure is said as a person
+    says it.
+    """
+    fresh = [str(n) for n in fresh]
+    n = len(fresh)
+    what = "an alarm" if n == 1 else f"{_count_words(n)} alarms"
+    title = ("Inverter alarm: " if n == 1 else "Inverter alarms: ") + _join_and(fresh)
+    times = [raised_at[x] for x in fresh if isinstance(raised_at.get(x), (int, float))]
+    if times and min(times) == max(times):
+        lead = f"At {_alarm_clock(times[0])} the Sigenergy system raised {what}: "
+    elif times:
+        lead = f"Since {_alarm_clock(min(times))} the Sigenergy system has raised {what}: "
+    else:
+        lead = f"The Sigenergy system has raised {what}: "
+    first = lead + _join_and(fresh) + "."
+    older = [str(x) for x in standing if x not in fresh]
+    if older:
+        first += f" It was already reporting {_join_and(older)}."
+    paragraphs = [first]
+    if urgent:
+        paragraphs.append("This can mean a risk of fire, so look at the system now.")
+    if unknown:
+        paragraphs.append("An unknown alarm bit is one that Sigenergy's protocol document "
+                          "does not name. The mySigen app should say what it is.")
+    paragraphs.append("The plugin does not act on alarms and runs the battery as before. "
+                      "The mySigen app shows what the inverter itself has done. Another "
+                      "message follows once every alarm has been clear for ten minutes.")
+    return title, "\n\n".join(paragraphs)
+
+
+def _alarm_clear_text(clear_since, episode_start):
+    """(title, body) of the all-clear push (5.151.0)."""
+    title = "All inverter alarms have cleared"
+    if clear_since is None:
+        return title, "Every Sigenergy alarm has cleared."
+    body = f"The last Sigenergy alarm cleared at {_alarm_clock(clear_since)}."
+    if episode_start is not None and clear_since >= episode_start:
+        lasted = _duration_words(clear_since - episode_start)
+        body += (f" The first had been raised at {_alarm_clock(episode_start)}"
+                 + (f", {lasted} earlier." if lasted else "."))
+    return title, body
 
 
 def _log_session_once(owner, kind, event_id, message, level="INFO"):
@@ -4253,6 +4326,12 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
                                   "driver - preferences were saved mid-cycle")
                 return
             self._apply_modbus_result(data)
+        # 5.151.0: the named alarms, OUTSIDE the state lock because a push may be
+        # sent (no network call under the lock). Only this thread touches the
+        # alarm record. Wrapped whole: an advisory reading must never cost the
+        # poll, and it changes nothing the battery is driven by.
+        if data is not None:
+            self._alarm_stage(data)
 
     def _apply_modbus_result(self, data):
         """Merge a read_all() result into store/devices. Caller holds the lock."""

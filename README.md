@@ -2,7 +2,7 @@
 
 **Runs a Sigenergy solar battery from Indigo, so the house buys as little from the grid as it can.**
 
-**Version:** 5.150.27 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
+**Version:** 5.151.0 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
 
 **[Read the full guide](https://highsteads.github.io/SigenEnergyManager/)** — setting up, how it decides what the battery does, and what to do when something goes wrong.
 
@@ -19,6 +19,7 @@ This plugin lets [Indigo](https://www.indigodomo.com) run a Sigenergy solar and 
 - **Makes room in the battery overnight** before a very sunny day, so the morning sun is not wasted.
 - **On Octopus Flux,** can fill the battery in the cheap 2am to 5am window with what the house will need, and sell what is truly spare between 4pm and 7pm.
 - **Watches for power cuts and storm warnings,** tells you by Pushover and email when the power goes and comes back, and keeps more in the battery while a Met Office warning covers your house.
+- **Names the inverter's alarms in plain English,** such as "inverter too hot", with a trigger when one is raised and another when all have cleared, and a Pushover for each if you want one.
 - **Takes part in Octopus Saving Sessions** if you want it to — joining Power Downs, selling from the battery during them, booking your Weekend Happy Hours, filling the battery with the free electricity, and checking Octopus pay back what they owe.
 - **Runs Axle events** if you are signed up with Axle, and keeps a record of what each one paid.
 
@@ -54,6 +55,8 @@ The [full guide](https://highsteads.github.io/SigenEnergyManager/) goes through 
 
 ## What's new
 
+**5.151.0 (7 December 2026)** - The inverter's alarms now have names. The plugin reads all twelve of the inverter's and the plant's alarm registers, where it used to read one, and names each alarm in plain English from Sigenergy's own Modbus document, such as "inverter too hot" or "lost contact with the meter". An alarm the document does not list is shown as "unknown alarm bit N" rather than left out. The **Sigenergy Inverter** device has three new states: **Alarms**, which names every alarm standing or reads "No alarms", **Alarms Since**, which says when the present set of alarms began, and **Alarm Registers**, the raw register values for a support query. Two new triggers, **Inverter Alarm Raised** and **Inverter Alarms All Clear**, run when an alarm appears and when the last one clears. A new setting, **Notify on inverter alarms**, ticked to start with, sends one Pushover naming the alarm and another once every alarm has been clear for ten minutes. A grid power cut is left to the power-cut alert, and battery thermal runaway and an arc fault go at high priority. The plugin only reports alarms: it does not act on them, and nothing it does to the battery has changed.
+
 **5.150.27 (6 December 2026)** - Two last fixes from the final audit. An error from Octopus that reads both as a Happy Hour refusal and as a passing fault, such as "connection closed", is no longer believed at first sight: it is tried three times before the slot is given up, while a plain refusal is still given up at once. And on the first reading after midnight the inverter device's **Daily Figures Date** no longer moves to the new day while one of the six totals is still yesterday's.
 
 **5.150.26 (6 December 2026)** - Deep review, closing fixes from the last audit. A Happy Hour refusal from Octopus is now given up at once whatever code it comes under, and a fault on the way is retried and never counted as a refusal. After an Axle event whose export could not be measured, the device's "last event" figures stay on the last event that was measured, so the date and the figure always belong to the same event. The inverter device has a new state, **Daily Figures Date**, that says which day its six daily totals belong to, so a morning report can tell yesterday's totals from today's after a night when the inverter could not be read. A status page request no longer waits on the main loop to start its background refresh.
@@ -67,8 +70,6 @@ The [full guide](https://highsteads.github.io/SigenEnergyManager/) goes through 
 **5.150.22 (6 December 2026)** - Deep review, fourth batch: messages, events and menus. A Pushover that could not be sent is now kept and tried again every half hour for a day, where a once-only message such as a Happy Hour note used to be lost. The power cut, storm and Axle shortfall alerts are rewritten as plain sentences that say what happened and what it means. A Saving Session that was full is no longer refused for good, and is announced once it is joined. The Export Stopped event now fires whatever stopped the export. A force action from the menu that fails says so and lets the Flux controller back in. A part of the main loop that mends itself now says so, with how many more times it failed.
 
 **5.150.21 (6 December 2026)** - Deep review, third batch: a reading the plugin could not take is no longer treated as zero. One missed inverter reading no longer ends a running Flux sale, an Axle pre-charge no longer reads an unknown battery level as empty, and a forecast that does not cover today is no longer read as a dark day. The energy held under the reserve is no longer counted as available for tomorrow, a day's total can never be the size of the inverter's lifetime counter, and the status page shows a dash where it has no reading. A silent inverter can no longer hold the plugin for forty seconds, a busy reply is no longer taken for a missing register, and a scheduled import that will not start is tried again and then said plainly. After midnight the reason line says "today" where it used to say "tomorrow".
-
-**5.150.20 (6 December 2026)** - Deep review, second batch: the manager's main loop and its background work. One part of the loop failing no longer stops the rest, a failing part is retried after a short wait and logged sparingly, and a fault in the Flux supervisor is no longer treated as someone else taking control. The daily history file can no longer lose a day when two parts of the plugin write it at once, the midnight roll-over no longer waits on Octopus, and the half-hourly record keeps its place across a restart and never invents a row from a missing battery reading. Start-up and shutdown steps now fail one at a time, each with its own message.
 
 Every version is listed in the [version history](https://highsteads.github.io/SigenEnergyManager/changelog.html).
 

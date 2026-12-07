@@ -21,6 +21,17 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.151.0 - 7 December 2026
+
+Inverter and plant alarms decoded into named alarms (competitor review wave 1, item 4). Reads only: no register write, and nothing in `flux_strategy`, `battery_manager`, the Flux supervisor, charge, sale or reserve logic is touched.
+
+- New `sigen_alarms.py` (stdlib only): the bit tables of Sigenergy Modbus Protocol V2.9 / V2.10 Appendices 2-5 and 11-13 (identical in both), 54 named bits, each with the vendor's wording and a plain-English name. `decode()` takes the twelve words, skips 0xFFFF as "not reported", dedupes a bit the plant repeats from the inverter, and names an unlisted bit `unknown alarm bit N in register R`. `AlarmWatch` keeps the set, since when, and the push state (raised once, retried after 30 minutes if the send failed, all-clear only after something was pushed and the clear has held 10 minutes), saved in `alarm_watch.json` in the data folder.
+- `sigenergy_modbus.py` 1.26: the slow tier reads inverter 30605-30609 (one block, which also gives `alarm1Raw`), plant 30027-30030, 30072 and 30280-30281, in place of the single 30605 read.
+- `plugin_devices._update_alarms`, run from `_poll_modbus` after the state lock is released: new inverter String states `alarmNames`, `alarmSince`, `alarmWordsRaw`; `inverterAlarm` now covers all twelve words. Events `alarmRaised` and `alarmCleared`. Pref `alarmNotify` (checkbox, default on): Pushover at priority 1 for battery thermal runaway (ESS bit 6) and an arc fault (PCS1 bit 8), otherwise 0; grid power cut (PCS1 bit 9) is never pushed, the power-cut alert owns it.
+- `plugin_dashboard`: `inverter_health.alarm` from the decoded reading, new `alarm_names`.
+- Measured 07-12-2026 23:03 on the house inverter (read-only, function 0x03): every alarm word 0x0000 except plant 30281 (alarm 7) = 0xFFFF, which is why 0xFFFF is read as not reported. No alarm has been seen raised live.
+- Tests: `tests/suite/test_sigen_alarms.py` (48), and the PV-string latch test now expects the three alarm blocks. Suite 4061 to 4109.
+
 ## v5.150.27 - 6 December 2026
 
 Deep review 06-Dec-2026, batch J: the two points from the audit of batch I (b36f53e).

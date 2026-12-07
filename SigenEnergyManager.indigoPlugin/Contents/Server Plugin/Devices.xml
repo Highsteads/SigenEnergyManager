@@ -262,6 +262,24 @@
                 <TriggerLabel>Inverter alarm changed</TriggerLabel>
                 <ControlPageLabel>Inverter Alarm</ControlPageLabel>
             </State>
+            <!-- 5.151.0: every inverter and plant alarm word, named in plain
+                 English from Sigenergy's protocol document (sigen_alarms.py).
+                 inverterAlarm above now covers all twelve words, not word 1. -->
+            <State id="alarmNames">
+                <ValueType>String</ValueType>
+                <TriggerLabel>Alarm names changed</TriggerLabel>
+                <ControlPageLabel>Alarms</ControlPageLabel>
+            </State>
+            <State id="alarmSince">
+                <ValueType>String</ValueType>
+                <TriggerLabel>Alarms changed at</TriggerLabel>
+                <ControlPageLabel>Alarms Since</ControlPageLabel>
+            </State>
+            <State id="alarmWordsRaw">
+                <ValueType>String</ValueType>
+                <TriggerLabel>Raw alarm registers changed</TriggerLabel>
+                <ControlPageLabel>Alarm Registers</ControlPageLabel>
+            </State>
             <State id="inverterAlarmRaw">
                 <ValueType>Number</ValueType>
                 <TriggerLabel>Inverter alarm word changed</TriggerLabel>

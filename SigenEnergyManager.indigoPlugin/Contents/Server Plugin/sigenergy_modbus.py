@@ -3,10 +3,15 @@
 # Filename:    sigenergy_modbus.py
 # Description: Sigenergy inverter Modbus TCP client - reads all registers
 #              and controls battery via Remote EMS
-# Author:      CliveS & Claude Opus 5; Claude Opus 5.5 (1.16-1.24); Claude Fable 5.2 (1.25)
+# Author:      CliveS & Claude Opus 5; Claude Opus 5.5 (1.16-1.24, 1.26); Claude Fable 5.2 (1.25)
 # Date:        27-09-2026 21:40; 1.18 01-10-2026; 1.19 02-10-2026; 1.20 28-10-2026; 1.21 28-10-2026;
-#              1.22 01-11-2026; 1.23 01-11-2026; 1.24 03-11-2026; 1.25 06-12-2026
-# Version:     1.25 (review 06-12-2026: every transaction after the TCP connect runs on a
+#              1.22 01-11-2026; 1.23 01-11-2026; 1.24 03-11-2026; 1.25 06-12-2026; 1.26 07-12-2026
+# Version:     1.26 (07-12-2026: every alarm word is read, not just inverter word 1:
+#              30605-30609 as one block in place of the single 30605 read, and the
+#              plant's 30027-30030, 30072 and 30280-30281, all in the slow tier. Each
+#              arrives as alarmWordNNNNN for sigen_alarms.py to name; alarm1Raw is
+#              unchanged. Read only: no register this plugin writes is touched.)
+# Previous:    1.25 (review 06-12-2026: every transaction after the TCP connect runs on a
 #              3 s timeout and one retry, so a silent inverter holds the plugin thread
 #              for 6 s, not 40; a busy or gateway exception reply is not a strike towards
 #              an absent-latch, and a latched block is tried again every three hours; a
@@ -92,6 +97,8 @@
 #              verify-mismatch=False)
 #
 # Register map reviewed against Sigenergy Modbus Protocol V2.9 (2026-05-13).
+# V2.10 (2026-11-03) is out (a copy sits in the Sigenergy Local Modbus repo); on
+# 07-12-2026 only its alarm appendices were compared, and they match V2.9 exactly.
 # V2.9 is STILL the current protocol as of 21-07-2026 — re-checked that day after
 # the mySigen app 4.0 launch (Intersolar, 17-19 Jun 2026). App 4.0 is a cloud-side
 # release (SigenAgent trading, AI search) and did NOT bump the Modbus spec.
@@ -117,6 +124,8 @@ import logging
 import threading
 import time
 from datetime import datetime
+
+import sigen_alarms as _sigen_alarms
 
 try:
     from pymodbus.client import ModbusTcpClient
@@ -248,6 +257,17 @@ INV_INSULATION_RESISTANCE  = 31037    # U16, gain 1000, MOhm — PV array
                                       # which is a safety matter, not a
                                       # performance one.
 INV_ALARM1                 = 30605    # U16 bitfield (Appendix 2). 0 = clear.
+# 1.26 (07-12-2026): all five inverter alarm words (30605-30609, appendices 2, 3,
+# 4, 5 and 11) and the plant's seven merged ones (30027-30030, 30072, 30280,
+# 30281) are read, as four transactions in the slow tier, and named by
+# sigen_alarms.py. Every one answered a read-only probe of this house's inverter
+# on 07-12-2026 (30281 reads 0xFFFF, "not reported"; the rest 0x0000).
+INV_ALARM_BLOCK_COUNT      = 5        # 30605-30609 in one read
+PLANT_MERGED_ALARM1        = 30027    # U16 x 4 (30027-30030), appendices 2, 3, 4, 5
+PLANT_MERGED_ALARM1_COUNT  = 4
+PLANT_MERGED_ALARM5        = 30072    # U16, appendix 11
+PLANT_MERGED_ALARM6        = 30280    # U16 x 2 (30280-30281), appendices 12 and 13
+PLANT_MERGED_ALARM6_COUNT  = 2
 # THE REAL grid voltage — not 31000, which is the 230.0 V nameplate. This one
 # read 252.21 V on 13-08-2026 against a UK statutory ceiling of 253.0 V
 # (230 V +10%), and an inverter must curtail or disconnect above it. So a
@@ -569,6 +589,15 @@ def _lifetime_kwh100(raw):
     """
     kwh = _kwh100(raw)
     return None if not kwh else kwh
+
+
+def _decode_inverter_alarm_block(regs):
+    """30605-30609: the five inverter alarm words, plus alarm1Raw (word 1) as before 1.26."""
+    words = _sigen_alarms.decode_block(INV_ALARM1, INV_ALARM_BLOCK_COUNT)(regs)
+    if words is None:
+        return None
+    words["alarm1Raw"] = words[_sigen_alarms.word_key(INV_ALARM1)]
+    return words
 
 
 def decode_energy_block_a(regs):
@@ -1249,8 +1278,17 @@ class SigenergyModbus:
              lambda v: round(v / 1000.0, 3)),
             ("packCount", self._read_uint16, INV_PACK_COUNT, inv,
              lambda v: v),
-            ("alarm1Raw", self._read_uint16, INV_ALARM1, inv,
-             lambda v: v),
+            # 1.26: the alarm words, named by sigen_alarms.py. The inverter's
+            # five are one block read that also carries alarm1Raw (word 1, the
+            # only one read before), so that key and its state are unchanged.
+            ("_inverterAlarms", "block", (INV_ALARM1, INV_ALARM_BLOCK_COUNT), inv,
+             _decode_inverter_alarm_block),
+            ("_plantAlarmsA", "block", (PLANT_MERGED_ALARM1, PLANT_MERGED_ALARM1_COUNT), None,
+             _sigen_alarms.decode_block(PLANT_MERGED_ALARM1, PLANT_MERGED_ALARM1_COUNT)),
+            (_sigen_alarms.word_key(PLANT_MERGED_ALARM5), self._read_uint16,
+             PLANT_MERGED_ALARM5, None, lambda v: v),
+            ("_plantAlarmsB", "block", (PLANT_MERGED_ALARM6, PLANT_MERGED_ALARM6_COUNT), None,
+             _sigen_alarms.decode_block(PLANT_MERGED_ALARM6, PLANT_MERGED_ALARM6_COUNT)),
             ("ratedCapacityKwh", self._read_uint32, INV_RATED_CAPACITY_KWH, inv,
              lambda v: None if _u32(v) is None else round(v / 100.0, 2)),
             # 0xFFFFFFFF is this firmware's "not applicable" for an unused

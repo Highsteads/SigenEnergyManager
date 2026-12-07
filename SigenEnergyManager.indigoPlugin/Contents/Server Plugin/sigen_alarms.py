@@ -1,0 +1,411 @@
+#! /usr/bin/env python
+# -*- coding: utf-8 -*-
+# Filename:    sigen_alarms.py
+# Description: The Sigenergy inverter and plant alarm words, decoded into named
+#              alarms in plain English, and the small record of which alarms
+#              stand, since when, and what the owner has been told. Pure and
+#              Indigo-free: the plugin reads the registers, writes the states,
+#              fires the events and sends the pushes.
+# Author:      CliveS & Claude Opus 5.5
+# Date:        07-12-2026
+# Version:     1.0
+#
+# WHERE THE BIT MEANINGS COME FROM
+# --------------------------------
+# Sigenergy Modbus Protocol V2.10 (2026-11-03), appendices 2, 3, 4, 5, 11, 12 and
+# 13, read from the PDF bundled with the Sigenergy Local Modbus integration
+# (github.com/TypQxQ/Sigenergy-Local-Modbus, Modbus_reference_documentation/,
+# commit 200c944). V2.9 (2026-05-13) carries the same seven tables word for word.
+# The integration's own table (custom_components/sigen/modbusregisterdefinitions.py,
+# ALARM_CODES, MIT licence) was read as a cross-check and agrees bit for bit; no
+# code was taken from it. The vendor's wording is kept beside each plain name so a
+# name can always be traced back to the document.
+#
+# WHICH REGISTERS
+# ---------------
+#   inverter (slave 1)   30605 PCS alarm 1 (App. 2)   30606 PCS alarm 2 (App. 3)
+#                        30607 ESS alarm   (App. 4)   30608 gateway     (App. 5)
+#                        30609 DC charger  (App. 11)
+#   plant (slave 247)    30027-30030 and 30072: the same five words merged over
+#                        every hybrid inverter ("if any hybrid inverter has an
+#                        alarm, this alarm is set"). This house has one inverter,
+#                        so they repeat the inverter's own words; both are read
+#                        and an alarm named by both is listed once.
+#                        30280 plant alarm 6 (App. 12), 30281 plant alarm 7
+#                        (App. 13): the plant's own, on no inverter register.
+#
+# 0xFFFF IS "NOT REPORTED", NOT SIXTEEN ALARMS
+# --------------------------------------------
+# Measured on this house's SigenStor (firmware V100R001C22SPC113) on 07-12-2026,
+# a read-only probe: every alarm word read 0x0000 except 30281, which read
+# 0xFFFF. The Sigenergy Local Modbus integration shows the same 30281 value from
+# other sites as "unknown" (docs/releases/1.3.0.md), and the openHAB binding's
+# author reads 0xFFFF as "not applicable". Taken at face value it would name OVGR
+# and RPR faults (Japanese grid-protection relays) plus fourteen unknown bits, all
+# at once. A word reading exactly 0xFFFF is therefore taken as "this word is not
+# reported" for EVERY register, not just 30281: the tables leave bits undefined in
+# all but PCS alarm 1, and PCS alarm 1 with every bit set would mean the grid is
+# both over- and under-voltage and over- and under-frequency at the same moment.
+#
+# AN UNKNOWN BIT IS NEVER DROPPED
+# -------------------------------
+# A set bit the document does not name is listed as "unknown alarm bit N in
+# register R", so an alarm a later firmware adds shows up instead of vanishing.
+
+ALARM_NOT_REPORTED = 0xFFFF
+
+# Each entry: bit -> (vendor wording, plain name). Flags live in the sets below.
+_PCS_1 = {      # Appendix 2, PCS alarm code 1
+    0:  ("Software version mismatch",                   "inverter software versions do not match"),
+    1:  ("Low insulation resistance",                   "low insulation resistance at the inverter"),
+    2:  ("Over-temperature",                            "inverter too hot"),
+    3:  ("Equipment fault",                             "inverter equipment fault"),
+    4:  ("System grounding fault",                      "system earthing fault"),
+    5:  ("PV string over-voltage",                      "solar string voltage too high"),
+    6:  ("PV string reversely connected",               "solar string connected the wrong way round"),
+    7:  ("PV string back-filling",                      "current flowing back into a solar string"),
+    8:  ("AFCI fault",                                  "arc fault on the solar wiring (AFCI)"),
+    9:  ("Grid power outage",                           "grid power cut"),
+    10: ("Grid over-voltage",                           "grid voltage too high"),
+    11: ("Grid under-voltage",                          "grid voltage too low"),
+    12: ("Grid over-frequency",                         "grid frequency too high"),
+    13: ("Grid under-frequency",                        "grid frequency too low"),
+    14: ("Grid voltage imbalance",                      "grid voltage out of balance"),
+    15: ("DC component of output current out of limit", "too much DC in the inverter's output"),
+}
+_PCS_2 = {      # Appendix 3, PCS alarm code 2 (bit 6 is not defined)
+    0: ("Leak current out of limit",         "leakage current too high"),
+    1: ("Communication abnormal",            "inverter communication fault"),
+    2: ("System internal protection",        "inverter internal protection tripped"),
+    3: ("AFCI self-checking circuit fault",  "arc fault detector failed its self-check"),
+    4: ("Off-grid protection",               "off-grid protection tripped"),
+    5: ("Manual operation protection",       "manual operation protection tripped"),
+    7: ("Abnormal phase sequence",           "grid phases in the wrong order"),
+    8: ("Short circuit to PE",               "short circuit to earth"),
+    9: ("Soft start failure",                "inverter soft start failed"),
+}
+_ESS = {        # Appendix 4, ESS (battery) alarm code
+    0: ("Software version mismatch",                                       "battery software versions do not match"),
+    1: ("The energy storage module has low insulation resistance to ground", "low insulation resistance at the battery"),
+    2: ("The temperature is too high",                                     "battery too hot"),
+    3: ("Equipment fault",                                                 "battery equipment fault"),
+    4: ("Under-temperature",                                               "battery too cold"),
+    5: ("Internal protection",                                             "battery internal protection tripped"),
+    6: ("Thermal runaway",                                                 "battery thermal runaway"),
+}
+_GATEWAY = {    # Appendix 5, gateway alarm code
+    0: ("Software version mismatch",                   "gateway software versions do not match"),
+    1: ("The temperature is too high",                 "gateway too hot"),
+    2: ("Equipment fault",                             "gateway equipment fault"),
+    3: ("Excessive leakage current in off-grid output", "leakage current too high on the off-grid output"),
+    4: ("N line grounding fault",                      "neutral earthing fault"),
+    5: ("Abnormal phase sequence of grid wiring",      "grid wiring phases in the wrong order"),
+    6: ("Abnormal phase sequence of inverter wiring",  "inverter wiring phases in the wrong order"),
+    7: ("Grid phase loss",                             "a grid phase missing"),
+}
+_DC_CHARGER = { # Appendix 11, DC charger alarm code
+    0: ("Software version mismatch",           "DC charger software versions do not match"),
+    1: ("Low insulation resistance to ground", "low insulation resistance at the DC charger"),
+    2: ("Over-temperature",                    "DC charger too hot"),
+    3: ("Equipment fault",                     "DC charger equipment fault"),
+    4: ("Charging fault",                      "DC charger charging fault"),
+    5: ("Equipment protection",                "DC charger protection tripped"),
+}
+_PLANT_6 = {    # Appendix 12, plant alarm 1 (merged alarm 6)
+    0:  ("Gateway communication abnormal",                          "lost contact with the gateway"),
+    1:  ("Meter communication abnormal",                            "lost contact with the meter"),
+    2:  ("AC power sensor communication abnormal",                  "lost contact with the AC power sensor"),
+    6:  ("Hard protection against grid-feed power limit exceedance", "export went over the hard limit and protection tripped"),
+    8:  ("Generator failure to start",                              "generator failed to start"),
+    10: ("CLS fault",                                               "CLS fault"),
+}
+_PLANT_7 = {    # Appendix 13, plant alarm 2 (merged alarm 7)
+    0: ("OVGR fault", "earth over-voltage relay (OVGR) fault"),
+    1: ("RPR fault",  "reverse power relay (RPR) fault"),
+}
+
+ALARM_TABLES = {
+    "pcs1":      _PCS_1,
+    "pcs2":      _PCS_2,
+    "ess":       _ESS,
+    "gateway":   _GATEWAY,
+    "dcCharger": _DC_CHARGER,
+    "plant6":    _PLANT_6,
+    "plant7":    _PLANT_7,
+}
+
+# A fire risk: the push goes at high priority, through quiet hours.
+URGENT = frozenset((("ess", 6), ("pcs1", 8)))
+
+# Already told another way: the plugin's own power-cut alert covers a grid power
+# cut, so the alarm push leaves it out. The states and the event still carry it.
+NOT_PUSHED = frozenset((("pcs1", 9),))
+
+# (register, slave side, table). Inverter words first, so an alarm both sides
+# report is credited to the inverter's register.
+ALARM_REGISTERS = (
+    (30605, "inverter", "pcs1"),
+    (30606, "inverter", "pcs2"),
+    (30607, "inverter", "ess"),
+    (30608, "inverter", "gateway"),
+    (30609, "inverter", "dcCharger"),
+    (30027, "plant",    "pcs1"),
+    (30028, "plant",    "pcs2"),
+    (30029, "plant",    "ess"),
+    (30030, "plant",    "gateway"),
+    (30072, "plant",    "dcCharger"),
+    (30280, "plant",    "plant6"),
+    (30281, "plant",    "plant7"),
+)
+
+
+def word_key(register):
+    """The read_all() data key a register's raw alarm word travels under."""
+    return f"alarmWord{int(register)}"
+
+
+ALARM_WORD_KEYS = tuple(word_key(r) for r, _side, _table in ALARM_REGISTERS)
+
+
+class Alarm:
+    """One named alarm: which table and bit, its plain name, and its flags."""
+
+    __slots__ = ("table", "bit", "register", "name", "vendor", "known", "urgent", "push")
+
+    def __init__(self, table, bit, register):
+        self.table    = table
+        self.bit      = bit
+        self.register = register
+        entry = ALARM_TABLES.get(table, {}).get(bit)
+        self.known  = entry is not None
+        self.vendor = entry[0] if entry else ""
+        self.name   = entry[1] if entry else f"unknown alarm bit {bit} in register {register}"
+        self.urgent = (table, bit) in URGENT
+        self.push   = (table, bit) not in NOT_PUSHED
+
+    def __repr__(self):
+        return f"Alarm({self.table!r}, {self.bit}, {self.name!r})"
+
+
+class AlarmReading:
+    """Every alarm word decoded at once.
+
+    `alarms` is ordered by register (inverter first) then bit, with each
+    (table, bit) listed once. `not_reported` names the registers that read
+    0xFFFF. `words` keeps the raw values, register -> int.
+    """
+
+    def __init__(self, alarms, not_reported, words):
+        self.alarms       = tuple(alarms)
+        self.not_reported = tuple(not_reported)
+        self.words        = dict(words)
+
+    @property
+    def names(self):
+        return tuple(a.name for a in self.alarms)
+
+    def raw_text(self):
+        """A short diagnostic line of every word, for a device state."""
+        parts = []
+        for register, _side, _table in ALARM_REGISTERS:
+            value = self.words.get(register)
+            if value is None:
+                continue
+            shown = "not reported" if value == ALARM_NOT_REPORTED else f"0x{value:04X}"
+            parts.append(f"{register} {shown}")
+        return ", ".join(parts)
+
+
+def _as_word(value):
+    """A raw register as a 16-bit int, or None if it is not one."""
+    if isinstance(value, bool):
+        return None
+    try:
+        word = int(value)
+    except (TypeError, ValueError):
+        return None
+    if word != value or not 0 <= word <= 0xFFFF:
+        return None
+    return word
+
+
+def decode(data):
+    """Decode every alarm word in a read_all() dict, or None.
+
+    None when ANY of the twelve words is missing or not a 16-bit value: an
+    alarm that was not read is not an alarm that cleared, so a partial snapshot
+    must change nothing (the slow-tier cache keeps every word present in normal
+    running; a gap means the inverter has been out of reach for ten minutes).
+    """
+    if not isinstance(data, dict):
+        return None
+    words = {}
+    for register, _side, _table in ALARM_REGISTERS:
+        word = _as_word(data.get(word_key(register)))
+        if word is None:
+            return None
+        words[register] = word
+    alarms, seen, not_reported = [], set(), []
+    for register, _side, table in ALARM_REGISTERS:
+        word = words[register]
+        if word == ALARM_NOT_REPORTED:
+            not_reported.append(register)
+            continue
+        for bit in range(16):
+            if word & (1 << bit) and (table, bit) not in seen:
+                seen.add((table, bit))
+                alarms.append(Alarm(table, bit, register))
+    return AlarmReading(alarms, not_reported, words)
+
+
+def decode_block(start_register, count):
+    """A slow-tier block decoder: raw words -> {alarmWordNNNNN: int}, or None."""
+    def _decode(raw):
+        if not raw or len(raw) < count:
+            return None
+        out = {}
+        for i in range(count):
+            word = _as_word(raw[i])
+            if word is None:
+                return None
+            out[word_key(start_register + i)] = word
+        return out
+    return _decode
+
+
+# --- What stands, since when, and what the owner has been told ---------------
+
+# A clear must hold this long before the all-clear push, so an alarm that drops
+# and comes back within a few minutes costs one message, not two per flicker.
+CLEAR_HOLD_S = 600
+# A push that did not go (quiet hours, Pushover off) is tried again this often
+# while it is still true.
+RETRY_S = 1800
+
+
+class Change:
+    """What one complete reading changed."""
+
+    __slots__ = ("changed", "raised", "gone", "cleared")
+
+    def __init__(self, changed, raised, gone, cleared):
+        self.changed = changed
+        self.raised  = tuple(raised)      # names new in this reading
+        self.gone    = tuple(gone)        # names no longer reported
+        self.cleared = cleared            # the last alarm went
+
+
+class AlarmWatch:
+    """The standing alarms, since when, and which have been pushed.
+
+    Saved as a small JSON dict so a restart neither fires the events again for
+    an alarm that already stood nor tells the owner twice.
+    """
+
+    def __init__(self):
+        self.names         = None     # None until the first reading ever
+        self.since         = None     # epoch the current set of names began
+        self.raised_at     = {}       # name -> epoch it was raised (current names only)
+        self.episode_start = None     # epoch the first alarm of this spell was raised
+        self.clear_since   = None     # epoch the last alarm cleared, while nothing stands
+        self.pushed        = {}       # name -> epoch a raise push naming it went
+        self.last_try      = None     # epoch of a push that did not go
+        self.last_try_kind = ""
+        self.last_try_names = ()
+
+    # -- persistence --
+    def to_dict(self):
+        return {
+            "names":          None if self.names is None else list(self.names),
+            "since":          self.since,
+            "raised_at":      dict(self.raised_at),
+            "episode_start":  self.episode_start,
+            "clear_since":    self.clear_since,
+            "pushed":         dict(self.pushed),
+            "last_try":       self.last_try,
+            "last_try_kind":  self.last_try_kind,
+            "last_try_names": list(self.last_try_names),
+        }
+
+    @classmethod
+    def from_dict(cls, d):
+        w = cls()
+        if not isinstance(d, dict):
+            return w
+
+        def _num(v):
+            return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+        names = d.get("names")
+        if isinstance(names, list) and all(isinstance(n, str) for n in names):
+            w.names = tuple(names)
+        w.since         = _num(d.get("since"))
+        w.episode_start = _num(d.get("episode_start"))
+        w.clear_since   = _num(d.get("clear_since"))
+        w.last_try      = _num(d.get("last_try"))
+        for attr in ("raised_at", "pushed"):
+            src = d.get(attr)
+            if isinstance(src, dict):
+                setattr(w, attr, {str(k): _num(v) for k, v in src.items() if _num(v) is not None})
+        kind = d.get("last_try_kind")
+        w.last_try_kind = kind if kind in ("raised", "clear") else ""
+        tried = d.get("last_try_names")
+        if isinstance(tried, list):
+            w.last_try_names = tuple(str(n) for n in tried)
+        return w
+
+    # -- readings --
+    def observe(self, names, now):
+        """Take one complete reading's alarm names. Returns a Change."""
+        names = tuple(names)
+        old   = self.names if self.names is not None else ()
+        if names == self.names:
+            return Change(False, (), (), False)
+        raised  = tuple(n for n in names if n not in old)
+        gone    = tuple(n for n in old if n not in names)
+        cleared = bool(old) and not names
+        self.names = names
+        self.since = now
+        self.raised_at = {n: self.raised_at.get(n, now) if n in old else now for n in names}
+        if names:
+            if not old:
+                self.episode_start = now
+            self.clear_since = None
+        elif cleared:
+            self.clear_since = now
+        return Change(True, raised, gone, cleared)
+
+    def push_due(self, pushable, now):
+        """("raised", names), ("clear", ()) or None.
+
+        `pushable` is the current names worth a push. A raise push names only
+        the alarms not yet pushed in this spell; the all-clear goes once the
+        clear has held CLEAR_HOLD_S, and only if a raise push went.
+        """
+        if self.names:
+            fresh = tuple(n for n in pushable if n not in self.pushed)
+            if not fresh:
+                return None
+            if (self.last_try_kind == "raised" and self.last_try_names == fresh
+                    and self.last_try is not None and now - self.last_try < RETRY_S):
+                return None
+            return ("raised", fresh)
+        if (self.pushed and self.clear_since is not None
+                and now - self.clear_since >= CLEAR_HOLD_S):
+            if (self.last_try_kind == "clear" and self.last_try is not None
+                    and now - self.last_try < RETRY_S):
+                return None
+            return ("clear", ())
+        return None
+
+    def push_result(self, kind, names, sent, now):
+        """Record whether a push from push_due() went."""
+        if sent:
+            if kind == "raised":
+                for n in names:
+                    self.pushed[n] = now
+            else:
+                self.pushed = {}
+            self.last_try, self.last_try_kind, self.last_try_names = None, "", ()
+        else:
+            self.last_try, self.last_try_kind, self.last_try_names = now, kind, tuple(names)

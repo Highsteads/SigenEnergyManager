@@ -7,6 +7,10 @@ nav_order: 9
 
 The newest version is at the top. A fuller, technical record of the recent versions is in the [developer changelog](plugin-changelog.md).
 
+## 5.151.0 - 7 December 2026
+
+The inverter's alarms now have names. The plugin reads all twelve of the inverter's and the plant's alarm registers, where it used to read one, and names each alarm in plain English from Sigenergy's own Modbus document, such as "inverter too hot" or "lost contact with the meter". An alarm the document does not list is shown as "unknown alarm bit N" rather than left out. The **Sigenergy Inverter** device has three new states: **Alarms**, which names every alarm standing or reads "No alarms", **Alarms Since**, which says when the present set of alarms began, and **Alarm Registers**, the raw register values for a support query. Two new triggers, **Inverter Alarm Raised** and **Inverter Alarms All Clear**, run when an alarm appears and when the last one clears. A new setting, **Notify on inverter alarms**, ticked to start with, sends one Pushover naming the alarm and another once every alarm has been clear for ten minutes. A grid power cut is left to the power-cut alert, and battery thermal runaway and an arc fault go at high priority. The plugin only reports alarms: it does not act on them, and nothing it does to the battery has changed.
+
 ## 5.150.27 - 6 December 2026
 
 Two last fixes from the final audit. An error from Octopus that reads both as a Happy Hour refusal and as a passing fault, such as "connection closed", is no longer believed at first sight: it is tried three times before the slot is given up, while a plain refusal is still given up at once. And on the first reading after midnight the inverter device's **Daily Figures Date** no longer moves to the new day while one of the six totals is still yesterday's.

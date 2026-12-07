@@ -61,4 +61,16 @@
         <Description>Fires when the post-power-cut export lockout ends — the 4-hour window expired or SOC reached the configured floor — and normal export operation resumes.</Description>
     </Event>
 
+    <Event id="alarmRaised">
+        <Name>Inverter Alarm Raised</Name>
+        <TriggerLabel>Sigenergy inverter or plant raised an alarm</TriggerLabel>
+        <Description>Fires when the inverter or the plant reports an alarm it was not reporting before. The Inverter device's Alarms state names every alarm standing.</Description>
+    </Event>
+
+    <Event id="alarmCleared">
+        <Name>Inverter Alarms All Clear</Name>
+        <TriggerLabel>Every Sigenergy alarm has cleared</TriggerLabel>
+        <Description>Fires when the last alarm the inverter or the plant was reporting clears.</Description>
+    </Event>
+
 </Events>

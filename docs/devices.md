@@ -32,7 +32,11 @@ The live readings from the inverter, brought up to date every 10 seconds unless 
 | **Avg Cell Voltage (V)** | The average voltage of the battery's cells. |
 | **Inverter Temp (degC)** | The temperature inside the inverter. |
 | **PV Insulation (MOhm)** | The insulation reading of the solar wiring, which the inverter measures as a safety check. |
-| **Inverter Alarm** and **Inverter Alarm Code** | Whether the inverter has raised an alarm, and its code. |
+| **Inverter Alarm** | Whether the inverter or the plant is reporting any alarm at all. |
+| **Alarms** | Every alarm standing, in plain English, such as "Inverter too hot and lost contact with the meter". **No alarms** when there are none. An alarm Sigenergy's document does not list shows as "unknown alarm bit N in register R". |
+| **Alarms Since** | When the present set of alarms began, in London time. |
+| **Alarm Registers** | The twelve alarm registers as the inverter sent them, for a support query. A register the inverter does not fill in reads "not reported". |
+| **Inverter Alarm Code** | The first alarm register as a number. |
 | **Discharge Cutoff SOC (%)** | The lowest level the inverter will let the battery go to right now. The plugin moves it — for example, to stop a sale at the right level. |
 | **EMS Work Mode** and **Plant Running State** | How the inverter is running, in Sigenergy's own words. |
 | **Modbus Connected** | Whether the plugin can talk to the inverter. |

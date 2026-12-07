@@ -153,6 +153,12 @@ Messages go through the Pushover plugin for Indigo, which must be installed and 
 | **Notification sound** | The sound for messages. **vibrate** to start with, which buzzes without a sound. |
 | **Quiet hours start** and **Quiet hours end** | Times such as `22:00` and `07:00`. Between them, ordinary messages wait. Urgent ones — an amber or red storm warning, or an Axle event that has gone wrong — always go. Blank means no quiet hours. |
 
+## INVERTER ALARMS
+
+| Setting | What it does |
+|---|---|
+| **Notify on inverter alarms** | Ticked to start with. Sends one Pushover naming an alarm when the inverter or the plant raises it, and another once every alarm has been clear for ten minutes. A grid power cut is left to the power-cut message below. Battery thermal runaway and an arc fault on the solar wiring go at high priority, so quiet hours do not hold them back. The device states and the two triggers work whether this is ticked or not. |
+
 ## POWER-CUT NOTIFICATIONS
 
 [Power cuts and storms](power-cuts-and-storms.md) explains these.

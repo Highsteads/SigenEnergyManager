@@ -405,6 +405,17 @@ Guards, all automatic: it only ever runs for a session you are actually opted in
         <Label>During quiet hours, INFO-level (non-emergency) Pushover alerts are suppressed. HIGH-priority alerts (storm amber/red, VPP release failure) always fire regardless.</Label>
     </Field>
 
+    <Field id="separator_alarms" type="separator"/>
+    <Field id="label_alarms" type="label">
+        <Label>INVERTER ALARMS</Label>
+    </Field>
+    <Field id="label_alarms_info" type="label">
+        <Label>When the inverter or the plant raises an alarm, send one Pushover naming it, and another once every alarm has been clear for ten minutes. A grid power cut is left to the power-cut alert below. Battery thermal runaway and an arc fault go at high priority, through quiet hours.</Label>
+    </Field>
+    <Field id="alarmNotify" type="checkbox" defaultValue="true">
+        <Label>Notify on inverter alarms:</Label>
+    </Field>
+
     <Field id="separator_powercut" type="separator"/>
     <Field id="label_powercut" type="label">
         <Label>POWER-CUT NOTIFICATIONS</Label>

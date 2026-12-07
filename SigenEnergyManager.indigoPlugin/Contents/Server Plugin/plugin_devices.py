@@ -263,11 +263,8 @@ class DevicesMixin:
             states.append(_num_state("gridCurrentA",
                                      _as_float(data.get("gridCurrentA"), 0.0), 2))
         if data.get("alarm1Raw") is not None:
-            # The raw word decodes via Appendix 2, which we do NOT carry — so
-            # report the honest binary fact (something is raised / nothing is)
-            # rather than inventing a description for a code we cannot name.
-            states.append({"key": "inverterAlarm",
-                           "value": "clear" if int(data["alarm1Raw"]) == 0 else "raised"})
+            # Word 1 (30605) as a number, as before. Since 5.151.0 inverterAlarm
+            # is written by _update_alarms from all twelve alarm words, named.
             states.append(_num_state("inverterAlarmRaw",
                                      _as_float(data.get("alarm1Raw"), 0.0), 0))
         # Pack balance (v5.68.0). Charting the SPREAD is the point: a single
@@ -290,6 +287,128 @@ class DevicesMixin:
             states.append({"key": "packBalance", "value": bal["verdict"]})
         dev.updateStatesOnServer(states)
         dev.updateStateImageOnServer(indigo.kStateImageSel.SensorOn)
+
+    def _alarm_stage(self, data):
+        """Run _update_alarms for one good read, never letting it cost the poll (5.151.0).
+
+        A fault here is said once at WARNING and then at DEBUG until a reading
+        goes through again, so a broken decode cannot write a line every poll.
+        """
+        try:
+            self._update_alarms(data)
+            self._alarm_stage_failed = False
+        except Exception as exc:                            # noqa: BLE001
+            if getattr(self, "_alarm_stage_failed", False):
+                self.logger.debug(f"[Alarm] check failed again: {exc!r}")
+            else:
+                self._alarm_stage_failed = True
+                log(f"[Alarm] Could not check the inverter alarms ({exc!r}). The "
+                    f"battery is not affected; the alarm states keep their last "
+                    f"values until a check goes through.", level="WARNING")
+
+    def _alarm_watch_path(self):
+        data_dir = getattr(self, "data_dir", None)
+        return os.path.join(data_dir, "alarm_watch.json") if data_dir else None
+
+    def _alarm_watch_get(self):
+        """The alarm record, read from disk the first time in a run."""
+        watch = getattr(self, "_alarm_watch", None)
+        if watch is not None:
+            return watch
+        saved = None
+        path = self._alarm_watch_path()
+        if path and os.path.exists(path):
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    saved = json.load(fh)
+            except (OSError, ValueError) as exc:
+                log(f"[Alarm] The saved alarm record could not be read ({exc!r}), so "
+                    f"it starts afresh: an alarm already standing is announced again.",
+                    level="WARNING")
+        self._alarm_watch = _sigen_alarms.AlarmWatch.from_dict(saved)
+        return self._alarm_watch
+
+    def _alarm_watch_save(self):
+        path = self._alarm_watch_path()
+        if not path:
+            return
+        try:
+            _atomic_write_json(path, self._alarm_watch.to_dict())
+        except Exception as exc:                            # noqa: BLE001
+            self.logger.debug(f"[Alarm] record not saved: {exc!r}")
+
+    def _update_alarms(self, data, now=None):
+        """Name the inverter and plant alarms, fire the events and send the pushes (5.151.0).
+
+        Reads only what read_all() already carries (the twelve alarmWordNNNNN
+        keys, see sigen_alarms.py) and drives nothing: no register is written and
+        no control decision reads these states. A snapshot missing any word
+        changes nothing, because an alarm not read is not an alarm cleared.
+
+        States on the inverter device: inverterAlarm (clear or raised, now from
+        every word, not word 1 alone), alarmNames, alarmSince (when the current
+        set of alarms began, London time) and alarmWordsRaw. Events alarmRaised
+        (a new alarm appears) and alarmCleared (the last one goes). The pushes
+        are decided by AlarmWatch.push_due: one per newly raised alarm in a
+        spell, and one all-clear once the clear has held ten minutes.
+        """
+        reading = _sigen_alarms.decode(data)
+        if reading is None:
+            return
+        now    = time.time() if now is None else float(now)
+        watch  = self._alarm_watch_get()
+        change = watch.observe(reading.names, now)
+
+        dev = self._find_device("sigenergyInverter")
+        # Same first-tick guard as dailyFiguresDate: a state new in this version
+        # is not on the device until deviceStartComm has refreshed its list.
+        if dev is not None and "alarmNames" in dev.states:
+            wanted = {
+                "inverterAlarm": "raised" if reading.alarms else "clear",
+                "alarmNames":    _alarm_names_text(reading.names),
+                "alarmSince":    _alarm_since_text(watch.since),
+                "alarmWordsRaw": reading.raw_text(),
+            }
+            states = [{"key": k, "value": v} for k, v in wanted.items()
+                      if dev.states.get(k) != v]
+            if states:
+                dev.updateStatesOnServer(states)
+
+        if change.raised:
+            log(f"[Alarm] The Sigenergy system raised "
+                f"{'an alarm' if len(change.raised) == 1 else _count_words(len(change.raised)) + ' alarms'}: "
+                f"{_join_and(change.raised)}.", level="WARNING")
+            self._trigger_event("alarmRaised")
+        if change.cleared:
+            log("[Alarm] Every Sigenergy alarm has cleared.")
+            self._trigger_event("alarmCleared")
+        elif change.gone:
+            log(f"[Alarm] {_alarm_names_text(change.gone)} "
+                f"{'has' if len(change.gone) == 1 else 'have'} cleared. The Sigenergy "
+                f"system still reports {_join_and(reading.names)}.")
+
+        pushed = False
+        prefs = getattr(self, "pluginPrefs", None) or {}
+        if _as_bool(prefs.get("alarmNotify", True), True):
+            pushable = tuple(a.name for a in reading.alarms if a.push)
+            due = watch.push_due(pushable, now)
+            if due is not None:
+                kind, names = due
+                if kind == "raised":
+                    picked  = [a for a in reading.alarms if a.name in names]
+                    urgent  = any(a.urgent for a in picked)
+                    unknown = any(not a.known for a in picked)
+                    title, body = _alarm_raised_text(names, reading.names, watch.raised_at,
+                                                     unknown=unknown, urgent=urgent)
+                    priority = "1" if urgent else "0"
+                else:
+                    title, body = _alarm_clear_text(watch.clear_since, watch.episode_start)
+                    priority = "0"
+                sent = bool(self._send_pushover(title, body, priority=priority))
+                watch.push_result(kind, names, sent, now)
+                pushed = True
+        if change.changed or pushed:
+            self._alarm_watch_save()
 
     def _update_inverter_device_offline(self):
         """Mark inverter device as offline."""

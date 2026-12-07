@@ -631,9 +631,13 @@ class TestReadAllPartial(unittest.TestCase):
         # full sweep, so the fast block is no longer the ONLY caller — but it is
         # still the first, and the latched string block still never appears.
         self.assertEqual(calls[0], PLANT_PV_POWER)
+        # 1.26: and the three alarm-word blocks (30605-30609, 30027-30030,
+        # 30280-30281).
+        from sigenergy_modbus import INV_ALARM1, PLANT_MERGED_ALARM1, PLANT_MERGED_ALARM6
         self.assertEqual(set(calls) - {PLANT_PV_POWER},
                          {PLANT_PV_TOTAL_KWH, PLANT_LOAD_TOTAL_KWH,
-                          PLANT_ESS_CHARGE_TOTAL_KWH, PLANT_TOTAL_IMPORT_KWH})
+                          PLANT_ESS_CHARGE_TOTAL_KWH, PLANT_TOTAL_IMPORT_KWH,
+                          INV_ALARM1, PLANT_MERGED_ALARM1, PLANT_MERGED_ALARM6})
 
     # --- read tiering (v1.13) -----------------------------------------
 

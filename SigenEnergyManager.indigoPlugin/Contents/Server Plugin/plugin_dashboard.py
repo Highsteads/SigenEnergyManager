@@ -76,6 +76,7 @@ class DashboardMixin:
                 finally:
                     self._state_lock.release()
             store, inv, fcast, rates, dec = snap
+            _alarm_reading = _sigen_alarms.decode(inv)
             # None while the manager is paused or holding on a silent inverter:
             # the last decision's dawn figures are then an old answer.
             dawn_dec = _dawn_decision(dec, store)
@@ -322,11 +323,12 @@ class DashboardMixin:
                     # official V2.7 protocol.
                     "pcs_temp_c":     inv.get("pcsInternalTempC"),
                     "insulation_mohm": inv.get("insulationResistanceMohm"),
-                    # An alarm word we cannot decode is still worth reporting
-                    # as raised-or-clear; inventing a description for an
-                    # unknown code would be worse than saying "something is".
-                    "alarm": (None if inv.get("alarm1Raw") is None
-                              else ("clear" if int(inv["alarm1Raw"]) == 0 else "raised")),
+                    # 5.151.0: from all twelve alarm words, named. None while
+                    # any word is unread: an alarm not read is not one cleared.
+                    "alarm": (None if _alarm_reading is None
+                              else ("raised" if _alarm_reading.alarms else "clear")),
+                    "alarm_names": (None if _alarm_reading is None
+                                    else list(_alarm_reading.names)),
                 },
                 "solar": {
                     "power_w":        pv_w,
