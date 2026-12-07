@@ -477,7 +477,7 @@ class TestPluginAlarms(unittest.TestCase):
         p._send_pushover.assert_not_called()
         p._trigger_event.assert_called_once_with("alarmRaised")
 
-    def test_a_push_held_by_quiet_hours_goes_later(self):
+    def test_a_push_that_did_not_go_is_sent_later(self):
         p = self._mk()
         p._send_pushover.return_value = False
         self._run(p, _data(r30605=1 << 2), 0.0)
@@ -584,6 +584,337 @@ class TestAlarmText(unittest.TestCase):
         self.assertEqual(plugin._alarm_names_text(()), "No alarms")
         self.assertEqual(plugin._alarm_names_text(["a", "b"]), "A and b")
         self.assertEqual(plugin._alarm_since_text(None), "")
+
+
+class TestHeldAlarmsAreToldLater(unittest.TestCase):
+    """Gap 1 (coordinator, 07-12-2026): an alarm raised while no push could go
+    (quiet hours or a failed send) and cleared before the next try was never
+    told. Now it is held and told once quiet hours end or a retry goes."""
+
+    def _quiet_spell(self):
+        w = sa.AlarmWatch()
+        w.observe((), 0.0)
+        w.observe(("a",), 100.0)
+        self.assertIsNone(w.push_due(("a",), 100.0, quiet=True))
+        w.observe((), 700.0)
+        self.assertIsNone(w.push_due((), 700.0, quiet=True))
+        return w
+
+    def test_quiet_hours_hold_without_trying(self):
+        w = self._quiet_spell()
+        self.assertIsNone(w.last_try)                  # nothing was attempted
+        self.assertEqual(w.came_and_went(), [("a", 100.0, 700.0, 1, True)])
+
+    def test_told_when_quiet_hours_end_even_though_cleared(self):
+        w = self._quiet_spell()
+        self.assertEqual(w.push_due((), 5000.0), ("went", ()))
+        w.push_result("went", (), True, 5000.0)
+        self.assertEqual(w.came_and_went(), [])
+        self.assertIsNone(w.push_due((), 5001.0))
+        self.assertIsNone(w.push_due((), 50000.0))     # no separate all-clear
+
+    def test_a_failed_send_then_a_clear_is_told_at_the_retry(self):
+        w = sa.AlarmWatch()
+        w.observe((), 0.0)
+        w.observe(("a",), 10.0)
+        self.assertEqual(w.push_due(("a",), 10.0), ("raised", ("a",)))
+        w.push_result("raised", ("a",), False, 10.0)
+        w.observe((), 70.0)
+        self.assertIsNone(w.push_due((), 10.0 + sa.RETRY_S - 1))
+        self.assertEqual(w.push_due((), 10.0 + sa.RETRY_S), ("went", ()))
+        self.assertEqual(w.came_and_went(), [("a", 10.0, 70.0, 1, False)])
+
+    def test_an_unsent_came_and_went_is_kept_for_the_next_try(self):
+        w = self._quiet_spell()
+        self.assertEqual(w.push_due((), 5000.0), ("went", ()))
+        w.push_result("went", (), False, 5000.0)
+        self.assertIsNone(w.push_due((), 5000.0 + sa.RETRY_S - 1))
+        self.assertEqual(w.push_due((), 5000.0 + sa.RETRY_S), ("went", ()))
+
+    def test_a_return_just_after_the_message_is_not_news(self):
+        w = sa.AlarmWatch()
+        w.observe((), 0.0)
+        w.observe(("a",), 100.0)
+        w.push_due(("a",), 100.0, quiet=True)
+        w.observe((), 4900.0)
+        self.assertEqual(w.push_due((), 5000.0), ("went", ()))
+        w.push_result("went", (), True, 5000.0)
+        w.observe(("a",), 5100.0)                      # inside the hold from 4900
+        self.assertIsNone(w.push_due(("a",), 5100.0))
+        w.observe((), 5200.0)
+        w.observe(("a",), 5200.0 + sa.CLEAR_HOLD_S)
+        self.assertEqual(w.push_due(("a",), 5200.0 + sa.CLEAR_HOLD_S), ("raised", ("a",)))
+
+    def test_one_message_when_the_held_news_says_all_clear(self):
+        w = sa.AlarmWatch()
+        w.observe((), 0.0)
+        w.observe(("a",), 10.0)
+        w.push_result("raised", ("a",), True, 10.0)
+        w.observe(("a", "b"), 100.0)
+        self.assertIsNone(w.push_due(("a", "b"), 100.0, quiet=True))
+        w.observe((), 200.0)
+        self.assertEqual(w.push_due((), 5000.0), ("went", ()))
+        w.push_result("went", (), True, 5000.0)
+        self.assertIsNone(w.push_due((), 6000.0))      # no all-clear on top
+
+    def test_a_hold_that_then_fails_to_send_is_not_called_quiet(self):
+        w = sa.AlarmWatch()
+        w.observe((), 0.0)
+        w.observe(("a",), 100.0)
+        self.assertIsNone(w.push_due(("a",), 100.0, quiet=True))
+        self.assertEqual(w.push_due(("a",), 5000.0), ("raised", ("a",)))
+        w.push_result("raised", ("a",), False, 5000.0)
+        w.observe((), 5100.0)
+        self.assertEqual(w.push_due((), 5000.0 + sa.RETRY_S), ("went", ()))
+        self.assertEqual(w.came_and_went(), [("a", 100.0, 5100.0, 1, False)])
+
+    def test_a_flapping_held_alarm_is_counted(self):
+        w = self._quiet_spell()
+        w.observe(("a",), 800.0)
+        self.assertIsNone(w.push_due(("a",), 800.0, quiet=True))
+        w.observe((), 900.0)
+        self.assertEqual(w.came_and_went(), [("a", 100.0, 900.0, 2, True)])
+
+    def test_a_held_alarm_still_standing_is_announced_as_standing(self):
+        w = sa.AlarmWatch()
+        w.observe((), 0.0)
+        w.observe(("a",), 100.0)
+        self.assertIsNone(w.push_due(("a",), 100.0, quiet=True))
+        self.assertEqual(w.push_due(("a",), 5000.0), ("raised", ("a",)))
+        self.assertEqual(w.came_and_went(), [])
+
+    def test_held_ones_ride_with_a_new_raise(self):
+        w = self._quiet_spell()
+        w.observe(("b",), 1000.0)
+        self.assertIsNone(w.push_due(("b",), 1000.0, quiet=True))
+        self.assertEqual(w.push_due(("b",), 5000.0), ("raised", ("b",)))
+        self.assertEqual([x[0] for x in w.came_and_went()], ["a"])
+        w.push_result("raised", ("b",), True, 5000.0)
+        self.assertEqual(w.came_and_went(), [])
+        w.observe((), 6000.0)                          # b was pushed: all-clear due
+        self.assertEqual(w.push_due((), 6000.0 + sa.CLEAR_HOLD_S), ("clear", ()))
+
+    def test_an_urgent_alarm_goes_through_quiet_hours(self):
+        w = sa.AlarmWatch()
+        w.observe((), 0.0)
+        name = "battery thermal runaway"
+        self.assertIn(name, sa.URGENT_NAMES)
+        w.observe((name,), 10.0)
+        self.assertEqual(w.push_due((name,), 10.0, quiet=True), ("raised", (name,)))
+
+    def test_the_all_clear_waits_for_quiet_hours_to_end(self):
+        w = sa.AlarmWatch()
+        w.observe((), 0.0)
+        w.observe(("a",), 10.0)
+        w.push_result("raised", ("a",), True, 10.0)
+        w.observe((), 20.0)
+        t = 20.0 + sa.CLEAR_HOLD_S
+        self.assertIsNone(w.push_due((), t, quiet=True))
+        self.assertIsNone(w.last_try)
+        self.assertEqual(w.push_due((), t + 60), ("clear", ()))
+
+    def test_round_trip_keeps_what_is_held(self):
+        w = self._quiet_spell()
+        back = sa.AlarmWatch.from_dict(json.loads(json.dumps(w.to_dict())))
+        self.assertEqual(back.to_dict(), w.to_dict())
+        self.assertEqual(back.came_and_went(), [("a", 100.0, 700.0, 1, True)])
+        junk = sa.AlarmWatch.from_dict({"missed": {"a": "x", "b": {"raised": "y"}},
+                                        "gone_at": [1], "spell_pushed": "yes"})
+        self.assertEqual(junk.came_and_went(), [])
+        self.assertFalse(junk.spell_pushed)
+
+
+class TestAReturningAlarmIsToldAgain(unittest.TestCase):
+    """Gap 2 (coordinator, 07-12-2026): an alarm that cleared and came back while
+    another stood was never pushed again. Now each alarm is forgotten once it
+    has been clear for CLEAR_HOLD_S; a flicker inside that costs nothing."""
+
+    def _two(self):
+        w = sa.AlarmWatch()
+        w.observe((), 0.0)
+        w.observe(("a", "b"), 10.0)
+        w.push_result("raised", ("a", "b"), True, 10.0)
+        w.observe(("b",), 100.0)
+        return w
+
+    def test_back_after_the_hold_is_pushed(self):
+        w = self._two()
+        self.assertIsNone(w.push_due(("b",), 100.0 + sa.CLEAR_HOLD_S))
+        w.observe(("a", "b"), 100.0 + sa.CLEAR_HOLD_S + 50)
+        self.assertEqual(w.push_due(("a", "b"), 100.0 + sa.CLEAR_HOLD_S + 50),
+                         ("raised", ("a",)))
+
+    def test_back_after_the_hold_with_no_check_between(self):
+        w = self._two()
+        w.observe(("a", "b"), 100.0 + sa.CLEAR_HOLD_S)
+        self.assertEqual(w.push_due(("a", "b"), 100.0 + sa.CLEAR_HOLD_S),
+                         ("raised", ("a",)))
+
+    def test_back_inside_the_hold_is_not_pushed(self):
+        w = self._two()
+        self.assertIsNone(w.push_due(("b",), 100.0 + sa.CLEAR_HOLD_S - 1))
+        w.observe(("a", "b"), 100.0 + sa.CLEAR_HOLD_S - 1)
+        self.assertIsNone(w.push_due(("a", "b"), 100.0 + sa.CLEAR_HOLD_S - 1))
+        # and the hold starts again from its next clear
+        w.observe(("b",), 2000.0)
+        w.observe(("a", "b"), 2000.0 + sa.CLEAR_HOLD_S - 1)
+        self.assertIsNone(w.push_due(("a", "b"), 2000.0 + sa.CLEAR_HOLD_S - 1))
+
+    def test_the_all_clear_still_follows_a_spell(self):
+        w = self._two()
+        w.observe((), 200.0)
+        self.assertIsNone(w.push_due((), 200.0 + sa.CLEAR_HOLD_S - 1))
+        self.assertEqual(w.push_due((), 200.0 + sa.CLEAR_HOLD_S), ("clear", ()))
+        self.assertEqual((w.pushed, w.gone_at), ({}, {}))   # forgotten, not kept for ever
+        w.push_result("clear", (), True, 200.0 + sa.CLEAR_HOLD_S)
+        self.assertIsNone(w.push_due((), 99999.0))
+        w.observe(("a",), 100000.0)                    # a new spell is told
+        self.assertEqual(w.push_due(("a",), 100000.0), ("raised", ("a",)))
+
+
+class TestPluginHeldAndReturning(unittest.TestCase):
+
+    def _mk(self, quiet=False):
+        p = TestPluginAlarms._mk(TestPluginAlarms(), None)
+        p._is_in_quiet_hours = MagicMock(return_value=quiet)
+        return p
+
+    def _run(self, p, data, now):
+        with patch.object(plugin, "log"):
+            p._update_alarms(data, now=now)
+
+    def test_came_and_went_in_quiet_hours_is_told_after(self):
+        p = self._mk(quiet=True)
+        self._run(p, _data(), T0 - 60)
+        self._run(p, _data(r30605=1 << 2), T0)
+        self._run(p, _data(), T0 + 600)
+        self._run(p, _data(), T0 + 3600)
+        p._send_pushover.assert_not_called()           # nothing tried in quiet hours
+        self.assertTrue(os.path.exists(os.path.join(p.data_dir, "alarm_watch.json")))
+        p._is_in_quiet_hours.return_value = False
+        self._run(p, _data(), T0 + 8 * 3600)
+        p._send_pushover.assert_called_once()
+        title, body = p._send_pushover.call_args[0][:2]
+        self.assertEqual(title, "An inverter alarm came and went: inverter too hot")
+        self.assertIn("During quiet hours", body)
+        self.assertIn("Inverter too hot was raised at 11:15pm and cleared at 11:25pm.", body)
+        self.assertIn("Every alarm has now cleared.", body)
+        self.assertEqual(p._send_pushover.call_args[1]["priority"], "0")
+        self._run(p, _data(), T0 + 9 * 3600)
+        p._send_pushover.assert_called_once()          # no all-clear on top
+
+    def test_a_held_set_survives_a_restart(self):
+        p = self._mk(quiet=True)
+        self._run(p, _data(), T0 - 60)
+        self._run(p, _data(r30605=1 << 2), T0)
+        self._run(p, _data(), T0 + 600)
+        q = self._mk(quiet=False)
+        q.data_dir, q.dev = p.data_dir, p.dev
+        self._run(q, _data(), T0 + 8 * 3600)
+        self.assertEqual(q._send_pushover.call_args[0][0],
+                         "An inverter alarm came and went: inverter too hot")
+
+    def test_an_urgent_alarm_that_came_and_went_is_told_at_high_priority(self):
+        p = self._mk()
+        p._send_pushover.return_value = False
+        self._run(p, _data(), T0 - 60)
+        self._run(p, _data(r30607=1 << 6), T0)
+        self._run(p, _data(), T0 + 60)
+        p._send_pushover.return_value = True
+        self._run(p, _data(), T0 + sa.RETRY_S)
+        self.assertEqual(p._send_pushover.call_count, 2)
+        self.assertEqual(p._send_pushover.call_args[0][0],
+                         "An inverter alarm came and went: battery thermal runaway")
+        self.assertEqual(p._send_pushover.call_args[1]["priority"], "1")
+        self.assertIn("While its messages could not be sent", p._send_pushover.call_args[0][1])
+
+    def test_a_retry_that_goes_is_remembered_over_a_restart(self):
+        p = self._mk()
+        p._send_pushover.return_value = False
+        self._run(p, _data(), 0.0)
+        self._run(p, _data(r30605=1 << 2), 10.0)
+        p._send_pushover.return_value = True
+        self._run(p, _data(r30605=1 << 2), 10.0 + sa.RETRY_S)
+        self.assertEqual(p._send_pushover.call_count, 2)
+        q = self._mk()
+        q.data_dir, q.dev = p.data_dir, p.dev
+        self._run(q, _data(r30605=1 << 2), 20.0 + sa.RETRY_S)
+        q._send_pushover.assert_not_called()
+
+    def test_quiet_hours_unknown_means_not_quiet(self):
+        p = self._mk()
+        p._is_in_quiet_hours = MagicMock(side_effect=RuntimeError("x"))
+        self._run(p, _data(), 0.0)
+        self._run(p, _data(r30605=1 << 2), 10.0)
+        p._send_pushover.assert_called_once()
+
+    def test_thermal_runaway_still_goes_in_quiet_hours(self):
+        p = self._mk(quiet=True)
+        self._run(p, _data(), T0 - 60)
+        self._run(p, _data(r30607=1 << 6), T0)
+        p._send_pushover.assert_called_once()
+        self.assertEqual(p._send_pushover.call_args[1]["priority"], "1")
+
+    def test_a_returning_alarm_is_pushed_while_another_stands(self):
+        p = self._mk()
+        self._run(p, _data(), 0.0)
+        self._run(p, _data(r30605=(1 << 2) | (1 << 3)), 10.0)
+        self.assertEqual(p._send_pushover.call_count, 1)
+        self._run(p, _data(r30605=1 << 3), 100.0)
+        self._run(p, _data(r30605=(1 << 2) | (1 << 3)), 200.0)        # flicker
+        self.assertEqual(p._send_pushover.call_count, 1)
+        self._run(p, _data(r30605=1 << 3), 300.0)
+        self._run(p, _data(r30605=(1 << 2) | (1 << 3)), 300.0 + sa.CLEAR_HOLD_S)
+        self.assertEqual(p._send_pushover.call_count, 2)
+        self.assertEqual(p._send_pushover.call_args[0][0], "Inverter alarm: inverter too hot")
+
+
+class TestWentText(unittest.TestCase):
+
+    def _check(self, text):
+        TestAlarmText._check(self, text)
+
+    def test_one_and_several(self):
+        t, b = plugin._alarm_went_text([("inverter too hot", T0, T0 + 600, 1, True)], ())
+        self.assertEqual(t, "An inverter alarm came and went: inverter too hot")
+        self.assertEqual(b.split("\n\n")[0],
+                         "During quiet hours the Sigenergy system raised an alarm that "
+                         "cleared again before it could be told. Inverter too hot was "
+                         "raised at 11:15pm and cleared at 11:25pm. Every alarm has now cleared.")
+        went = [("inverter too hot", T0, T0 + 600, 1, False),
+                ("lost contact with the meter", T0 + 3600, T0 + 4500, 3, True)]
+        t, b = plugin._alarm_went_text(went, ("battery too cold",))
+        self.assertEqual(t, "Two inverter alarms came and went: inverter too hot and "
+                            "lost contact with the meter")
+        self.assertIn("While its messages could not be sent the Sigenergy system raised two "
+                      "alarms that cleared again before they could be told.", b)
+        self.assertIn("Lost contact with the meter came and went three times between "
+                      "12:15am and 12:30am.", b)
+        self.assertIn("It is still reporting battery too cold.", b)
+        self.assertNotIn("Every alarm has now cleared", b)
+        for para in b.split("\n\n"):
+            self.assertTrue(para.endswith("."), para)
+        self._check(t)
+        self._check(b)
+
+    def test_twice_and_same_minute(self):
+        _t, b = plugin._alarm_went_text([("a", T0, T0 + 20, 2, True)], ())
+        self.assertIn("A came and went twice at 11:15pm.", b)
+        _t, b = plugin._alarm_went_text([("a", T0, T0 + 20, 1, True)], ())
+        self.assertIn("A was raised and cleared at 11:15pm.", b)
+
+    def test_urgent_and_unknown_notes(self):
+        _t, b = plugin._alarm_went_text(
+            [("battery thermal runaway", T0, T0 + 60, 1, False),
+             ("unknown alarm bit 6 in register 30606", T0, T0 + 60, 1, False)], ())
+        self.assertIn("risk of fire", b)
+        self.assertIn("protocol document does not name", b)
+
+    def test_riding_with_a_raise(self):
+        _t, b = plugin._alarm_raised_text(["b"], ["b"], {"b": T0 + 3600},
+                                          went=[("a", T0, T0 + 600, 1, True)])
+        self.assertIn("Earlier, during quiet hours, it also raised an alarm that cleared "
+                      "again. A was raised at 11:15pm and cleared at 11:25pm.", b)
 
 
 class TestDashboardPayload(unittest.TestCase):

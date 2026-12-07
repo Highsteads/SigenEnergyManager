@@ -2064,13 +2064,15 @@ def _alarm_clock(epoch):
     return _clock_words(datetime.fromtimestamp(float(epoch), _london_tz()))
 
 
-def _alarm_raised_text(fresh, standing, raised_at, unknown=False, urgent=False):
+def _alarm_raised_text(fresh, standing, raised_at, unknown=False, urgent=False, went=()):
     """(title, body) of the push for alarms newly raised (5.151.0).
 
     `fresh` the names this push is about, `standing` every alarm now standing
     (so one already told is mentioned, not repeated as news), `raised_at` name
     -> epoch. The title carries the answer; every figure is said as a person
-    says it.
+    says it. `went` (5.151.0, second commit): held alarms that came and went
+    before this message, as AlarmWatch.came_and_went() gives them, told in a
+    paragraph of their own.
     """
     fresh = [str(n) for n in fresh]
     n = len(fresh)
@@ -2088,6 +2090,11 @@ def _alarm_raised_text(fresh, standing, raised_at, unknown=False, urgent=False):
     if older:
         first += f" It was already reporting {_join_and(older)}."
     paragraphs = [first]
+    went = list(went or ())
+    if went:
+        what_went = "an alarm" if len(went) == 1 else f"{_count_words(len(went))} alarms"
+        paragraphs.append(f"Earlier, {_alarm_held_words(went)}, it also raised {what_went} "
+                          f"that cleared again. " + " ".join(_alarm_went_sentences(went)))
     if urgent:
         paragraphs.append("This can mean a risk of fire, so look at the system now.")
     if unknown:
@@ -2096,6 +2103,67 @@ def _alarm_raised_text(fresh, standing, raised_at, unknown=False, urgent=False):
     paragraphs.append("The plugin does not act on alarms and runs the battery as before. "
                       "The mySigen app shows what the inverter itself has done. Another "
                       "message follows once every alarm has been clear for ten minutes.")
+    return title, "\n\n".join(paragraphs)
+
+
+def _alarm_held_words(went):
+    """Why held alarms were not told at the time."""
+    return ("during quiet hours" if all(w[4] for w in went)
+            else "while its messages could not be sent")
+
+
+def _alarm_went_sentences(went):
+    """One sentence per held alarm that came and went, with when."""
+    out = []
+    for name, raised, cleared, times, _quiet in went:
+        name = str(name)
+        name = name[:1].upper() + name[1:]
+        start, end = _alarm_clock(raised), _alarm_clock(cleared)
+        if times <= 1:
+            out.append(f"{name} was raised and cleared at {start}." if start == end
+                       else f"{name} was raised at {start} and cleared at {end}.")
+        else:
+            often = "twice" if times == 2 else f"{_count_words(times)} times"
+            out.append(f"{name} came and went {often} at {start}." if start == end
+                       else f"{name} came and went {often} between {start} and {end}.")
+    return out
+
+
+def _alarm_went_text(went, standing):
+    """(title, body) of the push for held alarms that came and went (5.151.0).
+
+    `went` as AlarmWatch.came_and_went() gives it, `standing` the alarms still
+    reported now. Sent once quiet hours end or a failed send goes through, so
+    an alarm that was raised and cleared while no message could go is still
+    told, with when.
+    """
+    went  = list(went)
+    names = [str(w[0]) for w in went]
+    n     = len(went)
+    if n == 1:
+        title = "An inverter alarm came and went: " + names[0]
+    else:
+        title = f"{_count_words(n).capitalize()} inverter alarms came and went: " + _join_and(names)
+    what = "an alarm" if n == 1 else f"{_count_words(n)} alarms"
+    who  = "it" if n == 1 else "they"
+    held = _alarm_held_words(went)
+    first = (f"{held[:1].upper()}{held[1:]} the Sigenergy system raised {what} that "
+             f"cleared again before {who} could be told. "
+             + " ".join(_alarm_went_sentences(went)))
+    standing = [str(x) for x in (standing or ())]
+    if standing:
+        first += f" It is still reporting {_join_and(standing)}."
+    else:
+        first += " Every alarm has now cleared."
+    paragraphs = [first]
+    if any(x in _sigen_alarms.URGENT_NAMES for x in names):
+        paragraphs.append(("This" if n == 1 else "One of these")
+                          + " can mean a risk of fire, so look at the system now.")
+    if any(_sigen_alarms.is_unknown_name(x) for x in names):
+        paragraphs.append("An unknown alarm bit is one that Sigenergy's protocol document "
+                          "does not name. The mySigen app should say what it is.")
+    paragraphs.append("The plugin does not act on alarms and runs the battery as before. "
+                      "The mySigen app shows what the inverter itself has done.")
     return title, "\n\n".join(paragraphs)
 
 

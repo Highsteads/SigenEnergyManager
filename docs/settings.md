@@ -157,7 +157,7 @@ Messages go through the Pushover plugin for Indigo, which must be installed and 
 
 | Setting | What it does |
 |---|---|
-| **Notify on inverter alarms** | Ticked to start with. Sends one Pushover naming an alarm when the inverter or the plant raises it, and another once every alarm has been clear for ten minutes. A grid power cut is left to the power-cut message below. Battery thermal runaway and an arc fault on the solar wiring go at high priority, so quiet hours do not hold them back. The device states and the two triggers work whether this is ticked or not. |
+| **Notify on inverter alarms** | Ticked to start with. Sends one Pushover naming an alarm when the inverter or the plant raises it, and another once every alarm has been clear for ten minutes. A grid power cut is left to the power-cut message below. Battery thermal runaway and an arc fault on the solar wiring go at high priority, so quiet hours do not hold them back. Any other alarm raised in quiet hours, or while a message could not be sent, is told as soon as one can go, with when it was raised and when it cleared, even if it has cleared since. An alarm that comes back after ten minutes clear is told again; one that flickers inside ten minutes is not. The device states and the two triggers work whether this is ticked or not. |
 
 ## POWER-CUT NOTIFICATIONS
 

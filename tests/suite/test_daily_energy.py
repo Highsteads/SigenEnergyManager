@@ -7,7 +7,7 @@
 # Date:        05-09-2026 12:45
 # Version:     1.0
 import unittest
-from datetime import datetime
+from datetime import datetime, timezone
 
 from daily_energy import (
     DailyEnergy, KEYS, local_midnight_epoch, readings_from_data, recovery_from_data,
@@ -39,7 +39,7 @@ class TestMidnightAnchorsAndDerivation(unittest.TestCase):
     def test_midnight_epoch_is_local_not_utc(self):
         # 5-Sep-2026 is BST: local midnight is 23:00 UTC the day before.
         self.assertIsNotNone(MID_D1)
-        self.assertEqual(datetime.utcfromtimestamp(MID_D1).strftime("%Y-%m-%d %H:%M"),
+        self.assertEqual(datetime.fromtimestamp(MID_D1, timezone.utc).strftime("%Y-%m-%d %H:%M"),
                          "2026-09-04 23:00")
 
     def test_daily_value_is_latest_minus_anchor(self):

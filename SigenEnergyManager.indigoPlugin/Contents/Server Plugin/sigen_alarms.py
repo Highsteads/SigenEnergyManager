@@ -8,7 +8,8 @@
 #              fires the events and sends the pushes.
 # Author:      CliveS & Claude Opus 5.5
 # Date:        07-12-2026
-# Version:     1.0
+# Version:     1.1 (alarms held in quiet hours or by a failed send are told
+#              later; an alarm clear for ten minutes is told again on its return)
 #
 # WHERE THE BIT MEANINGS COME FROM
 # --------------------------------
@@ -136,6 +137,7 @@ ALARM_TABLES = {
 
 # A fire risk: the push goes at high priority, through quiet hours.
 URGENT = frozenset((("ess", 6), ("pcs1", 8)))
+URGENT_NAMES = frozenset(ALARM_TABLES[t][b][1] for t, b in URGENT)
 
 # Already told another way: the plugin's own power-cut alert covers a grid power
 # cut, so the alarm push leaves it out. The states and the event still carry it.
@@ -277,10 +279,17 @@ def decode_block(start_register, count):
 
 # A clear must hold this long before the all-clear push, so an alarm that drops
 # and comes back within a few minutes costs one message, not two per flicker.
+# The same hold applies to each alarm on its own: one clear for this long is
+# forgotten, so its return is told again even while another alarm stands.
 CLEAR_HOLD_S = 600
-# A push that did not go (quiet hours, Pushover off) is tried again this often
-# while it is still true.
+# A push that did not go (Pushover off, an error) is tried again this often.
+# Quiet hours are not a failure: nothing is tried while they last, and what was
+# held is told as soon as they end.
 RETRY_S = 1800
+
+
+def is_unknown_name(name):
+    return str(name).startswith("unknown alarm bit ")
 
 
 class Change:
@@ -308,7 +317,13 @@ class AlarmWatch:
         self.raised_at     = {}       # name -> epoch it was raised (current names only)
         self.episode_start = None     # epoch the first alarm of this spell was raised
         self.clear_since   = None     # epoch the last alarm cleared, while nothing stands
-        self.pushed        = {}       # name -> epoch a raise push naming it went
+        self.pushed        = {}       # name -> epoch a push naming it went
+        self.gone_at       = {}       # pushed name -> epoch it stopped being reported
+        self.spell_pushed  = False    # a standing alarm was told and the all-clear is owed
+        # name -> {"raised", "cleared", "times", "quiet"}: alarms that could not be
+        # told when they were raised (quiet hours or a failed send), kept until a
+        # message about them goes, even if they have cleared since.
+        self.missed        = {}
         self.last_try      = None     # epoch of a push that did not go
         self.last_try_kind = ""
         self.last_try_names = ()
@@ -322,6 +337,9 @@ class AlarmWatch:
             "episode_start":  self.episode_start,
             "clear_since":    self.clear_since,
             "pushed":         dict(self.pushed),
+            "gone_at":        dict(self.gone_at),
+            "spell_pushed":   self.spell_pushed,
+            "missed":         {n: dict(r) for n, r in self.missed.items()},
             "last_try":       self.last_try,
             "last_try_kind":  self.last_try_kind,
             "last_try_names": list(self.last_try_names),
@@ -343,12 +361,26 @@ class AlarmWatch:
         w.episode_start = _num(d.get("episode_start"))
         w.clear_since   = _num(d.get("clear_since"))
         w.last_try      = _num(d.get("last_try"))
-        for attr in ("raised_at", "pushed"):
+        for attr in ("raised_at", "pushed", "gone_at"):
             src = d.get(attr)
             if isinstance(src, dict):
                 setattr(w, attr, {str(k): _num(v) for k, v in src.items() if _num(v) is not None})
+        w.spell_pushed = d.get("spell_pushed") is True
+        missed = d.get("missed")
+        if isinstance(missed, dict):
+            for name, rec in missed.items():
+                if not isinstance(rec, dict) or _num(rec.get("raised")) is None:
+                    continue
+                times = rec.get("times")
+                w.missed[str(name)] = {
+                    "raised":  _num(rec.get("raised")),
+                    "cleared": _num(rec.get("cleared")),
+                    "times":   times if isinstance(times, int) and not isinstance(times, bool)
+                               and times > 0 else 1,
+                    "quiet":   rec.get("quiet") is True,
+                }
         kind = d.get("last_try_kind")
-        w.last_try_kind = kind if kind in ("raised", "clear") else ""
+        w.last_try_kind = kind if kind in ("raised", "went", "clear") else ""
         tried = d.get("last_try_names")
         if isinstance(tried, list):
             w.last_try_names = tuple(str(n) for n in tried)
@@ -367,6 +399,19 @@ class AlarmWatch:
         self.names = names
         self.since = now
         self.raised_at = {n: self.raised_at.get(n, now) if n in old else now for n in names}
+        for n in gone:
+            if n in self.pushed:
+                self.gone_at[n] = now
+            rec = self.missed.get(n)
+            if rec is not None:
+                rec["cleared"] = now
+        for n in raised:
+            self._forget(n, now)
+            self.gone_at.pop(n, None)
+            rec = self.missed.get(n)
+            if rec is not None and rec["cleared"] is not None:
+                rec["cleared"] = None
+                rec["times"] += 1
         if names:
             if not old:
                 self.episode_start = now
@@ -375,23 +420,66 @@ class AlarmWatch:
             self.clear_since = now
         return Change(True, raised, gone, cleared)
 
-    def push_due(self, pushable, now):
-        """("raised", names), ("clear", ()) or None.
+    def _forget(self, name, now):
+        """Forget a told alarm once it has been clear for CLEAR_HOLD_S."""
+        gone = self.gone_at.get(name)
+        if name in self.pushed and gone is not None and now - gone >= CLEAR_HOLD_S:
+            del self.pushed[name]
+            del self.gone_at[name]
 
-        `pushable` is the current names worth a push. A raise push names only
-        the alarms not yet pushed in this spell; the all-clear goes once the
-        clear has held CLEAR_HOLD_S, and only if a raise push went.
+    def _hold(self, names, now, quiet):
+        """Keep alarms that could not be told, to tell them later."""
+        for n in names:
+            rec = self.missed.get(n)
+            if rec is None:
+                self.missed[n] = {"raised": self.raised_at.get(n, now), "cleared": None,
+                                  "times": 1, "quiet": bool(quiet)}
+            elif not quiet:
+                rec["quiet"] = False
+
+    def came_and_went(self):
+        """Held alarms that have cleared since: (name, raised, cleared, times, quiet).
+
+        A held alarm that is raised again has its "cleared" put back to None by
+        observe(), so a cleared record is never a standing alarm.
         """
-        if self.names:
-            fresh = tuple(n for n in pushable if n not in self.pushed)
-            if not fresh:
+        out = [(n, r["raised"], r["cleared"], r["times"], r["quiet"])
+               for n, r in self.missed.items() if r["cleared"] is not None]
+        return sorted(out, key=lambda x: (x[1], x[0]))
+
+    def push_due(self, pushable, now, quiet=False):
+        """("raised", names), ("went", ()), ("clear", ()) or None.
+
+        `pushable` is the current names worth a push. A raise push names the
+        alarms not told yet (one clear for CLEAR_HOLD_S counts as not told);
+        "went" tells held alarms that have cleared since, when nothing new
+        stands; the all-clear goes once the clear has held CLEAR_HOLD_S, and
+        only if a standing alarm was told. In quiet hours only an urgent alarm
+        is sent: the rest are held, untried, and told once quiet hours end.
+        """
+        standing = self.names or ()
+        for n in list(self.pushed):
+            if n not in standing:
+                self.gone_at.setdefault(n, now)
+                self._forget(n, now)
+        fresh = tuple(n for n in pushable if n not in self.pushed)
+        went  = self.came_and_went()
+        if fresh or went:
+            urgent = any(n in URGENT_NAMES for n in fresh) or any(w[0] in URGENT_NAMES for w in went)
+            if quiet and not urgent:
+                self._hold(fresh, now, quiet=True)
                 return None
-            if (self.last_try_kind == "raised" and self.last_try_names == fresh
-                    and self.last_try is not None and now - self.last_try < RETRY_S):
+            if (self.last_try_kind in ("raised", "went") and self.last_try is not None
+                    and now - self.last_try < RETRY_S
+                    and set(fresh) <= set(self.last_try_names)):
                 return None
-            return ("raised", fresh)
-        if (self.pushed and self.clear_since is not None
+            return ("raised", fresh) if fresh else ("went", ())
+        if standing:
+            return None
+        if (self.spell_pushed and self.clear_since is not None
                 and now - self.clear_since >= CLEAR_HOLD_S):
+            if quiet:
+                return None
             if (self.last_try_kind == "clear" and self.last_try is not None
                     and now - self.last_try < RETRY_S):
                 return None
@@ -401,11 +489,24 @@ class AlarmWatch:
     def push_result(self, kind, names, sent, now):
         """Record whether a push from push_due() went."""
         if sent:
-            if kind == "raised":
+            if kind == "clear":
+                self.spell_pushed = False
+            else:
                 for n in names:
                     self.pushed[n] = now
-            else:
-                self.pushed = {}
+                    self.gone_at.pop(n, None)
+                # The held ones that came and went were told: count them as told
+                # from when they cleared, so a return inside the hold is not news.
+                for n, _r, cleared, _t, _q in self.came_and_went():
+                    self.pushed[n] = now
+                    self.gone_at[n] = cleared
+                self.missed = {}
+                if names:
+                    self.spell_pushed = True
+                if not self.names:
+                    self.spell_pushed = False    # the message said every alarm had cleared
             self.last_try, self.last_try_kind, self.last_try_names = None, "", ()
         else:
             self.last_try, self.last_try_kind, self.last_try_names = now, kind, tuple(names)
+            if kind == "raised":
+                self._hold(names, now, quiet=False)

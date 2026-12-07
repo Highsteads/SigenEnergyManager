@@ -349,14 +349,17 @@ class DevicesMixin:
         every word, not word 1 alone), alarmNames, alarmSince (when the current
         set of alarms began, London time) and alarmWordsRaw. Events alarmRaised
         (a new alarm appears) and alarmCleared (the last one goes). The pushes
-        are decided by AlarmWatch.push_due: one per newly raised alarm in a
-        spell, and one all-clear once the clear has held ten minutes.
+        are decided by AlarmWatch.push_due: one per newly raised alarm (one
+        clear for ten minutes is told again on its return), one all-clear once
+        the clear has held ten minutes, and, for alarms held by quiet hours or a
+        failed send, one message once it can go, even if they have cleared.
         """
         reading = _sigen_alarms.decode(data)
         if reading is None:
             return
         now    = time.time() if now is None else float(now)
         watch  = self._alarm_watch_get()
+        before = watch.to_dict()
         change = watch.observe(reading.names, now)
 
         dev = self._find_device("sigenergyInverter")
@@ -387,28 +390,39 @@ class DevicesMixin:
                 f"{'has' if len(change.gone) == 1 else 'have'} cleared. The Sigenergy "
                 f"system still reports {_join_and(reading.names)}.")
 
-        pushed = False
         prefs = getattr(self, "pluginPrefs", None) or {}
         if _as_bool(prefs.get("alarmNotify", True), True):
             pushable = tuple(a.name for a in reading.alarms if a.push)
-            due = watch.push_due(pushable, now)
+            due = watch.push_due(pushable, now, quiet=self._alarm_quiet_hours())
             if due is not None:
                 kind, names = due
+                went = watch.came_and_went() if kind != "clear" else []
+                went_urgent = any(w[0] in _sigen_alarms.URGENT_NAMES for w in went)
                 if kind == "raised":
                     picked  = [a for a in reading.alarms if a.name in names]
                     urgent  = any(a.urgent for a in picked)
                     unknown = any(not a.known for a in picked)
                     title, body = _alarm_raised_text(names, reading.names, watch.raised_at,
-                                                     unknown=unknown, urgent=urgent)
-                    priority = "1" if urgent else "0"
+                                                     unknown=unknown, urgent=urgent or went_urgent,
+                                                     went=went)
+                    priority = "1" if urgent or went_urgent else "0"
+                elif kind == "went":
+                    title, body = _alarm_went_text(went, reading.names)
+                    priority = "1" if went_urgent else "0"
                 else:
                     title, body = _alarm_clear_text(watch.clear_since, watch.episode_start)
                     priority = "0"
                 sent = bool(self._send_pushover(title, body, priority=priority))
                 watch.push_result(kind, names, sent, now)
-                pushed = True
-        if change.changed or pushed:
+        if watch.to_dict() != before:
             self._alarm_watch_save()
+
+    def _alarm_quiet_hours(self):
+        """True inside the Pushover quiet hours; False when it cannot be told."""
+        try:
+            return bool(self._is_in_quiet_hours())
+        except Exception:                                   # noqa: BLE001
+            return False
 
     def _update_inverter_device_offline(self):
         """Mark inverter device as offline."""
