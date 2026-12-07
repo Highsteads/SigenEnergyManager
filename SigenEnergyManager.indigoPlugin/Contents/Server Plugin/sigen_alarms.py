@@ -8,8 +8,11 @@
 #              fires the events and sends the pushes.
 # Author:      CliveS & Claude Opus 5.5
 # Date:        07-12-2026
-# Version:     1.1 (alarms held in quiet hours or by a failed send are told
-#              later; an alarm clear for ten minutes is told again on its return)
+# Version:     1.2 (alarms held in quiet hours or by a failed send are told
+#              later; an alarm clear for ten minutes is told again on its return;
+#              grid-side alarms are quiet during a power cut; an unknown bit is
+#              named by its table, not its register; a reading with some words
+#              unread still names the alarms in the words that answered)
 #
 # WHERE THE BIT MEANINGS COME FROM
 # --------------------------------
@@ -50,8 +53,11 @@
 #
 # AN UNKNOWN BIT IS NEVER DROPPED
 # -------------------------------
-# A set bit the document does not name is listed as "unknown alarm bit N in
-# register R", so an alarm a later firmware adds shows up instead of vanishing.
+# A set bit the document does not name is listed as "unknown alarm bit N in the
+# <table label>", so an alarm a later firmware adds shows up instead of vanishing.
+# The name carries the table and not the register, because the inverter's word and
+# its plant copy are read on different cycles: a register in the name would change
+# between them, and the watch would take the same alarm for a new one.
 
 ALARM_NOT_REPORTED = 0xFFFF
 
@@ -143,6 +149,21 @@ URGENT_NAMES = frozenset(ALARM_TABLES[t][b][1] for t, b in URGENT)
 # cut, so the alarm push leaves it out. The states and the event still carry it.
 NOT_PUSHED = frozenset((("pcs1", 9),))
 
+# Alarms the grid itself causes when the mains fails: a power cut drags the
+# inverter's view of the grid with it (voltage and frequency out of range, a
+# phase gone). While the plugin's own power-cut state is active these are kept
+# out of the pushes and the alarmRaised event, and no all-clear follows them;
+# they still appear in the alarm states. Grid wiring faults (phase order) are
+# not here: a cut does not cause them.
+GRID_SIDE = frozenset((
+    ("pcs1", 10),       # grid voltage too high
+    ("pcs1", 11),       # grid voltage too low
+    ("pcs1", 12),       # grid frequency too high
+    ("pcs1", 13),       # grid frequency too low
+    ("pcs1", 14),       # grid voltage out of balance
+    ("gateway", 7),     # a grid phase missing
+))
+
 # (register, slave side, table). Inverter words first, so an alarm both sides
 # report is credited to the inverter's register.
 ALARM_REGISTERS = (
@@ -161,6 +182,32 @@ ALARM_REGISTERS = (
 )
 
 
+# How an unknown bit's table is named in its alarm name (never a register number).
+TABLE_LABELS = {
+    "pcs1":      "inverter alarm 1 word",
+    "pcs2":      "inverter alarm 2 word",
+    "ess":       "battery alarm word",
+    "gateway":   "gateway alarm word",
+    "dcCharger": "DC charger alarm word",
+    "plant6":    "plant alarm 1 word",
+    "plant7":    "plant alarm 2 word",
+}
+_LABEL_TABLE = {label: table for table, label in TABLE_LABELS.items()}
+_NAME_TABLE = {entry[1]: table for table, bits in ALARM_TABLES.items() for entry in bits.values()}
+TABLE_REGISTERS = {t: tuple(r for r, _side, tt in ALARM_REGISTERS if tt == t)
+                   for t in ALARM_TABLES}
+
+
+def table_of_name(name):
+    """The table an alarm name belongs to, or None."""
+    name = str(name)
+    if name in _NAME_TABLE:
+        return _NAME_TABLE[name]
+    if name.startswith("unknown alarm bit "):
+        return _LABEL_TABLE.get(name.split(" in the ", 1)[-1])
+    return None
+
+
 def word_key(register):
     """The read_all() data key a register's raw alarm word travels under."""
     return f"alarmWord{int(register)}"
@@ -172,7 +219,8 @@ ALARM_WORD_KEYS = tuple(word_key(r) for r, _side, _table in ALARM_REGISTERS)
 class Alarm:
     """One named alarm: which table and bit, its plain name, and its flags."""
 
-    __slots__ = ("table", "bit", "register", "name", "vendor", "known", "urgent", "push")
+    __slots__ = ("table", "bit", "register", "name", "vendor", "known", "urgent", "push",
+                 "grid_side")
 
     def __init__(self, table, bit, register):
         self.table    = table
@@ -181,9 +229,11 @@ class Alarm:
         entry = ALARM_TABLES.get(table, {}).get(bit)
         self.known  = entry is not None
         self.vendor = entry[0] if entry else ""
-        self.name   = entry[1] if entry else f"unknown alarm bit {bit} in register {register}"
+        self.name   = entry[1] if entry else (
+            f"unknown alarm bit {bit} in the {TABLE_LABELS.get(table, str(table))}")
         self.urgent = (table, bit) in URGENT
         self.push   = (table, bit) not in NOT_PUSHED
+        self.grid_side = (table, bit) in GRID_SIDE
 
     def __repr__(self):
         return f"Alarm({self.table!r}, {self.bit}, {self.name!r})"
@@ -194,13 +244,31 @@ class AlarmReading:
 
     `alarms` is ordered by register (inverter first) then bit, with each
     (table, bit) listed once. `not_reported` names the registers that read
-    0xFFFF. `words` keeps the raw values, register -> int.
+    0xFFFF. `words` keeps the raw values, register -> int. `missing` lists the
+    registers that could not be read at all (5.151.0: a reading with some words
+    unread still stands for the words that answered).
     """
 
-    def __init__(self, alarms, not_reported, words):
+    def __init__(self, alarms, not_reported, words, missing=()):
         self.alarms       = tuple(alarms)
         self.not_reported = tuple(not_reported)
         self.words        = dict(words)
+        self.missing      = tuple(missing)
+
+    def carried(self, previous):
+        """Names standing before that this reading cannot judge.
+
+        A name is unjudged only when every register that could carry its table
+        went unread; one word that did answer is enough to say it has cleared.
+        """
+        out = []
+        for name in previous or ():
+            if name in self.names:
+                continue
+            table = table_of_name(name)
+            if table and all(r in self.missing for r in TABLE_REGISTERS[table]):
+                out.append(name)
+        return tuple(out)
 
     @property
     def names(self):
@@ -232,23 +300,31 @@ def _as_word(value):
 
 
 def decode(data):
-    """Decode every alarm word in a read_all() dict, or None.
+    """Decode the alarm words in a read_all() dict, or None.
 
-    None when ANY of the twelve words is missing or not a 16-bit value: an
-    alarm that was not read is not an alarm that cleared, so a partial snapshot
-    must change nothing (the slow-tier cache keeps every word present in normal
-    running; a gap means the inverter has been out of reach for ten minutes).
+    None only when no word at all can be read. A word that is missing or not a
+    16-bit value goes into `missing`, and the reading stands for the others, so
+    one register a later firmware stops answering cannot freeze every alarm
+    state. An alarm that was not read is not an alarm that cleared: the caller
+    carries forward the standing names AlarmReading.carried() says it cannot
+    judge. (The slow-tier cache keeps every word present in normal running; a
+    gap means that block has been out of reach for ten minutes.)
     """
     if not isinstance(data, dict):
         return None
-    words = {}
+    words, missing = {}, []
     for register, _side, _table in ALARM_REGISTERS:
         word = _as_word(data.get(word_key(register)))
         if word is None:
-            return None
-        words[register] = word
+            missing.append(register)
+        else:
+            words[register] = word
+    if not words:
+        return None
     alarms, seen, not_reported = [], set(), []
     for register, _side, table in ALARM_REGISTERS:
+        if register not in words:
+            continue
         word = words[register]
         if word == ALARM_NOT_REPORTED:
             not_reported.append(register)
@@ -257,7 +333,7 @@ def decode(data):
             if word & (1 << bit) and (table, bit) not in seen:
                 seen.add((table, bit))
                 alarms.append(Alarm(table, bit, register))
-    return AlarmReading(alarms, not_reported, words)
+    return AlarmReading(alarms, not_reported, words, missing)
 
 
 def decode_block(start_register, count):
@@ -324,6 +400,7 @@ class AlarmWatch:
         # told when they were raised (quiet hours or a failed send), kept until a
         # message about them goes, even if they have cleared since.
         self.missed        = {}
+        self.silenced      = set()    # standing names kept quiet (grid side, in a power cut)
         self.last_try      = None     # epoch of a push that did not go
         self.last_try_kind = ""
         self.last_try_names = ()
@@ -340,6 +417,7 @@ class AlarmWatch:
             "gone_at":        dict(self.gone_at),
             "spell_pushed":   self.spell_pushed,
             "missed":         {n: dict(r) for n, r in self.missed.items()},
+            "silenced":       sorted(self.silenced),
             "last_try":       self.last_try,
             "last_try_kind":  self.last_try_kind,
             "last_try_names": list(self.last_try_names),
@@ -379,6 +457,9 @@ class AlarmWatch:
                                and times > 0 else 1,
                     "quiet":   rec.get("quiet") is True,
                 }
+        silenced = d.get("silenced")
+        if isinstance(silenced, list):
+            w.silenced = {n for n in silenced if isinstance(n, str)}
         kind = d.get("last_try_kind")
         w.last_try_kind = kind if kind in ("raised", "went", "clear") else ""
         tried = d.get("last_try_names")
@@ -391,12 +472,13 @@ class AlarmWatch:
         """Take one complete reading's alarm names. Returns a Change."""
         names = tuple(names)
         old   = self.names if self.names is not None else ()
-        if names == self.names:
-            return Change(False, (), (), False)
+        if self.names is not None and set(names) == set(self.names):
+            return Change(False, (), (), False)       # the same set in another order
         raised  = tuple(n for n in names if n not in old)
         gone    = tuple(n for n in old if n not in names)
         cleared = bool(old) and not names
         self.names = names
+        self.silenced &= set(names)
         self.since = now
         self.raised_at = {n: self.raised_at.get(n, now) if n in old else now for n in names}
         for n in gone:
@@ -419,6 +501,15 @@ class AlarmWatch:
         elif cleared:
             self.clear_since = now
         return Change(True, raised, gone, cleared)
+
+    def silence(self, names):
+        """Keep these standing names out of the pushes for as long as they stand.
+
+        Used for the grid-side alarms of a power cut: once silenced, a name stays
+        quiet until it clears, so the cut ending first does not make a leftover
+        look like a new alarm. Only names that stand are kept.
+        """
+        self.silenced |= set(names) & set(self.names or ())
 
     def _forget(self, name, now):
         """Forget a told alarm once it has been clear for CLEAR_HOLD_S."""

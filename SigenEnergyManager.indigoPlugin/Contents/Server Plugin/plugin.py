@@ -2041,13 +2041,42 @@ def _power_cut_alert_text(kind, when_local, off_grid_status="", outage_seconds=N
             + (f", after a cut of {lasted}." if lasted else "."))
 
 
-def _alarm_names_text(names):
-    """The alarmNames state: "No alarms", or the names joined with "and"."""
-    names = [str(n) for n in (names or ()) if n]
-    if not names:
-        return "No alarms"
-    text = _join_and(names)
-    return text[0].upper() + text[1:]
+def _alarm_names_text(names, unread=()):
+    """The alarmNames state: "No alarms", or the names joined with "and".
+
+    Sorted, so the same alarms in another order read the same. `unread` are
+    the alarm registers that could not be read (5.151.0); they are said, so a
+    quiet state is never taken for a full all-clear.
+    """
+    names = sorted(str(n) for n in (names or ()) if n)
+    text = "No alarms" if not names else _join_and(names)
+    text = text[0].upper() + text[1:]
+    unread = [str(r) for r in (unread or ())]
+    if unread:
+        text += (f" (could not read register {_join_and(unread)})" if len(unread) == 1
+                 else f" (could not read registers {_join_and(unread)})")
+    return text
+
+
+# Pushover allows 250 characters in a title and 1024 in a body.
+_ALARM_TITLE_MAX = 150
+_ALARM_BODY_MAX  = 1000
+
+
+def _alarm_list_words(names, limit=None):
+    """Names joined with "and"; past `limit` plus one, the first few and "N more".
+
+    One name over the limit is named rather than called "1 more".
+    """
+    names = [str(n) for n in names]
+    if limit is not None and len(names) > limit + 1:
+        return ", ".join(names[:limit]) + f" and {len(names) - limit} more"
+    return _join_and(names)
+
+
+def _alarm_cap(text, size):
+    """Cut text to `size` characters, ending in "..." when it was cut."""
+    return text if len(text) <= size else text[:size - 3].rstrip() + "..."
 
 
 def _alarm_since_text(epoch):
@@ -2069,15 +2098,27 @@ def _alarm_raised_text(fresh, standing, raised_at, unknown=False, urgent=False, 
 
     `fresh` the names this push is about, `standing` every alarm now standing
     (so one already told is mentioned, not repeated as news), `raised_at` name
-    -> epoch. The title carries the answer; every figure is said as a person
-    says it. `went` (5.151.0, second commit): held alarms that came and went
-    before this message, as AlarmWatch.came_and_went() gives them, told in a
-    paragraph of their own.
+    -> epoch. The title carries the answer (the first two names and "N more");
+    every figure is said as a person says it. `went` (5.151.0, second commit):
+    held alarms that came and went before this message, as
+    AlarmWatch.came_and_went() gives them, told in a paragraph of their own.
+    The risk-of-fire paragraph goes first, so the body cap can never drop it.
     """
     fresh = [str(n) for n in fresh]
     n = len(fresh)
+    title = _alarm_cap(("Inverter alarm: " if n == 1 else "Inverter alarms: ")
+                       + _alarm_list_words(fresh, 2), _ALARM_TITLE_MAX)
+    body = ""
+    for limit in (None, 4):
+        body = _alarm_raised_body(fresh, standing, raised_at, unknown, urgent, went, limit)
+        if len(body) <= _ALARM_BODY_MAX:
+            break
+    return title, _alarm_cap(body, _ALARM_BODY_MAX)
+
+
+def _alarm_raised_body(fresh, standing, raised_at, unknown, urgent, went, limit):
+    n = len(fresh)
     what = "an alarm" if n == 1 else f"{_count_words(n)} alarms"
-    title = ("Inverter alarm: " if n == 1 else "Inverter alarms: ") + _join_and(fresh)
     times = [raised_at[x] for x in fresh if isinstance(raised_at.get(x), (int, float))]
     if times and min(times) == max(times):
         lead = f"At {_alarm_clock(times[0])} the Sigenergy system raised {what}: "
@@ -2085,25 +2126,29 @@ def _alarm_raised_text(fresh, standing, raised_at, unknown=False, urgent=False, 
         lead = f"Since {_alarm_clock(min(times))} the Sigenergy system has raised {what}: "
     else:
         lead = f"The Sigenergy system has raised {what}: "
-    first = lead + _join_and(fresh) + "."
+    first = lead + _alarm_list_words(fresh, limit) + "."
     older = [str(x) for x in standing if x not in fresh]
     if older:
-        first += f" It was already reporting {_join_and(older)}."
-    paragraphs = [first]
+        first += f" It was already reporting {_alarm_list_words(older, limit)}."
+    paragraphs = []
+    if urgent:
+        paragraphs.append("This can mean a risk of fire, so look at the system now.")
+    paragraphs.append(first)
     went = list(went or ())
     if went:
         what_went = "an alarm" if len(went) == 1 else f"{_count_words(len(went))} alarms"
+        sentences = _alarm_went_sentences(went)
+        if limit is not None:
+            sentences = sentences[:limit]
         paragraphs.append(f"Earlier, {_alarm_held_words(went)}, it also raised {what_went} "
-                          f"that cleared again. " + " ".join(_alarm_went_sentences(went)))
-    if urgent:
-        paragraphs.append("This can mean a risk of fire, so look at the system now.")
+                          f"that cleared again. " + " ".join(sentences))
     if unknown:
         paragraphs.append("An unknown alarm bit is one that Sigenergy's protocol document "
                           "does not name. The mySigen app should say what it is.")
     paragraphs.append("The plugin does not act on alarms and runs the battery as before. "
                       "The mySigen app shows what the inverter itself has done. Another "
                       "message follows once every alarm has been clear for ten minutes.")
-    return title, "\n\n".join(paragraphs)
+    return "\n\n".join(paragraphs)
 
 
 def _alarm_held_words(went):
@@ -2141,9 +2186,10 @@ def _alarm_went_text(went, standing):
     names = [str(w[0]) for w in went]
     n     = len(went)
     if n == 1:
-        title = "An inverter alarm came and went: " + names[0]
+        title = _alarm_cap("An inverter alarm came and went: " + names[0], _ALARM_TITLE_MAX)
     else:
-        title = f"{_count_words(n).capitalize()} inverter alarms came and went: " + _join_and(names)
+        title = _alarm_cap(f"{_count_words(n).capitalize()} inverter alarms came and went: "
+                           + _alarm_list_words(names, 2), _ALARM_TITLE_MAX)
     what = "an alarm" if n == 1 else f"{_count_words(n)} alarms"
     who  = "it" if n == 1 else "they"
     held = _alarm_held_words(went)

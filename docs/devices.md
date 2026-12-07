@@ -33,7 +33,7 @@ The live readings from the inverter, brought up to date every 10 seconds unless 
 | **Inverter Temp (degC)** | The temperature inside the inverter. |
 | **PV Insulation (MOhm)** | The insulation reading of the solar wiring, which the inverter measures as a safety check. |
 | **Inverter Alarm** | Whether the inverter or the plant is reporting any alarm at all. |
-| **Alarms** | Every alarm standing, in plain English, such as "Inverter too hot and lost contact with the meter". **No alarms** when there are none. An alarm Sigenergy's document does not list shows as "unknown alarm bit N in register R". |
+| **Alarms** | Every alarm standing, in plain English, such as "Inverter too hot and lost contact with the meter". **No alarms** when there are none. An alarm Sigenergy's document does not list shows as "unknown alarm bit N in the" followed by the name of its alarm word. If a register could not be read, the text ends with "(could not read register N)" and the other registers still count. |
 | **Alarms Since** | When the present set of alarms began, in London time. |
 | **Alarm Registers** | The twelve alarm registers as the inverter sent them, for a support query. A register the inverter does not fill in reads "not reported". |
 | **Inverter Alarm Code** | The first alarm register as a number. |

@@ -360,15 +360,25 @@ class DevicesMixin:
         now    = time.time() if now is None else float(now)
         watch  = self._alarm_watch_get()
         before = watch.to_dict()
-        change = watch.observe(reading.names, now)
+        # Words that could not be read judge nothing: the alarms they carried
+        # stay as they were, and alarmNames says which words were unread.
+        names  = tuple(reading.names) + reading.carried(watch.names)
+        change = watch.observe(names, now)
+
+        # A power cut: the grid-side alarms it causes are kept quiet (GRID_SIDE).
+        in_cut = self._alarm_in_power_cut(reading)
+        grid_side = {a.name for a in reading.alarms if a.grid_side}
+        if in_cut and grid_side:
+            watch.silence(grid_side)
+        held_back = grid_side if in_cut else set()
 
         dev = self._find_device("sigenergyInverter")
         # Same first-tick guard as dailyFiguresDate: a state new in this version
         # is not on the device until deviceStartComm has refreshed its list.
         if dev is not None and "alarmNames" in dev.states:
             wanted = {
-                "inverterAlarm": "raised" if reading.alarms else "clear",
-                "alarmNames":    _alarm_names_text(reading.names),
+                "inverterAlarm": "raised" if names else "clear",
+                "alarmNames":    _alarm_names_text(names, reading.missing),
                 "alarmSince":    _alarm_since_text(watch.since),
                 "alarmWordsRaw": reading.raw_text(),
             }
@@ -381,41 +391,54 @@ class DevicesMixin:
             log(f"[Alarm] The Sigenergy system raised "
                 f"{'an alarm' if len(change.raised) == 1 else _count_words(len(change.raised)) + ' alarms'}: "
                 f"{_join_and(change.raised)}.", level="WARNING")
-            self._trigger_event("alarmRaised")
+            if any(n not in held_back for n in change.raised):
+                self._trigger_event("alarmRaised")
         if change.cleared:
             log("[Alarm] Every Sigenergy alarm has cleared.")
             self._trigger_event("alarmCleared")
         elif change.gone:
             log(f"[Alarm] {_alarm_names_text(change.gone)} "
                 f"{'has' if len(change.gone) == 1 else 'have'} cleared. The Sigenergy "
-                f"system still reports {_join_and(reading.names)}.")
+                f"system still reports {_join_and(names)}.")
 
         prefs = getattr(self, "pluginPrefs", None) or {}
         if _as_bool(prefs.get("alarmNotify", True), True):
-            pushable = tuple(a.name for a in reading.alarms if a.push)
+            pushable = tuple(a.name for a in reading.alarms
+                             if a.push and a.name not in watch.silenced)
             due = watch.push_due(pushable, now, quiet=self._alarm_quiet_hours())
             if due is not None:
-                kind, names = due
+                kind, names_due = due
                 went = watch.came_and_went() if kind != "clear" else []
                 went_urgent = any(w[0] in _sigen_alarms.URGENT_NAMES for w in went)
                 if kind == "raised":
-                    picked  = [a for a in reading.alarms if a.name in names]
+                    picked  = [a for a in reading.alarms if a.name in names_due]
                     urgent  = any(a.urgent for a in picked)
                     unknown = any(not a.known for a in picked)
-                    title, body = _alarm_raised_text(names, reading.names, watch.raised_at,
+                    title, body = _alarm_raised_text(names_due, names, watch.raised_at,
                                                      unknown=unknown, urgent=urgent or went_urgent,
                                                      went=went)
                     priority = "1" if urgent or went_urgent else "0"
                 elif kind == "went":
-                    title, body = _alarm_went_text(went, reading.names)
+                    title, body = _alarm_went_text(went, names)
                     priority = "1" if went_urgent else "0"
                 else:
                     title, body = _alarm_clear_text(watch.clear_since, watch.episode_start)
                     priority = "0"
                 sent = bool(self._send_pushover(title, body, priority=priority))
-                watch.push_result(kind, names, sent, now)
+                watch.push_result(kind, names_due, sent, now)
         if watch.to_dict() != before:
             self._alarm_watch_save()
+
+    def _alarm_in_power_cut(self, reading):
+        """True while the plugin's own power-cut state is active (or the inverter
+        itself reports the grid power cut alarm). False when it cannot be told."""
+        try:
+            store = getattr(self, "store", None)
+            if store is not None and store.get("power_cut_started_at") is not None:
+                return True
+        except Exception:                                   # noqa: BLE001
+            pass
+        return any(a.table == "pcs1" and a.bit == 9 for a in reading.alarms)
 
     def _alarm_quiet_hours(self):
         """True inside the Pushover quiet hours; False when it cannot be told."""
