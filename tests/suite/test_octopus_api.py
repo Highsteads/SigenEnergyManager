@@ -447,7 +447,19 @@ class TestAgileSlotWiring(unittest.TestCase):
             self.assertIsNotNone(dt.tzinfo)
 
     def test_today_p_is_the_live_slot_not_the_tracker_rate(self):
-        out = self._run(octopus_api.TARIFF_AGILE)
+        # The fixture's slots start at 02:00 and 20:00 UTC, so at 00:02 GMT no slot
+        # was yet in force and this failed (08-Dec-2026). The code was right (real
+        # Agile covers every half hour); the test read the real clock. Pin it.
+        fixed = octopus_api.datetime(self.today.year, self.today.month, self.today.day,
+                                     12, 0, tzinfo=octopus_api.timezone.utc)
+
+        class _Noon(octopus_api.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed
+
+        with unittest.mock.patch.object(octopus_api, "datetime", _Noon):
+            out = self._run(octopus_api.TARIFF_AGILE)
         self.assertIn(octopus_api.TARIFF_AGILE, out)
         self.assertIn(out[octopus_api.TARIFF_AGILE]["today_p"], (9.0, 30.0))
         self.assertNotEqual(out[octopus_api.TARIFF_AGILE]["today_p"], 21.84)

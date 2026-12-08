@@ -349,7 +349,7 @@ class TestAgileSlotsSurviveAFailedRefresh(unittest.TestCase):
 
     def test_last_good_future_slots_are_kept_and_the_gap_is_warned_once(self):
         self.api.get_agile_rates = lambda target_date=None, force=False: (
-            self.past + self.future if target_date == datetime.now().date() else [])
+            self.past + self.future if target_date == octopus_api.london_now().date() else [])
         first = self.api.get_all_monitored_rates()["agile_slots"]
         self.assertEqual(len(first), 3)
 

@@ -8,11 +8,13 @@
 #              fires the events and sends the pushes.
 # Author:      CliveS & Claude Opus 5.5
 # Date:        07-12-2026
-# Version:     1.2 (alarms held in quiet hours or by a failed send are told
+# Version:     1.3 (alarms held in quiet hours or by a failed send are told
 #              later; an alarm clear for ten minutes is told again on its return;
 #              grid-side alarms are quiet during a power cut; an unknown bit is
 #              named by its table, not its register; a reading with some words
-#              unread still names the alarms in the words that answered)
+#              unread still names the alarms in the words that answered; the
+#              grid-side quiet holds for ten minutes after a cut and only for
+#              alarms first raised in it, and never for more than two days)
 #
 # WHERE THE BIT MEANINGS COME FROM
 # --------------------------------
@@ -58,6 +60,8 @@
 # The name carries the table and not the register, because the inverter's word and
 # its plant copy are read on different cycles: a register in the name would change
 # between them, and the watch would take the same alarm for a new one.
+
+import re
 
 ALARM_NOT_REPORTED = 0xFFFF
 
@@ -164,6 +168,16 @@ GRID_SIDE = frozenset((
     ("gateway", 7),     # a grid phase missing
 ))
 
+# The alarm words are slow-tier, read once every full rotation (about 1.5 to 3
+# minutes), so a grid-side alarm raised by a short cut can reach the plugin
+# after the plugin's own power-cut state has already ended. Grid-side alarms are
+# therefore kept quiet for this long after the cut ends, which is more than three
+# full rotations.
+GRID_QUIET_AFTER_CUT_S = 600
+# A power-cut state that has lasted longer than this is taken as stuck, not as a
+# real cut: after it, grid-side alarms take the normal path again.
+GRID_QUIET_MAX_CUT_S = 48 * 3600
+
 # (register, slave side, table). Inverter words first, so an alarm both sides
 # report is credited to the inverter's register.
 ALARM_REGISTERS = (
@@ -206,6 +220,26 @@ def table_of_name(name):
     if name.startswith("unknown alarm bit "):
         return _LABEL_TABLE.get(name.split(" in the ", 1)[-1])
     return None
+
+
+_OLD_UNKNOWN = re.compile(r"^unknown alarm bit (\d+) in register (\d+)$")
+
+
+def migrate_name(name):
+    """An alarm name as 5.151.0's first commit saved it, in today's form.
+
+    That commit named an unknown bit after its register ("unknown alarm bit 6 in
+    register 30606"); the name now carries the table. A record saved by the old
+    code is read through this, so a standing alarm is not taken for a new one.
+    """
+    m = _OLD_UNKNOWN.match(str(name))
+    if not m:
+        return name
+    bit, register = int(m.group(1)), int(m.group(2))
+    for reg, _side, table in ALARM_REGISTERS:
+        if reg == register:
+            return f"unknown alarm bit {bit} in the {TABLE_LABELS[table]}"
+    return name
 
 
 def word_key(register):
@@ -255,18 +289,24 @@ class AlarmReading:
         self.words        = dict(words)
         self.missing      = tuple(missing)
 
+    def standing(self, previous):
+        """Every alarm standing: the names read now plus those carried from before."""
+        return tuple(self.names) + self.carried(previous)
+
     def carried(self, previous):
         """Names standing before that this reading cannot judge.
 
         A name is unjudged only when every register that could carry its table
-        went unread; one word that did answer is enough to say it has cleared.
+        went unread, or read 0xFFFF ("not reported" says nothing either way); one
+        word that did answer is enough to say it has cleared.
         """
+        unread = set(self.missing) | set(self.not_reported)
         out = []
         for name in previous or ():
             if name in self.names:
                 continue
             table = table_of_name(name)
-            if table and all(r in self.missing for r in TABLE_REGISTERS[table]):
+            if table and all(r in unread for r in TABLE_REGISTERS[table]):
                 out.append(name)
         return tuple(out)
 
@@ -401,6 +441,8 @@ class AlarmWatch:
         # message about them goes, even if they have cleared since.
         self.missed        = {}
         self.silenced      = set()    # standing names kept quiet (grid side, in a power cut)
+        self.cut_since     = None     # epoch the present power-cut spell was first seen
+        self.cut_seen_at   = None     # epoch a power cut was last seen active
         self.last_try      = None     # epoch of a push that did not go
         self.last_try_kind = ""
         self.last_try_names = ()
@@ -418,6 +460,8 @@ class AlarmWatch:
             "spell_pushed":   self.spell_pushed,
             "missed":         {n: dict(r) for n, r in self.missed.items()},
             "silenced":       sorted(self.silenced),
+            "cut_since":      self.cut_since,
+            "cut_seen_at":    self.cut_seen_at,
             "last_try":       self.last_try,
             "last_try_kind":  self.last_try_kind,
             "last_try_names": list(self.last_try_names),
@@ -434,7 +478,7 @@ class AlarmWatch:
 
         names = d.get("names")
         if isinstance(names, list) and all(isinstance(n, str) for n in names):
-            w.names = tuple(names)
+            w.names = tuple(migrate_name(n) for n in names)
         w.since         = _num(d.get("since"))
         w.episode_start = _num(d.get("episode_start"))
         w.clear_since   = _num(d.get("clear_since"))
@@ -442,7 +486,8 @@ class AlarmWatch:
         for attr in ("raised_at", "pushed", "gone_at"):
             src = d.get(attr)
             if isinstance(src, dict):
-                setattr(w, attr, {str(k): _num(v) for k, v in src.items() if _num(v) is not None})
+                setattr(w, attr, {migrate_name(str(k)): _num(v)
+                                  for k, v in src.items() if _num(v) is not None})
         w.spell_pushed = d.get("spell_pushed") is True
         missed = d.get("missed")
         if isinstance(missed, dict):
@@ -450,7 +495,7 @@ class AlarmWatch:
                 if not isinstance(rec, dict) or _num(rec.get("raised")) is None:
                     continue
                 times = rec.get("times")
-                w.missed[str(name)] = {
+                w.missed[migrate_name(str(name))] = {
                     "raised":  _num(rec.get("raised")),
                     "cleared": _num(rec.get("cleared")),
                     "times":   times if isinstance(times, int) and not isinstance(times, bool)
@@ -459,12 +504,14 @@ class AlarmWatch:
                 }
         silenced = d.get("silenced")
         if isinstance(silenced, list):
-            w.silenced = {n for n in silenced if isinstance(n, str)}
+            w.silenced = {migrate_name(n) for n in silenced if isinstance(n, str)}
+        w.cut_since   = _num(d.get("cut_since"))
+        w.cut_seen_at = _num(d.get("cut_seen_at"))
         kind = d.get("last_try_kind")
         w.last_try_kind = kind if kind in ("raised", "went", "clear") else ""
         tried = d.get("last_try_names")
         if isinstance(tried, list):
-            w.last_try_names = tuple(str(n) for n in tried)
+            w.last_try_names = tuple(migrate_name(str(n)) for n in tried)
         return w
 
     # -- readings --

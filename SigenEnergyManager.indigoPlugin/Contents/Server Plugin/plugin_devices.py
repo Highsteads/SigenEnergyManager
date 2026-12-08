@@ -342,13 +342,19 @@ class DevicesMixin:
 
         Reads only what read_all() already carries (the twelve alarmWordNNNNN
         keys, see sigen_alarms.py) and drives nothing: no register is written and
-        no control decision reads these states. A snapshot missing any word
-        changes nothing, because an alarm not read is not an alarm cleared.
+        no control decision reads these states. A word that was not read (or read
+        0xFFFF, "not reported") judges nothing: the alarms only that word could
+        carry stay as they were, and alarmNames says which registers were unread.
+        A reading with no word at all changes nothing.
 
         States on the inverter device: inverterAlarm (clear or raised, now from
         every word, not word 1 alone), alarmNames, alarmSince (when the current
         set of alarms began, London time) and alarmWordsRaw. Events alarmRaised
-        (a new alarm appears) and alarmCleared (the last one goes). The pushes
+        (a new alarm appears) and alarmCleared (the last one goes). While the
+        grid is out, and for GRID_QUIET_AFTER_CUT_S after, a grid-side alarm first
+        raised in that time gives no push and no alarmRaised, and its clearing
+        gives no alarmCleared and no all-clear (the cut's own alarm bit still
+        fires both). The pushes
         are decided by AlarmWatch.push_due: one per newly raised alarm (one
         clear for ten minutes is told again on its return), one all-clear once
         the clear has held ten minutes, and, for alarms held by quiet hours or a
@@ -362,15 +368,17 @@ class DevicesMixin:
         before = watch.to_dict()
         # Words that could not be read judge nothing: the alarms they carried
         # stay as they were, and alarmNames says which words were unread.
-        names  = tuple(reading.names) + reading.carried(watch.names)
+        names  = reading.standing(watch.names)
+        old_quiet = set(watch.silenced) & set(watch.names or ())
+        old_standing = tuple(watch.names or ())
         change = watch.observe(names, now)
 
-        # A power cut: the grid-side alarms it causes are kept quiet (GRID_SIDE).
-        in_cut = self._alarm_in_power_cut(reading)
-        grid_side = {a.name for a in reading.alarms if a.grid_side}
-        if in_cut and grid_side:
-            watch.silence(grid_side)
-        held_back = grid_side if in_cut else set()
+        # A power cut: the grid-side alarms it causes are kept quiet (GRID_SIDE),
+        # but only those first raised during the cut or just after it. One that
+        # was standing before keeps its normal path.
+        if self._alarm_cut_quiet(reading, watch, now):
+            watch.silence(a.name for a in reading.alarms
+                          if a.grid_side and a.name in change.raised)
 
         dev = self._find_device("sigenergyInverter")
         # Same first-tick guard as dailyFiguresDate: a state new in this version
@@ -391,11 +399,13 @@ class DevicesMixin:
             log(f"[Alarm] The Sigenergy system raised "
                 f"{'an alarm' if len(change.raised) == 1 else _count_words(len(change.raised)) + ' alarms'}: "
                 f"{_join_and(change.raised)}.", level="WARNING")
-            if any(n not in held_back for n in change.raised):
+            if any(n not in watch.silenced for n in change.raised):
                 self._trigger_event("alarmRaised")
         if change.cleared:
             log("[Alarm] Every Sigenergy alarm has cleared.")
-            self._trigger_event("alarmCleared")
+            # Not when every alarm that stood was one kept quiet: nobody was told.
+            if any(n not in old_quiet for n in old_standing):
+                self._trigger_event("alarmCleared")
         elif change.gone:
             log(f"[Alarm] {_alarm_names_text(change.gone)} "
                 f"{'has' if len(change.gone) == 1 else 'have'} cleared. The Sigenergy "
@@ -429,16 +439,46 @@ class DevicesMixin:
         if watch.to_dict() != before:
             self._alarm_watch_save()
 
-    def _alarm_in_power_cut(self, reading):
-        """True while the plugin's own power-cut state is active (or the inverter
-        itself reports the grid power cut alarm). False when it cannot be told."""
+    def _alarm_cut_quiet(self, reading, watch, now):
+        """True while grid-side alarms are to be kept quiet: a power cut is active,
+        or ended less than GRID_QUIET_AFTER_CUT_S ago. Never past 48 hours.
+
+        A cut is the plugin's own power-cut state (store power_cut_started_at),
+        or the inverter's own grid power cut alarm. The time is kept in the watch
+        so a restart does not forget it. A state that has lasted over two days is
+        taken as stuck: one WARNING, the quiet is dropped and the alarms it held
+        back take the normal path.
+        """
+        started = None
         try:
             store = getattr(self, "store", None)
-            if store is not None and store.get("power_cut_started_at") is not None:
-                return True
+            at = store.get("power_cut_started_at") if store is not None else None
+            if at is not None:
+                if getattr(at, "tzinfo", 1) is None:
+                    at = at.replace(tzinfo=timezone.utc)
+                started = at.timestamp()
         except Exception:                                   # noqa: BLE001
-            pass
-        return any(a.table == "pcs1" and a.bit == 9 for a in reading.alarms)
+            started = None
+        active = started is not None or any(
+            a.table == "pcs1" and a.bit == 9 for a in reading.alarms)
+        if not active:
+            self._alarm_cut_stale_logged = False
+            seen = watch.cut_seen_at
+            return seen is not None and 0 <= now - seen < _sigen_alarms.GRID_QUIET_AFTER_CUT_S
+        if (watch.cut_seen_at is None
+                or not 0 <= now - watch.cut_seen_at < _sigen_alarms.GRID_QUIET_AFTER_CUT_S):
+            watch.cut_since = now                           # a new spell
+        watch.cut_seen_at = now
+        since = watch.cut_since if started is None else min(started, watch.cut_since)
+        if now - since > _sigen_alarms.GRID_QUIET_MAX_CUT_S:
+            if not getattr(self, "_alarm_cut_stale_logged", False):
+                self._alarm_cut_stale_logged = True
+                log("[Alarm] The power-cut state has lasted over two days, so it is taken "
+                    "as stuck: grid alarms are no longer kept quiet.", level="WARNING")
+            watch.silenced.clear()
+            return False
+        self._alarm_cut_stale_logged = False
+        return True
 
     def _alarm_quiet_hours(self):
         """True inside the Pushover quiet hours; False when it cannot be told."""

@@ -24,7 +24,7 @@ import sys
 import types
 import unittest
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 import _tmpdirs
@@ -754,7 +754,8 @@ class TestPowerCutQuietAlarms(unittest.TestCase):
         self._run(p, _data(r30605=1 << 11), 0.0)
         self._run(p, _data(), 10.0)
         p.store["power_cut_started_at"] = None
-        self._run(p, _data(r30605=1 << 11), 20.0)
+        later = 20.0 + sa.GRID_QUIET_AFTER_CUT_S + 1        # past the quiet after a cut
+        self._run(p, _data(r30605=1 << 11), later)
         p._send_pushover.assert_called_once()
 
 
@@ -793,6 +794,181 @@ class TestCorruptRecord(unittest.TestCase):
         p._trigger_event.assert_called_once_with("alarmRaised")
 
 
+class TestReviewTwoFixes(unittest.TestCase):
+    """The audit of fcf0e04: carried 0xFFFF, the cut's edges, a stuck state, old records."""
+
+    def _mk(self, cut=False, quiet=False):
+        p = TestPluginAlarms._mk(TestPluginAlarms(), None)
+        p.store = {"power_cut_started_at": datetime.now(timezone.utc) if cut else None}
+        p._is_in_quiet_hours = MagicMock(return_value=quiet)
+        return p
+
+    def _run(self, p, data, now):
+        with patch.object(plugin, "log") as lg:
+            p._update_alarms(data, now=now)
+        return lg
+
+    # -- 2: a word that reads 0xFFFF is not an answer ------------------------
+    def test_a_not_reported_word_does_not_judge_a_carried_alarm(self):
+        data = _data(r30072=1 << 3, r30609=0xFFFF)          # DC charger alarm, plant copy
+        reading = sa.decode(data)
+        self.assertEqual(reading.names, ("DC charger equipment fault",))
+        del data["alarmWord30072"]                          # now 30609 reads 0xFFFF, 30072 gone
+        reading = sa.decode(data)
+        self.assertEqual(reading.carried(("DC charger equipment fault",)),
+                         ("DC charger equipment fault",))
+
+    def test_no_false_cleared_when_the_only_judging_word_goes_unread(self):
+        p = self._mk()
+        data = _data(r30072=1 << 3, r30609=0xFFFF)
+        self._run(p, data, 0.0)
+        p._trigger_event.reset_mock()
+        del data["alarmWord30072"]
+        self._run(p, data, 100.0)
+        p._trigger_event.assert_not_called()
+        self.assertEqual(p.dev.states["inverterAlarm"], "raised")
+        self.assertIn("DC charger equipment fault", p.dev.states["alarmNames"])
+
+    # -- 3: no cleared, no all-clear for what was never announced ------------
+    def test_alarm_cleared_is_not_fired_when_only_a_cuts_grid_alarms_stood(self):
+        p = self._mk(cut=True)
+        self._run(p, _data(r30605=1 << 11), 0.0)
+        p.store["power_cut_started_at"] = None
+        self._run(p, _data(), 30.0)
+        p._trigger_event.assert_not_called()
+        self._run(p, _data(), 30.0 + sa.CLEAR_HOLD_S + 1)
+        p._send_pushover.assert_not_called()
+
+    def test_the_cut_bit_itself_still_raises_and_clears(self):
+        p = self._mk(cut=True)
+        self._run(p, _data(r30605=1 << 9), 0.0)
+        self._run(p, _data(), 50.0)
+        self.assertEqual([c[0][0] for c in p._trigger_event.call_args_list],
+                         ["alarmRaised", "alarmCleared"])
+
+    def test_cleared_still_fires_when_an_announced_alarm_stood_with_them(self):
+        p = self._mk(cut=True)
+        self._run(p, _data(r30605=(1 << 11) | (1 << 2)), 0.0)
+        p._trigger_event.reset_mock()
+        self._run(p, _data(), 50.0)
+        p._trigger_event.assert_called_once_with("alarmCleared")
+
+    # -- 4: the slow tier lags the cut ---------------------------------------
+    def test_a_grid_alarm_just_after_the_cut_ends_is_still_quiet(self):
+        p = self._mk(cut=True)
+        self._run(p, _data(), 0.0)
+        self._run(p, _data(), 20.0)                         # last poll with the cut active
+        p.store["power_cut_started_at"] = None             # a short cut, over
+        self._run(p, _data(), 25.0)
+        self._run(p, _data(r30605=1 << 11), 20.0 + sa.GRID_QUIET_AFTER_CUT_S - 5)
+        p._send_pushover.assert_not_called()
+        p._trigger_event.assert_not_called()
+
+    def test_a_grid_alarm_well_after_the_cut_is_pushed(self):
+        p = self._mk(cut=True)
+        self._run(p, _data(), 0.0)
+        self._run(p, _data(), 20.0)
+        p.store["power_cut_started_at"] = None
+        self._run(p, _data(), 25.0)
+        self._run(p, _data(r30605=1 << 11), 20.0 + sa.GRID_QUIET_AFTER_CUT_S + 5)
+        p._send_pushover.assert_called_once()
+
+    def test_the_grace_survives_a_restart(self):
+        p = self._mk(cut=True)
+        self._run(p, _data(), 0.0)
+        q = self._mk(cut=False)
+        q.data_dir = p.data_dir
+        self._run(q, _data(r30605=1 << 11), 60.0)
+        q._send_pushover.assert_not_called()
+
+    def test_the_grace_is_ten_minutes(self):
+        self.assertEqual(sa.GRID_QUIET_AFTER_CUT_S, 600)
+
+    # -- 5: an alarm standing before the cut keeps its normal path ------------
+    def test_an_alarm_held_in_quiet_hours_before_the_cut_is_not_silenced_by_it(self):
+        p = self._mk(cut=False, quiet=True)
+        self._run(p, _data(), 0.0)
+        self._run(p, _data(r30605=1 << 11), 10.0)           # held: quiet hours
+        p._send_pushover.assert_not_called()
+        p.store["power_cut_started_at"] = datetime.now(timezone.utc)
+        self._run(p, _data(r30605=1 << 11), 40.0)            # the cut begins, alarm still there
+        self.assertNotIn("grid voltage too low", p._alarm_watch.silenced)
+        p.store["power_cut_started_at"] = None
+        p._is_in_quiet_hours.return_value = False
+        self._run(p, _data(r30605=1 << 11), 2000.0)
+        p._send_pushover.assert_called_once()
+
+    # -- 6: a stuck power-cut state --------------------------------------------
+    def test_a_cut_state_older_than_two_days_is_not_believed(self):
+        import time
+        p = self._mk(cut=False)
+        p.store["power_cut_started_at"] = datetime.now(timezone.utc) - timedelta(hours=49)
+        with patch.object(plugin, "log") as lg:
+            p._update_alarms(_data(r30605=1 << 11), now=time.time())
+            p._update_alarms(_data(r30605=1 << 11), now=time.time() + 60)
+        p._send_pushover.assert_called_once()                # treated normally
+        warns = [c for c in lg.call_args_list
+                 if c[1].get("level") == "WARNING" and "over two days" in c[0][0]]
+        self.assertEqual(len(warns), 1)                      # said once
+
+    def test_a_cut_state_under_two_days_is_believed(self):
+        import time
+        p = self._mk(cut=False)
+        p.store["power_cut_started_at"] = datetime.now(timezone.utc) - timedelta(hours=47)
+        self._run(p, _data(r30605=1 << 11), time.time())
+        p._send_pushover.assert_not_called()
+
+    def test_a_stuck_state_releases_what_it_silenced(self):
+        import time
+        p = self._mk(cut=False)
+        p.store["power_cut_started_at"] = datetime.now(timezone.utc) - timedelta(hours=47)
+        t = time.time()
+        self._run(p, _data(r30605=1 << 11), t)
+        p._send_pushover.assert_not_called()
+        self._run(p, _data(r30605=1 << 11), t + 3 * 3600 + 1)    # now past 48 hours
+        p._send_pushover.assert_called_once()
+
+    # -- 8: wording ------------------------------------------------------------
+    def test_the_earlier_paragraph_counts_what_it_lists(self):
+        went = [(f"alarm number {i} " + "x" * 60, T0, T0 + 60, 1, True) for i in range(8)]   # long: forces the short list
+        _t, b = plugin._alarm_raised_text(["x"], ["x"], {}, went=went)
+        para = [x for x in b.split("\n\n") if x.startswith("Earlier")][0]
+        self.assertIn("raised eight alarms", para)
+        self.assertEqual(para.count("was raised at"), 4)
+        self.assertIn("Four more also came and went.", para)
+
+    def test_the_fire_paragraph_names_the_alarm(self):
+        _t, b = plugin._alarm_raised_text(["inverter too hot", "arc fault on the solar wiring (AFCI)"],
+                                          [], {}, urgent=True)
+        self.assertTrue(b.startswith("Arc fault on the solar wiring (AFCI) can mean a risk of fire"))
+
+    # -- 9: a record saved by the first 5.151.0 commit ---------------------------
+    def test_an_old_register_name_is_read_as_the_new_name(self):
+        self.assertEqual(sa.migrate_name("unknown alarm bit 6 in register 30606"),
+                         "unknown alarm bit 6 in the inverter alarm 2 word")
+        self.assertEqual(sa.migrate_name("unknown alarm bit 15 in register 30280"),
+                         "unknown alarm bit 15 in the plant alarm 1 word")
+        self.assertEqual(sa.migrate_name("inverter too hot"), "inverter too hot")
+        self.assertEqual(sa.migrate_name("unknown alarm bit 1 in register 99999"),
+                         "unknown alarm bit 1 in register 99999")
+
+    def test_a_standing_alarm_in_an_old_record_is_not_pushed_again(self):
+        p = self._mk()
+        old = "unknown alarm bit 6 in register 30606"
+        path = os.path.join(p.data_dir, "alarm_watch.json")
+        w = sa.AlarmWatch()
+        w.names = (old,)
+        w.raised_at = {old: 100.0}
+        w.pushed = {old: 100.0}
+        w.spell_pushed = True
+        with open(path, "w") as fh:
+            json.dump(w.to_dict(), fh)
+        self._run(p, _data(r30606=1 << 6), 500.0)
+        p._send_pushover.assert_not_called()
+        p._trigger_event.assert_not_called()
+        self.assertEqual(p._alarm_watch.names, ("unknown alarm bit 6 in the inverter alarm 2 word",))
+
+
 class TestLongPushes(unittest.TestCase):
     """A push for many alarms: a short title, and the fire warning never cut."""
 
@@ -803,6 +979,8 @@ class TestLongPushes(unittest.TestCase):
         names = self._fifteen()
         t, _b = plugin._alarm_raised_text(names, names, {n: T0 for n in names})
         self.assertEqual(t, "Inverter alarms: " + names[0] + ", " + names[1] + " and 13 more")
+        t4, _ = plugin._alarm_raised_text(names[:7], names[:7], {})
+        self.assertTrue(t4.endswith(" and five more"), t4)
         self.assertLess(len(t), 250)
         t.encode("ascii")
 
@@ -812,14 +990,15 @@ class TestLongPushes(unittest.TestCase):
 
     def test_a_very_long_name_is_still_capped(self):
         t, _b = plugin._alarm_raised_text(["x" * 400], ["x" * 400], {})
-        self.assertLessEqual(len(t), plugin._ALARM_TITLE_MAX)
+        self.assertLessEqual(len(t), 200)           # a literal: not the constant under test
+        self.assertLess(len(t), 250)
 
     def test_fifteen_alarms_keep_the_fire_warning_and_the_cap(self):
         names = self._fifteen() + ["battery thermal runaway"]
         _t, b = plugin._alarm_raised_text(names, names, {n: T0 for n in names},
                                           urgent=True, unknown=True)
         self.assertLessEqual(len(b), 1024)
-        self.assertTrue(b.startswith("This can mean a risk of fire"))
+        self.assertTrue(b.startswith("Battery thermal runaway can mean a risk of fire"))
         b.encode("ascii")
         self.assertNotIn("|", b)
         self.assertNotIn("=", b)
@@ -834,7 +1013,7 @@ class TestLongPushes(unittest.TestCase):
         names = [chr(97 + i) * 300 for i in range(6)]
         _t, b = plugin._alarm_raised_text(names, names, {}, urgent=True)
         self.assertLessEqual(len(b), 1024)
-        self.assertTrue(b.startswith("This can mean a risk of fire"))
+        self.assertTrue(b.startswith("This can mean a risk of fire"))      # no named urgent alarm
         self.assertTrue(b.endswith("..."))
 
     def test_the_fire_warning_comes_before_the_list(self):
@@ -1201,10 +1380,33 @@ class TestDashboardPayload(unittest.TestCase):
         self.assertEqual((h["alarm"], h["alarm_names"]), ("clear", []))
         partial = _data(r30607=1 << 4)
         del partial["alarmWord30281"]
-        h = self._health(partial)
-        self.assertEqual((h["alarm"], h["alarm_names"]), ("raised", ["battery too cold"]))
+        h = self._health(partial)               # no alarm record to carry from
+        self.assertEqual((h["alarm"], h["alarm_names"]), (None, None))
         h = self._health({})
         self.assertEqual((h["alarm"], h["alarm_names"]), (None, None))
+
+
+    def _health_with_record(self, inv, names):
+        import test_concurrency as TC
+        p = TC._mk_plugin()
+        p.latest_inverter_data = inv
+        p._alarm_watch = sa.AlarmWatch()
+        p._alarm_watch.names = tuple(names)
+        d = p.get_dashboard_data()
+        self.assertNotIn("error", d, d.get("error"))
+        return d["inverter_health"]
+
+    def test_a_carried_alarm_still_shows_on_the_dashboard(self):
+        """Audit: thermal runaway stands, then 30607 and 30029 go unread."""
+        inv = _data()
+        del inv["alarmWord30607"]
+        del inv["alarmWord30029"]
+        h = self._health_with_record(inv, ["battery thermal runaway"])
+        self.assertEqual((h["alarm"], h["alarm_names"]), ("raised", ["battery thermal runaway"]))
+
+    def test_words_read_and_clear_still_clear_the_dashboard(self):
+        h = self._health_with_record(_data(), ["battery thermal runaway"])
+        self.assertEqual((h["alarm"], h["alarm_names"]), ("clear", []))
 
 
 class TestXml(unittest.TestCase):

@@ -2070,7 +2070,7 @@ def _alarm_list_words(names, limit=None):
     """
     names = [str(n) for n in names]
     if limit is not None and len(names) > limit + 1:
-        return ", ".join(names[:limit]) + f" and {len(names) - limit} more"
+        return ", ".join(names[:limit]) + f" and {_count_words(len(names) - limit)} more"
     return _join_and(names)
 
 
@@ -2130,16 +2130,22 @@ def _alarm_raised_body(fresh, standing, raised_at, unknown, urgent, went, limit)
     older = [str(x) for x in standing if x not in fresh]
     if older:
         first += f" It was already reporting {_alarm_list_words(older, limit)}."
+    went = list(went or ())
     paragraphs = []
     if urgent:
-        paragraphs.append("This can mean a risk of fire, so look at the system now.")
+        fire = [x for x in list(fresh) + [str(w[0]) for w in went]
+                if x in _sigen_alarms.URGENT_NAMES]
+        who = _join_and(list(dict.fromkeys(fire))) if fire else "This"
+        paragraphs.append(f"{who[:1].upper()}{who[1:]} can mean a risk of fire, "
+                          f"so look at the system now.")
     paragraphs.append(first)
-    went = list(went or ())
     if went:
         what_went = "an alarm" if len(went) == 1 else f"{_count_words(len(went))} alarms"
         sentences = _alarm_went_sentences(went)
-        if limit is not None:
-            sentences = sentences[:limit]
+        if limit is not None and len(sentences) > limit + 1:
+            rest = len(sentences) - limit
+            sentences = sentences[:limit] + [f"{_count_words(rest).capitalize()} more "
+                                             f"also came and went."]
         paragraphs.append(f"Earlier, {_alarm_held_words(went)}, it also raised {what_went} "
                           f"that cleared again. " + " ".join(sentences))
     if unknown:

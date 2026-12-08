@@ -77,6 +77,13 @@ class DashboardMixin:
                     self._state_lock.release()
             store, inv, fcast, rates, dec = snap
             _alarm_reading = _sigen_alarms.decode(inv)
+            # The same standing set the device shows: names read now plus those a
+            # word that was not read cannot judge (carried from the alarm record).
+            _alarm_prev  = getattr(getattr(self, "_alarm_watch", None), "names", None)
+            _alarm_names = (None if _alarm_reading is None
+                            else _alarm_reading.standing(_alarm_prev))
+            if _alarm_reading is not None and _alarm_prev is None and _alarm_reading.missing:
+                _alarm_names = None          # nothing to carry from: say nothing
             # None while the manager is paused or holding on a silent inverter:
             # the last decision's dawn figures are then an old answer.
             dawn_dec = _dawn_decision(dec, store)
@@ -323,12 +330,15 @@ class DashboardMixin:
                     # official V2.7 protocol.
                     "pcs_temp_c":     inv.get("pcsInternalTempC"),
                     "insulation_mohm": inv.get("insulationResistanceMohm"),
-                    # 5.151.0: from all twelve alarm words, named. None while
-                    # any word is unread: an alarm not read is not one cleared.
-                    "alarm": (None if _alarm_reading is None
-                              else ("raised" if _alarm_reading.alarms else "clear")),
-                    "alarm_names": (None if _alarm_reading is None
-                                    else list(_alarm_reading.names)),
+                    # 5.151.0: from the alarm words, named, the same set the
+                    # inverter device shows. An alarm only an unread word could
+                    # carry stays standing (carried from the alarm record), and
+                    # with no record to carry from, a reading with unread words
+                    # is None: an alarm not read is not one cleared.
+                    "alarm": (None if _alarm_names is None
+                              else ("raised" if _alarm_names else "clear")),
+                    "alarm_names": (None if _alarm_names is None
+                                    else sorted(_alarm_names)),
                 },
                 "solar": {
                     "power_w":        pv_w,
