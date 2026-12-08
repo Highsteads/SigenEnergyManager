@@ -2063,7 +2063,7 @@ def _alarm_names_text(names, unread=(), silent=()):
         notes.append(f"no reading from register {_join_and(silent)}" if len(silent) == 1
                      else f"no reading from registers {_join_and(silent)}")
     if notes:
-        text += f" ({' and '.join(notes)})"
+        text += f" ({', '.join(notes)})"
     return text
 
 

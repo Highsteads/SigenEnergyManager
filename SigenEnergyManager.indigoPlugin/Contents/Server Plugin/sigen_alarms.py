@@ -522,7 +522,10 @@ class AlarmWatch:
         silenced = d.get("silenced")
         if isinstance(silenced, list):
             w.silenced = {migrate_name(n) for n in silenced if isinstance(n, str)}
-        w.event_open  = d.get("event_open") is True
+        # A record from before the flag existed: a told alarm still standing owes
+        # its alarmCleared. Never with no alarm standing: nothing could have raised it.
+        w.event_open  = bool(w.names) and (d.get("event_open") is True
+                                           or d.get("spell_pushed") is True)
         w.cut_since   = _num(d.get("cut_since"))
         w.cut_seen_at = _num(d.get("cut_seen_at"))
         kind = d.get("last_try_kind")

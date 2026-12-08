@@ -1055,6 +1055,76 @@ class TestThirdReviewFixes(unittest.TestCase):
         p._send_pushover.assert_not_called()
         self.assertEqual(p._alarm_watch.cut_since, 1000.0)
 
+    # -- the audit of 052c853 --------------------------------------------------
+    def test_a_saved_cut_time_a_day_in_the_future_is_dropped(self):
+        T = 1_800_000_000.0
+        p = self._mk(cut=True)
+        self._run(p, _data(), T + 86400)                         # the cut, by a clock a day ahead
+        p.store["power_cut_started_at"] = None
+        self._run(p, _data(), T + 86400 + 5)
+        self._run(p, _data(r30605=1 << 11), T)                   # the clock was set back a day
+        p._send_pushover.assert_called_once()
+        self.assertEqual(self._events(p), ["alarmRaised"])
+        self.assertIsNone(p._alarm_watch.cut_seen_at)
+
+    def test_a_cut_started_a_day_ahead_is_a_new_spell_after_a_step_back(self):
+        T = 1_800_000_000.0
+        p = self._mk(cut=True)
+        p.store["power_cut_started_at"] = datetime.fromtimestamp(T, timezone.utc)
+        self._run(p, _data(), T + 86400)
+        self._run(p, _data(), T)                                 # clock back a day, cut still on
+        self.assertEqual(p._alarm_watch.cut_since, T)
+        self._run(p, _data(r30605=1 << 11), T + 10)
+        p._send_pushover.assert_not_called()                     # still quiet: a cut is on
+
+    def test_a_saved_cut_since_in_the_future_is_reset(self):
+        T = 1_800_000_000.0
+        p = self._mk(cut=True)
+        self._run(p, _data(), T)
+        p._alarm_watch.cut_since = T + 86400                     # as a stepped clock leaves it
+        self._run(p, _data(), T + 5)
+        self.assertEqual(p._alarm_watch.cut_since, T + 5)
+
+    def test_an_old_record_with_a_told_alarm_standing_owes_alarmCleared(self):
+        w = sa.AlarmWatch.from_dict({"names": ["inverter too hot"], "spell_pushed": True})
+        self.assertTrue(w.event_open)
+        p = self._mk()
+        path = os.path.join(p.data_dir, "alarm_watch.json")
+        with open(path, "w") as fh:
+            json.dump({"names": ["inverter too hot"], "spell_pushed": True,
+                       "raised_at": {"inverter too hot": 1.0}}, fh)
+        self._run(p, _data(), 30.0)
+        self.assertEqual(self._events(p), ["alarmCleared"])
+
+    def test_the_flag_is_not_loaded_with_no_alarm_standing(self):
+        for rec in ({"event_open": True}, {"event_open": True, "names": []},
+                    {"spell_pushed": True}, {"event_open": True, "names": None}):
+            self.assertFalse(sa.AlarmWatch.from_dict(rec).event_open, rec)
+        self.assertTrue(sa.AlarmWatch.from_dict(
+            {"event_open": True, "names": ["a"]}).event_open)
+        p = self._mk()
+        path = os.path.join(p.data_dir, "alarm_watch.json")
+        with open(path, "w") as fh:
+            json.dump({"event_open": True}, fh)
+        self._run(p, _data(), 30.0)
+        p._trigger_event.assert_not_called()
+
+    def test_a_went_message_leaves_the_flag_unset(self):
+        w = sa.AlarmWatch()
+        w.observe(("a",), 0.0)
+        w._hold(("a",), 0.0, quiet=True)                          # raised in quiet hours
+        w.observe((), 10.0)                                       # came and went, never told
+        self.assertTrue(w.came_and_went())
+        w.push_result("went", (), True, 700.0)
+        self.assertFalse(w.event_open)
+        w.push_result("raised", ("b",), True, 800.0)
+        self.assertTrue(w.event_open)
+
+    def test_the_two_notes_are_joined_with_a_comma(self):
+        self.assertEqual(plugin._alarm_names_text(["a"], (30027, 30605), (30609,)),
+                         "A (could not read registers 30027 and 30605, "
+                         "no reading from register 30609)")
+
     # -- 3: a carried alarm waiting on a word that reads 0xFFFF ---------------
     def test_a_carried_alarm_waiting_on_a_silent_word_is_noted(self):
         p = self._mk()
@@ -1064,7 +1134,7 @@ class TestThirdReviewFixes(unittest.TestCase):
         del data["alarmWord30072"]
         self._run(p, data, 30.0)
         self.assertEqual(p.dev.states["alarmNames"],
-                         "DC charger equipment fault (could not read register 30072 and "
+                         "DC charger equipment fault (could not read register 30072, "
                          "no reading from register 30609)")
 
     def test_a_register_that_always_reads_0xffff_is_not_noted(self):

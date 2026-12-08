@@ -48,7 +48,7 @@ Create a new trigger, set its type to **Sigenergy Manager**, and choose one of t
 | **VPP Event Ended** | An Axle event ends. |
 | **Power Cut Lockout Started** | The grid comes back after a power cut and the plugin holds off selling. |
 | **Power Cut Lockout Cleared** | That hold-off ends. |
-| **Inverter Alarm Raised** | The inverter or the plant reports an alarm it was not reporting before. The **Alarms** state on the **Sigenergy Inverter** names them. It does not run for the grid alarms a power cut causes, apart from the cut's own alarm. **Inverter Alarms All Clear** runs when the last alarm clears after **Inverter Alarm Raised** has run, whatever order the alarms cleared in, and not for a spell of those grid alarms alone. |
+| **Inverter Alarm Raised** | The inverter or the plant reports an alarm it was not reporting before. The **Alarms** state on the **Sigenergy Inverter** names them. It does not run for the grid alarms a power cut causes, apart from the cut's own alarm. **Inverter Alarms All Clear** runs when the last alarm clears after **Inverter Alarm Raised** has run or a message about an alarm went, whatever order the alarms cleared in, and not for a spell of those grid alarms alone. |
 | **Inverter Alarms All Clear** | The last alarm the inverter or the plant was reporting clears. |
 
 ### Using device states

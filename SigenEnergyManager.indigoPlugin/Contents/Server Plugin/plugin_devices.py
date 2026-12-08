@@ -482,10 +482,15 @@ class DevicesMixin:
         if not active:
             self._alarm_cut_stale_logged = False
             seen = watch.cut_seen_at
-            # A negative age (the clock stepped back) is inside the grace.
+            if seen is not None and now - seen < -_sigen_alarms.GRID_QUIET_AFTER_CUT_S:
+                watch.cut_seen_at = None        # saved in the future: the clock was set back
+                return False
+            # A small negative age (the clock stepped back a little) is inside the grace.
             return seen is not None and now - seen < _sigen_alarms.GRID_QUIET_AFTER_CUT_S
-        if (watch.cut_seen_at is None
-                or now - watch.cut_seen_at >= _sigen_alarms.GRID_QUIET_AFTER_CUT_S):
+        grace = _sigen_alarms.GRID_QUIET_AFTER_CUT_S
+        if (watch.cut_seen_at is None or watch.cut_since is None
+                or not -grace < now - watch.cut_seen_at < grace
+                or now - watch.cut_since < -grace):
             watch.cut_since = now                           # a new spell
         watch.cut_seen_at = now
         since = watch.cut_since if started is None else min(started, watch.cut_since)
