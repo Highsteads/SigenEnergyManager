@@ -969,6 +969,187 @@ class TestReviewTwoFixes(unittest.TestCase):
         self.assertEqual(p._alarm_watch.names, ("unknown alarm bit 6 in the inverter alarm 2 word",))
 
 
+class TestThirdReviewFixes(unittest.TestCase):
+    """The audit of 4026a19: alarmCleared owed, a clock step, a silent word, saves."""
+
+    def _mk(self, cut=False, quiet=False):
+        return TestReviewTwoFixes._mk(TestReviewTwoFixes(), cut=cut, quiet=quiet)
+
+    def _run(self, p, data, now):
+        with patch.object(plugin, "log"):
+            p._update_alarms(data, now=now)
+
+    def _events(self, p):
+        return [c[0][0] for c in p._trigger_event.call_args_list]
+
+    # -- 1: alarmCleared owed once alarmRaised has fired ----------------------
+    def test_cut_bit_clears_first_and_a_grid_alarm_stays_into_the_next_reading(self):
+        p = self._mk(cut=True)
+        self._run(p, _data(r30605=(1 << 9) | (1 << 11)), 0.0)    # cut bit + grid voltage low
+        self._run(p, _data(r30605=1 << 11), 30.0)                # cut bit gone, voltage stays
+        self.assertEqual(self._events(p), ["alarmRaised"])
+        self._run(p, _data(), 60.0)                              # voltage clears: the spell ends
+        self.assertEqual(self._events(p), ["alarmRaised", "alarmCleared"])
+        p._send_pushover.assert_not_called()
+
+    def test_a_told_alarm_clears_first_then_a_silenced_one_ends_the_spell(self):
+        p = self._mk(cut=False)
+        self._run(p, _data(r30605=1 << 2), 0.0)                  # inverter too hot, told
+        p.store["power_cut_started_at"] = datetime.now(timezone.utc)
+        self._run(p, _data(r30605=(1 << 2) | (1 << 11)), 30.0)   # a grid alarm, silenced
+        self._run(p, _data(r30605=1 << 11), 60.0)                # hot clears first
+        self.assertEqual(self._events(p), ["alarmRaised"])
+        self._run(p, _data(), 90.0)                              # the silenced one ends it
+        self.assertEqual(self._events(p), ["alarmRaised", "alarmCleared"])
+        self._run(p, _data(), 90.0 + sa.CLEAR_HOLD_S)
+        titles = [c[0][0] for c in p._send_pushover.call_args_list]
+        self.assertEqual(titles, ["Inverter alarm: inverter too hot",
+                                  "All inverter alarms have cleared"])    # push and event agree
+
+    def test_only_silenced_alarms_fire_neither(self):
+        p = self._mk(cut=True)
+        self._run(p, _data(r30605=1 << 11), 0.0)
+        self._run(p, _data(), 30.0)
+        self._run(p, _data(), 30.0 + sa.CLEAR_HOLD_S)
+        p._trigger_event.assert_not_called()
+        p._send_pushover.assert_not_called()
+
+    def test_the_flag_is_saved_and_cleared(self):
+        p = self._mk()
+        self._run(p, _data(r30605=1 << 2), 0.0)
+        self.assertTrue(p._alarm_watch.event_open)
+        q = self._mk()
+        q.data_dir = p.data_dir
+        self._run(q, _data(), 30.0)                              # a restart in the middle
+        self.assertEqual(self._events(q), ["alarmCleared"])
+        self.assertFalse(q._alarm_watch.event_open)
+        self._run(q, _data(r30605=1 << 2), 60.0)
+        self._run(q, _data(), 90.0)
+        self.assertEqual(self._events(q), ["alarmCleared", "alarmRaised", "alarmCleared"])
+
+    def test_a_released_silenced_alarm_that_is_then_told_ends_with_alarmCleared(self):
+        import time
+        p = self._mk(cut=False)
+        p.store["power_cut_started_at"] = datetime.now(timezone.utc) - timedelta(hours=47)
+        t = time.time()
+        self._run(p, _data(r30605=1 << 11), t)                   # silenced: no event
+        self._run(p, _data(r30605=1 << 11), t + 3 * 3600 + 1)    # stale, released, pushed
+        p._send_pushover.assert_called_once()
+        self._run(p, _data(), t + 3 * 3600 + 30)
+        self.assertEqual(self._events(p), ["alarmCleared"])
+
+    # -- 2: the clock steps back in the grace ---------------------------------
+    def test_a_clock_step_back_does_not_end_the_grace(self):
+        p = self._mk(cut=True)
+        self._run(p, _data(), 1000.0)
+        p.store["power_cut_started_at"] = None
+        self._run(p, _data(), 1005.0)
+        self._run(p, _data(r30605=1 << 11), 900.0)               # the clock stepped back 100 s
+        p._send_pushover.assert_not_called()
+        p._trigger_event.assert_not_called()
+
+    def test_a_clock_step_back_inside_a_cut_keeps_it_one_spell(self):
+        p = self._mk(cut=True)
+        self._run(p, _data(), 1000.0)
+        self._run(p, _data(r30605=1 << 11), 900.0)
+        p._send_pushover.assert_not_called()
+        self.assertEqual(p._alarm_watch.cut_since, 1000.0)
+
+    # -- 3: a carried alarm waiting on a word that reads 0xFFFF ---------------
+    def test_a_carried_alarm_waiting_on_a_silent_word_is_noted(self):
+        p = self._mk()
+        data = _data(r30072=1 << 3, r30609=0xFFFF)
+        self._run(p, data, 0.0)
+        self.assertEqual(p.dev.states["alarmNames"], "DC charger equipment fault")
+        del data["alarmWord30072"]
+        self._run(p, data, 30.0)
+        self.assertEqual(p.dev.states["alarmNames"],
+                         "DC charger equipment fault (could not read register 30072 and "
+                         "no reading from register 30609)")
+
+    def test_a_register_that_always_reads_0xffff_is_not_noted(self):
+        p = self._mk()
+        self._run(p, _data(), 0.0)                                # 30281 reads 0xFFFF
+        self.assertEqual(p.dev.states["alarmNames"], "No alarms")
+
+    def test_the_state_text_for_silent_registers(self):
+        self.assertEqual(plugin._alarm_names_text(["a"], (), (30609,)),
+                         "A (no reading from register 30609)")
+        self.assertEqual(plugin._alarm_names_text(["a"], (), (30609, 30072)),
+                         "A (no reading from registers 30609 and 30072)")
+
+    # -- 4: the record is not rewritten every poll of a cut --------------------
+    def _saves(self, p):
+        return [c for c in p._alarm_watch_save_calls]
+
+    def _mk_counting(self, **kw):
+        p = self._mk(**kw)
+        p._alarm_watch_save_calls = []
+        orig = p._alarm_watch_save
+        p._alarm_watch_save = lambda: (p._alarm_watch_save_calls.append(1), orig())[1]
+        return p
+
+    def test_a_cut_does_not_rewrite_the_record_every_poll(self):
+        p = self._mk_counting(cut=True)
+        self._run(p, _data(), 1000.0)
+        base = len(p._alarm_watch_save_calls)
+        for i in range(1, 11):
+            self._run(p, _data(), 1000.0 + 5 * i)                # ten polls in under a minute
+        self.assertEqual(len(p._alarm_watch_save_calls), base)
+        self._run(p, _data(), 1000.0 + 61)                       # a minute on: written
+        self.assertEqual(len(p._alarm_watch_save_calls), base + 1)
+
+    def test_a_real_change_during_a_cut_is_saved_at_once(self):
+        p = self._mk_counting(cut=True)
+        self._run(p, _data(), 1000.0)
+        base = len(p._alarm_watch_save_calls)
+        self._run(p, _data(r30605=1 << 2), 1005.0)
+        self.assertEqual(len(p._alarm_watch_save_calls), base + 1)
+
+    def test_the_grace_is_right_after_a_restart_within_a_minute_of_drift(self):
+        p = self._mk(cut=True)
+        for i in range(0, 12):
+            self._run(p, _data(), 1000.0 + 5 * i)                # last poll 1055, saved 1000
+        q = self._mk(cut=False)
+        q.data_dir = p.data_dir
+        self._run(q, _data(r30605=1 << 11), 1055.0 + sa.GRID_QUIET_AFTER_CUT_S - 70)
+        q._send_pushover.assert_not_called()
+
+    # -- 5: gaps that survived mutation ------------------------------------------
+    def test_a_second_cut_days_later_is_not_judged_stale(self):
+        import time
+        t = time.time()
+        p = self._mk(cut=False)
+        p.store["power_cut_started_at"] = datetime.fromtimestamp(t, timezone.utc)
+        self._run(p, _data(), t)
+        p.store["power_cut_started_at"] = None
+        self._run(p, _data(), t + 60)
+        later = t + 3 * 86400
+        p.store["power_cut_started_at"] = datetime.fromtimestamp(later, timezone.utc)
+        self._run(p, _data(r30605=1 << 11), later + 10)
+        p._send_pushover.assert_not_called()                      # a fresh spell, quiet
+        self.assertEqual(p._alarm_watch.cut_since, later + 10)
+
+    def test_the_list_limit_names_one_over_and_counts_two(self):
+        five = ["a", "b", "c", "d", "e"]
+        self.assertEqual(plugin._alarm_list_words(five, 4), "a, b, c, d and e")
+        self.assertEqual(plugin._alarm_list_words(five + ["f"], 4), "a, b, c, d and two more")
+        self.assertEqual(plugin._alarm_list_words(["a", "b", "c"], 2), "a, b and c")
+        self.assertEqual(plugin._alarm_list_words(["a", "b", "c", "d"], 2), "a, b and two more")
+        self.assertEqual(plugin._alarm_list_words(five, None), "a, b, c, d and e")
+
+    def test_a_long_body_falls_back_to_the_short_list(self):
+        six = [chr(97 + i) * 150 for i in range(6)]
+        _t, b = plugin._alarm_raised_text(six, six, {})
+        self.assertIn(" and two more.", b)
+        self.assertNotIn(six[5], b)
+
+    def test_the_dashboard_names_are_sorted(self):
+        h = TestDashboardPayload()._health(_data(r30605=(1 << 2) | (1 << 10), r30607=1 << 4))
+        self.assertEqual(h["alarm_names"], sorted(h["alarm_names"]))
+        self.assertEqual(len(h["alarm_names"]), 3)
+
+
 class TestLongPushes(unittest.TestCase):
     """A push for many alarms: a short title, and the fire warning never cut."""
 

@@ -352,9 +352,14 @@ class DevicesMixin:
         set of alarms began, London time) and alarmWordsRaw. Events alarmRaised
         (a new alarm appears) and alarmCleared (the last one goes). While the
         grid is out, and for GRID_QUIET_AFTER_CUT_S after, a grid-side alarm first
-        raised in that time gives no push and no alarmRaised, and its clearing
-        gives no alarmCleared and no all-clear (the cut's own alarm bit still
-        fires both). The pushes
+        raised in that time gives no push and no alarmRaised (the cut's own alarm
+        bit still does). alarmCleared is owed once alarmRaised has fired, or a
+        message about an alarm has gone, in a spell (AlarmWatch.event_open, saved),
+        and fires when the spell ends, whatever order its alarms cleared in; a
+        spell of silenced grid alarms alone fires neither. The all-clear push
+        needs an alarm to have been told, so it never goes without the event
+        (the cut's own bit gives the event and no push: the power-cut alert owns
+        that). The pushes
         are decided by AlarmWatch.push_due: one per newly raised alarm (one
         clear for ten minutes is told again on its return), one all-clear once
         the clear has held ten minutes, and, for alarms held by quiet hours or a
@@ -366,11 +371,12 @@ class DevicesMixin:
         now    = time.time() if now is None else float(now)
         watch  = self._alarm_watch_get()
         before = watch.to_dict()
+        before.pop("cut_seen_at", None)
+        seen_before = watch.cut_seen_at
         # Words that could not be read judge nothing: the alarms they carried
         # stay as they were, and alarmNames says which words were unread.
-        names  = reading.standing(watch.names)
-        old_quiet = set(watch.silenced) & set(watch.names or ())
-        old_standing = tuple(watch.names or ())
+        carried = reading.carried(watch.names)
+        names  = tuple(reading.names) + carried
         change = watch.observe(names, now)
 
         # A power cut: the grid-side alarms it causes are kept quiet (GRID_SIDE),
@@ -386,7 +392,8 @@ class DevicesMixin:
         if dev is not None and "alarmNames" in dev.states:
             wanted = {
                 "inverterAlarm": "raised" if names else "clear",
-                "alarmNames":    _alarm_names_text(names, reading.missing),
+                "alarmNames":    _alarm_names_text(names, reading.missing,
+                                                   reading.silent_registers(carried)),
                 "alarmSince":    _alarm_since_text(watch.since),
                 "alarmWordsRaw": reading.raw_text(),
             }
@@ -401,11 +408,14 @@ class DevicesMixin:
                 f"{_join_and(change.raised)}.", level="WARNING")
             if any(n not in watch.silenced for n in change.raised):
                 self._trigger_event("alarmRaised")
+                watch.event_open = True
         if change.cleared:
             log("[Alarm] Every Sigenergy alarm has cleared.")
-            # Not when every alarm that stood was one kept quiet: nobody was told.
-            if any(n not in old_quiet for n in old_standing):
+            # alarmCleared ends exactly the spells that alarmRaised (or a message)
+            # began, whatever order the alarms in it cleared in.
+            if watch.event_open:
                 self._trigger_event("alarmCleared")
+                watch.event_open = False
         elif change.gone:
             log(f"[Alarm] {_alarm_names_text(change.gone)} "
                 f"{'has' if len(change.gone) == 1 else 'have'} cleared. The Sigenergy "
@@ -436,7 +446,15 @@ class DevicesMixin:
                     priority = "0"
                 sent = bool(self._send_pushover(title, body, priority=priority))
                 watch.push_result(kind, names_due, sent, now)
-        if watch.to_dict() != before:
+        after = watch.to_dict()
+        after.pop("cut_seen_at", None)
+        # cut_seen_at moves on every poll of a cut: it is written with the rest
+        # when something else changes, and otherwise at most once a minute (a
+        # restart then forgets under a minute of the ten-minute grace).
+        if after != before or (
+                watch.cut_seen_at != seen_before
+                and abs(now - getattr(self, "_alarm_cut_saved_at", float("-inf"))) >= 60):
+            self._alarm_cut_saved_at = now
             self._alarm_watch_save()
 
     def _alarm_cut_quiet(self, reading, watch, now):
@@ -464,9 +482,10 @@ class DevicesMixin:
         if not active:
             self._alarm_cut_stale_logged = False
             seen = watch.cut_seen_at
-            return seen is not None and 0 <= now - seen < _sigen_alarms.GRID_QUIET_AFTER_CUT_S
+            # A negative age (the clock stepped back) is inside the grace.
+            return seen is not None and now - seen < _sigen_alarms.GRID_QUIET_AFTER_CUT_S
         if (watch.cut_seen_at is None
-                or not 0 <= now - watch.cut_seen_at < _sigen_alarms.GRID_QUIET_AFTER_CUT_S):
+                or now - watch.cut_seen_at >= _sigen_alarms.GRID_QUIET_AFTER_CUT_S):
             watch.cut_since = now                           # a new spell
         watch.cut_seen_at = now
         since = watch.cut_since if started is None else min(started, watch.cut_since)

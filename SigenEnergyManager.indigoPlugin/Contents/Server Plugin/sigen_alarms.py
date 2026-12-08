@@ -8,7 +8,8 @@
 #              fires the events and sends the pushes.
 # Author:      CliveS & Claude Opus 5.5
 # Date:        07-12-2026
-# Version:     1.3 (alarms held in quiet hours or by a failed send are told
+# Version:     1.4 (alarmCleared follows alarmRaised through a saved flag;
+#              alarms held in quiet hours or by a failed send are told
 #              later; an alarm clear for ten minutes is told again on its return;
 #              grid-side alarms are quiet during a power cut; an unknown bit is
 #              named by its table, not its register; a reading with some words
@@ -289,6 +290,20 @@ class AlarmReading:
         self.words        = dict(words)
         self.missing      = tuple(missing)
 
+    def silent_registers(self, names):
+        """Registers that read 0xFFFF and are all that could show one of `names`.
+
+        These are the registers a carried alarm is waiting on; a register that
+        always reads 0xFFFF but carries no standing alarm is not worth a note.
+        """
+        out = set()
+        for name in names or ():
+            table = table_of_name(name)
+            if table and all(r in set(self.missing) | set(self.not_reported)
+                             for r in TABLE_REGISTERS[table]):
+                out.update(r for r in TABLE_REGISTERS[table] if r in self.not_reported)
+        return tuple(sorted(out))
+
     def standing(self, previous):
         """Every alarm standing: the names read now plus those carried from before."""
         return tuple(self.names) + self.carried(previous)
@@ -441,6 +456,7 @@ class AlarmWatch:
         # message about them goes, even if they have cleared since.
         self.missed        = {}
         self.silenced      = set()    # standing names kept quiet (grid side, in a power cut)
+        self.event_open    = False    # alarmRaised fired (or a push went) in this spell, alarmCleared owed
         self.cut_since     = None     # epoch the present power-cut spell was first seen
         self.cut_seen_at   = None     # epoch a power cut was last seen active
         self.last_try      = None     # epoch of a push that did not go
@@ -460,6 +476,7 @@ class AlarmWatch:
             "spell_pushed":   self.spell_pushed,
             "missed":         {n: dict(r) for n, r in self.missed.items()},
             "silenced":       sorted(self.silenced),
+            "event_open":     self.event_open,
             "cut_since":      self.cut_since,
             "cut_seen_at":    self.cut_seen_at,
             "last_try":       self.last_try,
@@ -505,6 +522,7 @@ class AlarmWatch:
         silenced = d.get("silenced")
         if isinstance(silenced, list):
             w.silenced = {migrate_name(n) for n in silenced if isinstance(n, str)}
+        w.event_open  = d.get("event_open") is True
         w.cut_since   = _num(d.get("cut_since"))
         w.cut_seen_at = _num(d.get("cut_seen_at"))
         kind = d.get("last_try_kind")
@@ -630,6 +648,8 @@ class AlarmWatch:
             if kind == "clear":
                 self.spell_pushed = False
             else:
+                if names:
+                    self.event_open = True          # a message about an alarm went: end it with alarmCleared
                 for n in names:
                     self.pushed[n] = now
                     self.gone_at.pop(n, None)

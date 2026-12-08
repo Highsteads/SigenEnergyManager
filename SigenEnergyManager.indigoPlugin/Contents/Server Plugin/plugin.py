@@ -2041,20 +2041,29 @@ def _power_cut_alert_text(kind, when_local, off_grid_status="", outage_seconds=N
             + (f", after a cut of {lasted}." if lasted else "."))
 
 
-def _alarm_names_text(names, unread=()):
+def _alarm_names_text(names, unread=(), silent=()):
     """The alarmNames state: "No alarms", or the names joined with "and".
 
     Sorted, so the same alarms in another order read the same. `unread` are
     the alarm registers that could not be read (5.151.0); they are said, so a
-    quiet state is never taken for a full all-clear.
+    quiet state is never taken for a full all-clear. `silent` are registers that
+    read 0xFFFF ("not reported") and are all that could show an alarm still
+    standing.
     """
     names = sorted(str(n) for n in (names or ()) if n)
     text = "No alarms" if not names else _join_and(names)
     text = text[0].upper() + text[1:]
     unread = [str(r) for r in (unread or ())]
+    silent = [str(r) for r in (silent or ())]
+    notes = []
     if unread:
-        text += (f" (could not read register {_join_and(unread)})" if len(unread) == 1
-                 else f" (could not read registers {_join_and(unread)})")
+        notes.append(f"could not read register {_join_and(unread)}" if len(unread) == 1
+                     else f"could not read registers {_join_and(unread)}")
+    if silent:
+        notes.append(f"no reading from register {_join_and(silent)}" if len(silent) == 1
+                     else f"no reading from registers {_join_and(silent)}")
+    if notes:
+        text += f" ({' and '.join(notes)})"
     return text
 
 
