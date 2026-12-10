@@ -498,6 +498,34 @@ class TestThePlanAsData(unittest.TestCase):
         self.assertIn(f"Lower still, {fp._pct(end)} and falling, when the plan ends.",
                       fp.headline(plan, LONDON))
 
+    def test_a_plan_that_rises_from_now_and_ends_lower_says_the_end(self):
+        """Made during the 2am charge and cut off the next evening: the battery is
+        lowest now only because it is about to be charged. "Lowest now" would be
+        true and no use, and "lower still" after it reads as a contradiction."""
+        d = datetime(*DAY, tzinfo=LONDON).date()
+        none = FS._pv(d, 0.0, days=5)
+        plan = fp.build(_inputs((2, 10), 60.0, pv=none), 20, later_pv=none)
+        head = fp.summary(plan)
+        self.assertTrue(head["lowest_is_now"])
+        self.assertTrue(fp._ends_lower(head), "the fixture must end below where it starts")
+        end = fp._pct(head["end_pct"])
+        line = fp.headline(plan, LONDON)
+        self.assertIn(f"Still falling when the plan ends, at {end}.", line)
+        self.assertNotIn("Lowest now", line)
+        self.assertNotIn("Lower still", line)
+        text = " ".join(fp.sentences(plan, LONDON))
+        self.assertIn(f"It is at 60% now and ends this plan lower, at {end} and still falling",
+                      text)
+        self.assertNotIn("It is lowest now", text)
+
+    def test_lower_still_is_said_only_when_the_figures_differ_as_written(self):
+        head = {"lowest_at": datetime(2026, 9, 17, 2, 0, tzinfo=LONDON),
+                "falling_at_end": True, "lowest_pct": 28.4, "end_pct": 27.6}
+        self.assertFalse(fp._ends_lower(head))               # both are written "28%"
+        self.assertTrue(fp._ends_lower(dict(head, end_pct=27.4)))
+        self.assertFalse(fp._ends_lower(dict(head, end_pct=27.4, falling_at_end=False)))
+        self.assertFalse(fp._ends_lower(dict(head, end_pct=27.4, lowest_at=None)))
+
     def test_a_battery_that_only_falls_has_no_low_point(self):
         plan = fp.build(_inputs((19, 30), 80.0), 3)
         head = fp.summary(plan)
@@ -660,14 +688,58 @@ class TestThePluginPublishesIt(unittest.TestCase):
         self.p._forward_plan_refresh()
         self.assertFalse(self.p.get_dashboard_plan()["available"])
 
+    def test_no_plan_is_not_dressed_as_a_plan_to_come(self):
+        """With no plan to hold, "Standing aside for now ... Then:" has nothing
+        to introduce. The owner is still given in standingAside."""
+        self.p.store["flux_owner_reason"] = "a Happy Hour free import"
+        self.inputs = _inputs((10, 10), None)
+        self.p._forward_plan_refresh()
+        out = self.p.get_dashboard_plan()
+        self.assertFalse(out["available"])
+        self.assertTrue(out["headline"].startswith("No plan"), out["headline"])
+        self.assertEqual(out["standingAside"], "a Happy Hour free import")
+        self.assertFalse(any("standing aside" in line for line in out["sentences"]))
+
+    def test_an_inputs_fault_is_said_once_until_it_clears(self):
+        def warned():
+            return [c.args[0] for c in self.p.logger.warning.call_args_list
+                    if "could not be worked out" in c.args[0]]
+        good = self.p._forward_plan_inputs
+        self.p._forward_plan_inputs = MagicMock(side_effect=RuntimeError("boom"))
+        self.p._forward_plan_refresh()
+        self.p._forward_plan_refresh()
+        self.assertEqual(len(warned()), 1)
+        self.assertIn("boom", warned()[0])
+        self.assertTrue(warned()[0].isascii())
+        self.p._forward_plan_inputs = good                   # it clears
+        self.p._forward_plan_refresh()
+        self.p._forward_plan_inputs = MagicMock(side_effect=RuntimeError("again"))
+        self.p._forward_plan_refresh()
+        self.assertEqual(len(warned()), 2)
+
     def test_a_held_plan_carries_who_has_the_inverter_now(self):
         self.p.store["flux_owner_reason"] = ""
         self.p._forward_plan_refresh()
         self.p.store["flux_owner_reason"] = "a Happy Hour free import"
+        fresh = self.p.get_dashboard_plan()
         self.inputs = _inputs((10, 10), None)
         self.p._forward_plan_refresh()
-        self.assertEqual(self.p.get_dashboard_plan()["standingAside"],
-                         "a Happy Hour free import")
+        held = self.p.get_dashboard_plan()
+        self.assertTrue(held["heldBecause"])
+        self.assertEqual(held["standingAside"], "a Happy Hour free import")
+        # ... and in its own words, so it cannot disagree with itself.
+        self.assertEqual(held["headline"],
+                         f"Standing aside for now: a Happy Hour free import. "
+                         f"Then: {fresh['headline']}")
+        self.assertEqual(len(held["sentences"]), len(fresh["sentences"]) + 1)
+        self.assertIn("standing aside: a Happy Hour free import", held["sentences"][1])
+        # The owner goes: the held plan's words go back to the plan's own.
+        self.p.store["flux_owner_reason"] = ""
+        self.p._forward_plan_refresh()
+        again = self.p.get_dashboard_plan()
+        self.assertTrue(again["heldBecause"])
+        self.assertEqual(again["headline"], fresh["headline"])
+        self.assertEqual(again["sentences"], fresh["sentences"])
 
     def test_a_summary_too_long_for_a_state_is_cut_at_a_word(self):
         short = "Running the house on its own until 4pm."

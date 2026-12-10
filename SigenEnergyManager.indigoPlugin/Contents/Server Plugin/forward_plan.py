@@ -438,6 +438,14 @@ def _pct(value):
     return f"{value:.0f}%"
 
 
+def _ends_lower(head):
+    """True when the plan ends below its low point by enough to show: the two
+    figures differ as they are written, not only in their decimals."""
+    return (head["lowest_at"] is not None and head["falling_at_end"]
+            and head["end_pct"] < head["lowest_pct"]
+            and _pct(head["end_pct"]) != _pct(head["lowest_pct"]))
+
+
 def sentences(plan, tz):
     """The plan in plain English, one sentence to a line. ASCII only."""
     if not plan.available:
@@ -504,11 +512,15 @@ def sentences(plan, tz):
     if head["lowest_at"] is None:
         low = (f"It falls all the way through this plan, to {_pct(head['end_pct'])} "
                f"at the end, {reserve}.")
+    elif head["lowest_is_now"] and _ends_lower(head):
+        # It rises first, so "lowest now" would be true and no use: say the end.
+        low = (f"It is at {_pct(head['lowest_pct'])} now and ends this plan lower, at "
+               f"{_pct(head['end_pct'])} and still falling, {reserve}.")
     else:
         when = ("now" if head["lowest_is_now"]
                 else f"at about {spoken_time(head['lowest_at'], tz, made)}")
         low = f"It is lowest {when}, at {_pct(head['lowest_pct'])}, {reserve}."
-        if head["falling_at_end"] and head["end_pct"] < head["lowest_pct"]:
+        if _ends_lower(head):
             low += (f" It is lower still when the plan ends, at "
                     f"{_pct(head['end_pct'])}, and falling.")
     lines.append(f"{full} {low}")
@@ -555,15 +567,16 @@ def headline(plan, tz):
     if len(joined) > 1:
         text += f", then {ACTION_WORDS[joined[1]['action']]}"
     head = summary(plan)
-    if head["lowest_at"] is None:
+    ends_lower = _ends_lower(head)
+    if head["lowest_at"] is None or (head["lowest_is_now"] and ends_lower):
         text += f". Still falling when the plan ends, at {_pct(head['end_pct'])}."
     elif head["lowest_is_now"]:
         text += f". Lowest now, at {_pct(head['lowest_pct'])}."
     else:
         text += (f". Lowest {_pct(head['lowest_pct'])} at about "
                  f"{spoken_time(head['lowest_at'], tz, made)}.")
-    if head["lowest_at"] is not None and head["end_pct"] < head["lowest_pct"]:
-        text += f" Lower still, {_pct(head['end_pct'])} and falling, when the plan ends."
+        if ends_lower:
+            text += f" Lower still, {_pct(head['end_pct'])} and falling, when the plan ends."
     return text
 
 

@@ -47,7 +47,7 @@ Over all 100 days the gain is clear of zero at every hour from 9am to 5pm (at 1p
 | September and October (30 days) | 2.21 | 3.05 |
 | November and December (21 days) | 1.70 | 1.23 |
 
-In September and October the relabel is **worse** from 9am to noon: the solar still to come reads about 2 kWh too low, where the old keys read about right. From 2pm it is better in every season (in September and October, 2.30 against 1.19); at 1pm in those two months it is 2.14 against 1.82, which is not clear of zero. The learnt factors recover only part of it (3.05 to 2.74 from 10am) and cost a little in the other seasons, so they do not settle it. This test leaves out the day's tracking factor, which the manager multiplies in; the section on the tracking factor below shows that the factor is where most of the autumn morning's shortfall comes from.
+In September and October the relabel is **worse** from 9am to noon: the solar still to come reads about 2 kWh too low, where the old keys read about right. From 2pm it is better in every season (in September and October, 2.30 against 1.19); at 1pm in those two months it is 2.14 against 1.82, which is not clear of zero. The learnt factors recover only part of it (3.05 to 2.74 from 10am) and cost a little in the other seasons, so they do not settle it. This test leaves out the day's tracking factor, which the manager multiplies in. The section on the tracking factor below measures that on a different sample, the plugin's own record: there the forecast alone is about level and the factor takes about 2 kWh off. How the two effects add was not measured.
 
 **3. The two Flux decisions, on 30 days.** The real planner, `flux_strategy.plan()`, was run at 2:01am and 4:01pm on each of 30 Flux days, 3 October to 8 December, with the day's actual battery level, the house's own half-hourly pattern from the 28 days before, the site's real settings, and the same day total in each shape. Each answer was compared with the one the planner gives for the shape the panels really had.
 
@@ -72,7 +72,7 @@ The ratio in test 4 becomes the tracking factor, which the daytime manager multi
 | 11am | 1.05 | 0.82 | 8 |
 | noon | 1.07 | 0.84 | 4 |
 
-On the 34 of those days the inverter was free until 3pm, the solar from 11am to 3pm as the manager reads it (forecast times factor) went from 0.8 kWh too high to 2.0 too low, and its mean error from 2.23 to 3.21 kWh. The forecast alone, without the factor, was about level on the new keys (0.4 too low). In November and December the factor barely moves (0.94 to 0.97 against 1.00 to 1.03) and the mean error is unchanged, so none of this bites in winter.
+On the 34 of those days the inverter was free until 3pm, the solar from 11am to 3pm as the manager reads it (forecast times factor) went from 0.8 kWh too high to 2.0 too low, and its mean error from 2.23 to 3.21 kWh. The forecast alone, without the factor, was about level on the new keys (0.4 too low). In November and December the factor barely moves (0.94 to 0.97 against 1.00 to 1.03) and the mean error moves by 0.05 kWh or less either way (0.72 to 0.77 from 11am, 0.48 to 0.45 from noon), so little of this bites in winter.
 
 What a low morning factor does, by reader:
 
@@ -86,7 +86,7 @@ What a low morning factor does, by reader:
 | New keys, factor as it was | 6 | 10 | 8 | 7 |
 | New keys, factor held at one or above | 3 | 3 | 3 | 3 |
 
-(Hours are UTC plus one, as on the clock in those months.) From 5.152.0 the factor may raise the forecast in this check and never lower it. In summer the same change gives 3 or 4 such days of 49 at each hour, against 3 or 4 on the old keys; in November and December no day is called differently. Erring towards "not safe" costs the last five points sold at the export rate where they could have been banked. The replay is crude: day-ahead curves, hourly means, the house taken as a flat 0.5 kW.
+(Hours are UTC plus one, as on the clock in those months.) From 5.152.0 the factor may raise the forecast in this check and never lower it. In summer the same change gives 3 or 4 such days of 49 at each hour, against 3 or 4 on the old keys; in November and December no day is called differently. Erring towards "not safe" costs the last five points sold at the export rate where they could have been banked, and on such a day a free Happy Hour fills to 95% and not 100%, because it asks the same check. At 11am and noon three of the 30 days are still called safe wrongly, where the old keys had none. The replay is crude: day-ahead curves, hourly means, the house taken as a flat 0.5 kW.
 
 ## Why the factors are not applied
 

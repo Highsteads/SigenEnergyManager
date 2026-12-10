@@ -1639,25 +1639,27 @@ class FluxMixin:
                 inputs, why = self._forward_plan_inputs(), "the inverter has not been read yet"
             except Exception as exc:                    # noqa: BLE001
                 # A passing fault like any other: the last good plan is held, says
-                # why, and gives way to "no plan" after FORWARD_PLAN_KEEP_S.
-                self.logger.debug(f"[Plan] inputs could not be built: {exc!r}")
+                # why, and gives way to "no plan" after FORWARD_PLAN_KEEP_S. Said
+                # once in the log, with the error, until a plan is built again.
+                if not getattr(self, "_forward_plan_inputs_fault", False):
+                    self._forward_plan_inputs_fault = True
+                    self.logger.warning(
+                        f"[Plan] The plan ahead could not be worked out ({exc!r}). The "
+                        f"last plan stands for up to half an hour. Nothing the battery "
+                        f"does depends on the plan.")
                 inputs, why = None, "the planner's inputs could not be put together"
+            else:
+                self._forward_plan_inputs_fault = False
             if inputs is None:
                 plan = _forward_plan.Plan(made_at=datetime.now(timezone.utc), stopped=why)
             else:
                 plan = _forward_plan.build(inputs, FORWARD_PLAN_HOURS,
                                            later_pv=self._forward_plan_later_pv())
         payload = _forward_plan.to_dict(plan, tz)
+        payload["heldBecause"] = ""
+        words = (payload.get("headline") or "", list(payload.get("sentences") or []))
+        self._forward_plan_aside(payload, words, owner if plan.available else "")
         payload["standingAside"] = owner
-        payload["heldBecause"]   = ""
-        if owner and plan.available:
-            # The plan is what the Flux controller does once it has the inverter.
-            # While something else has it, say so where the plan is read.
-            aside = (f"Right now the Flux controller is standing aside: {owner}. "
-                     f"The plan is what it does once that ends.")
-            payload["sentences"] = (payload["sentences"][:1] + [aside]
-                                    + payload["sentences"][1:])
-            payload["headline"] = f"Standing aside for now: {owner}. Then: {payload['headline']}"
         # A missed reading or a late forecast must not blank a plan that was good
         # a few minutes ago: the older plan stands, and says why. A plan refused
         # because the tariff is no longer Flux, or the strategy is not
@@ -1669,17 +1671,43 @@ class FluxMixin:
             if not plan.available and passing and held and held.get("available"):
                 age = time.time() - float(getattr(self, "_forward_plan_at", 0.0) or 0.0)
                 if 0 <= age <= FORWARD_PLAN_KEEP_S:
+                    # The held plan says who has the inverter NOW, in its words as
+                    # well as in standingAside, so it cannot disagree with itself.
                     held = dict(held)
-                    held["heldBecause"]   = plan.stopped
-                    held["standingAside"] = owner
+                    held["heldBecause"] = plan.stopped
+                    self._forward_plan_aside(held, getattr(self, "_forward_plan_words", None),
+                                             owner)
                     self._forward_plan_payload = held
                     self._forward_plan_write(held)
+                    self._publish_plan_states(held)
                     return
             self._forward_plan_payload = payload
             if plan.available:
-                self._forward_plan_at = time.time()
+                self._forward_plan_at    = time.time()
+                self._forward_plan_words = words
             self._forward_plan_write(payload)
             self._publish_plan_states(payload)
+
+    @staticmethod
+    def _forward_plan_aside(payload, words, owner):
+        """Put the plan's own words into `payload`, with who has the inverter now.
+
+        `words` is (headline, sentences) as the plan gave them, before any
+        standing-aside wording. The plan is what the Flux controller does once it
+        has the inverter; while something else has it, that is said where the
+        plan is read. With no `words` the payload's words are left as they are.
+        """
+        payload["standingAside"] = owner
+        if not words:
+            return
+        headline, sentences = words[0], list(words[1])
+        if owner:
+            aside = (f"Right now the Flux controller is standing aside: {owner}. "
+                     f"The plan is what it does once that ends.")
+            sentences = sentences[:1] + [aside] + sentences[1:]
+            headline  = f"Standing aside for now: {owner}. Then: {headline}"
+        payload["headline"]  = headline
+        payload["sentences"] = sentences
 
     @staticmethod
     def _plan_summary_text(headline, limit=255):

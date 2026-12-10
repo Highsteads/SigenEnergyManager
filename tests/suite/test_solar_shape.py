@@ -732,6 +732,30 @@ class TestAReplyThatStatesAnotherOffsetIsReported(unittest.TestCase):
             self.f._check_reply_offset(data)             # must not raise
         self.assertEqual(self._warnings(), [])
 
+    def test_in_summer_an_hour_ahead_is_the_expected_offset(self):
+        july = _epoch(2026, 7, 1, 11, 0)
+        with patch.object(omf.time, "time", lambda: july):
+            self.f._now_local = lambda: datetime.fromtimestamp(july, tz=LONDON)
+            self.f._check_reply_offset({"utc_offset_seconds": 3600})
+            self.assertEqual(self._warnings(), [])
+            self.f._check_reply_offset({"utc_offset_seconds": 0})
+        said = self._warnings()
+        self.assertEqual(len(said), 1)
+        self.assertIn("0 minutes ahead of UTC", said[0])
+        self.assertIn("keyed on 60", said[0])
+
+    def test_the_model_and_archive_fetches_make_the_check_too(self):
+        reply = MagicMock()
+        reply.status_code = 200
+        reply.json.return_value = {"utc_offset_seconds": 3600, "hourly": {"time": []}}
+        self.f.blend_models = ["some_model"]
+        self.f._check_reply_offset = MagicMock()
+        with patch.object(omf.requests, "get", return_value=reply):
+            self.f._fetch_model_array(self.f.arrays[0])
+            self.assertEqual(self.f._check_reply_offset.call_count, 1)
+            self.f._fetch_model_history(self.f.arrays[0], "2026-12-01", "2026-12-09")
+        self.assertEqual(self.f._check_reply_offset.call_count, 2)
+
     def test_the_download_makes_the_check(self):
         reply = MagicMock()
         reply.status_code = 200

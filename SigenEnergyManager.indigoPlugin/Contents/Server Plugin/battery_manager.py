@@ -9,7 +9,9 @@
 #              3.16 02-10-2026
 #              3.17: Codex GPT-6, 26-10-2026 (4:58am charging deadline)
 #              3.18: Claude Fable 5.2, 10-11-2026
-# Version:     3.18
+#              3.19: Claude Fable 5.2, 10-12-2026 (clip check: the tracking
+#              factor may raise the forecast, never lower it)
+# Version:     3.19
 # 3.18 - Decision.soc_at_dawn_kwh defaults to None, not 0.0. Fifteen decisions (VPP and
 #       Saving Session exports, free hours, stand-downs) are made without a dawn forecast,
 #       and the plugin published their 0.0 as a forecast of an empty battery.

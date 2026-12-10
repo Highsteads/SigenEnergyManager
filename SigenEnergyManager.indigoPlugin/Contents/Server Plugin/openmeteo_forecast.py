@@ -1149,7 +1149,9 @@ class OpenMeteoForecast:
                 self.logger.warning(
                     f"[OpenMeteo] {array_cfg['name']} models: HTTP {response.status_code}")
                 return fallback
-            hourly = response.json().get("hourly", {})
+            reply = response.json()
+            self._check_reply_offset(reply)
+            hourly = reply.get("hourly", {})
         except Exception as e:                              # noqa: BLE001
             self.logger.warning(f"[OpenMeteo] {array_cfg['name']} models: {e}")
             return fallback
@@ -1228,7 +1230,9 @@ class OpenMeteoForecast:
                 self.logger.warning(
                     f"[OpenMeteo] Blend seed: HTTP {response.status_code}")
                 return None
-            hourly = response.json().get("hourly", {})
+            reply = response.json()
+            self._check_reply_offset(reply)
+            hourly = reply.get("hourly", {})
         except Exception as e:                              # noqa: BLE001
             self.logger.warning(f"[OpenMeteo] Blend seed: {e}")
             return None
