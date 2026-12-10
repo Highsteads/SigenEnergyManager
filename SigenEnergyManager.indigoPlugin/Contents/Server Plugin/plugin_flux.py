@@ -1565,6 +1565,120 @@ class FluxMixin:
             return
         log(f"[Flux] {_flux_strategy.describe(decision)}")
 
+    # ------------------------------------------------------------------
+    # 5.152.0 - the plan ahead (forward_plan.py)
+    #
+    # What the battery is expected to do in each half hour from now, and why,
+    # published for people and for other things to read: /api/plan on the
+    # plugin's own dashboard, forward_plan.json in the plugin's data folder,
+    # four Battery Manager states and the "Show the Plan Ahead" menu item.
+    # Every half hour is decided by flux_strategy.plan(), given the inputs the
+    # supervisor is given. Nothing here commands the inverter or reads it.
+    # ------------------------------------------------------------------
+
+    def _forward_plan_inputs(self):
+        """The FluxInputs the supervisor would plan on now, or None.
+
+        Built from the reading the poll already holds. No Modbus read is made
+        for a plan: the supervisor's own direct read is for a decision it is
+        about to act on, and a plan is not one.
+        """
+        data    = self.latest_inverter_data or {}
+        keys    = ("batterySoc", "pvPowerWatts", "homePowerWatts", "gridPowerWatts")
+        try:
+            read_at  = float(data.get("_read_at") or 0.0)
+            observed = {k: float(data[k]) for k in keys}
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not read_at:
+            return None
+        return self._flux_inputs(observed, read_at)
+
+    def _forward_plan_refresh(self):
+        """Work the plan out again and publish it. Self-locking; never commands."""
+        if not FLUX_AVAILABLE or _forward_plan is None:
+            return
+        tz = _london_tz()
+        if tz is None:
+            return
+        with self._state_lock:
+            inputs = self._forward_plan_inputs()
+            owner  = self.store.get("flux_owner_reason") or ""
+            if inputs is None:
+                plan = _forward_plan.Plan(
+                    made_at=datetime.now(timezone.utc),
+                    stopped="the inverter has not been read yet")
+            else:
+                plan = _forward_plan.build(inputs, FORWARD_PLAN_HOURS)
+        payload = _forward_plan.to_dict(plan, tz)
+        payload["standingAside"] = owner
+        payload["heldBecause"]   = ""
+        held = getattr(self, "_forward_plan_payload", None)
+        if not plan.available and held and held.get("available"):
+            # A missed reading or a late forecast must not blank a plan that was
+            # good a few minutes ago. The older plan stands, and says why.
+            age = time.time() - float(getattr(self, "_forward_plan_at", 0.0) or 0.0)
+            if 0 <= age <= FORWARD_PLAN_KEEP_S:
+                held = dict(held)
+                held["heldBecause"] = plan.stopped
+                self._forward_plan_payload = held
+                return
+        self._forward_plan_payload = payload
+        if plan.available:
+            self._forward_plan_at = time.time()
+        try:
+            _atomic_write_json(os.path.join(self.data_dir, FORWARD_PLAN_FILE), payload)
+        except Exception as exc:                        # noqa: BLE001
+            self.logger.debug(f"[Plan] could not write {FORWARD_PLAN_FILE}: {exc}")
+        self._publish_plan_states(payload)
+
+    def get_dashboard_plan(self):
+        """The /api/plan payload: the plan as last worked out (forward_plan.to_dict),
+        with `standingAside` (who else has the inverter now, or "") and
+        `heldBecause` (why a newer plan could not be made, or "")."""
+        payload = getattr(self, "_forward_plan_payload", None)
+        if payload:
+            return payload
+        return {"version": 1, "available": False, "slots": [], "runs": [],
+                "summary": None, "standingAside": "", "heldBecause": "",
+                "stopped": "the plan has not been worked out yet",
+                "headline": "No plan: the plan has not been worked out yet.",
+                "sentences": ["There is no plan at the moment: the plan has not "
+                              "been worked out yet."]}
+
+    def _publish_plan_states(self, payload):
+        """The plan's headline facts as Battery Manager states. Written only when
+        a value has changed, so a plan redone every five minutes is not a row in
+        the history every five minutes."""
+        dev = self._find_device("batteryManager")
+        if not dev:
+            return
+        head = payload.get("summary") or {}
+        if payload.get("available") and head:
+            full = ("full now" if head.get("fullNow")
+                    else head.get("fullAtLocal") or "not in this plan")
+            wanted = {
+                "planSummary":          str(payload.get("headline") or "")[:255],
+                "planBatteryFullAt":    full,
+                "planBatteryLowestAt":  str(head.get("lowestAtLocal") or ""),
+                # Whole percent: the tenths move with every plan and mean nothing.
+                "planBatteryLowestPct": int(round(float(head.get("lowestPct") or 0.0))),
+            }
+        else:
+            # No plan: the words say so and the times are blank. -1 stands for
+            # "no figure", because an Integer state cannot be empty and 0% is a
+            # real battery level.
+            wanted = {
+                "planSummary":          str(payload.get("headline") or "")[:255],
+                "planBatteryFullAt":    "",
+                "planBatteryLowestAt":  "",
+                "planBatteryLowestPct": -1,
+            }
+        states = [{"key": key, "value": value} for key, value in wanted.items()
+                  if key in dev.states and dev.states[key] != value]
+        if states:
+            dev.updateStatesOnServer(states)
+
     def _cover_track_factor(self):
         """Today's PV tracking with no lower limit, for the Axle cover (5.125.4).
 

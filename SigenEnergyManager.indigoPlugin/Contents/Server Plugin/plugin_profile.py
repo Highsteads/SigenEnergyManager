@@ -136,6 +136,20 @@ class ProfileMixin:
         self.store["pv_track_ratio"]  = ratio
         self._record_pv_tracking_hour(today)
 
+    def _base_forecast_for_hour(self, today, hour):
+        """Raw forecast kWh for one local hour of today, before the time-of-day
+        factors, or None: no forecast, one on the old hour keys, or no such hour."""
+        fc = self.latest_forecast_data or {}
+        if hour < 0 or fc.get("hourKeys") != "start" or fc.get("forecastDate") != today:
+            return None
+        base = fc.get("_hourly_base_today")
+        if not isinstance(base, dict) or not base:
+            return None
+        try:
+            return round(float(base.get(f"{today} {hour:02d}:00:00", 0)) / 1000.0, 3)
+        except (TypeError, ValueError):
+            return None
+
     def _record_pv_tracking_hour(self, today):
         """One line per local hour into intraday_pv_tracking.json — the data the
         damping constants will be tuned from. Best-effort; never raises."""
@@ -161,6 +175,10 @@ class ProfileMixin:
                 "factor":       self.store.get("pv_track_factor"),
                 "clipped_min":  round(float(self.store.get("pv_track_clipped_min") or 0.0), 1),
                 "pv_today_kwh": self._day_kwh("pv_daily_kwh"),
+                # 5.152.0: the forecast for the hour that has just ended, before
+                # the time-of-day factors, which are learnt against it
+                # (solar_shape.tracking_days). None when it is not known.
+                "fc_base_kwh":  self._base_forecast_for_hour(today, hour - 1),
             })
             _atomic_write_json(path, rows[-PV_TRACKING_RECORD_ROWS:])
         except Exception as exc:

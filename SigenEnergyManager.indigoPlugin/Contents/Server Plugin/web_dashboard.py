@@ -409,6 +409,12 @@ class _DashboardHandler(http.server.BaseHTTPRequestHandler):
             # around.
             self._send_api(lambda: self._plugin_ref.get_dashboard_vpp())
 
+        elif path == "/api/plan":
+            # 5.152.0: the plan ahead, half hour by half hour, with the reason
+            # for each stretch. Its own path: it changes every few minutes and is
+            # far bigger than the status payload.
+            self._send_api(lambda: self._plugin_ref.get_dashboard_plan())
+
         elif path == "/api/day-patterns":
             # 5.122.0: each kind of day's half-hourly use, for the Energy page.
             # Its own path: the patterns change once a day, and the status

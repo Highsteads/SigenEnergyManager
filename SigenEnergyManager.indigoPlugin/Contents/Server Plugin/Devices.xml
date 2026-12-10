@@ -409,6 +409,29 @@
                 <TriggerLabel>Dawn viability changed</TriggerLabel>
                 <ControlPageLabel>Dawn SOC Viable</ControlPageLabel>
             </State>
+            <!-- v5.152.0. The plan ahead (forward_plan.py), redone every five
+                 minutes. The two times are words ("1:30pm", "2am tomorrow"), blank
+                 when there is no plan; planBatteryLowestPct is -1 then. -->
+            <State id="planSummary">
+                <ValueType>String</ValueType>
+                <TriggerLabel>Plan ahead changed</TriggerLabel>
+                <ControlPageLabel>Plan Ahead</ControlPageLabel>
+            </State>
+            <State id="planBatteryFullAt">
+                <ValueType>String</ValueType>
+                <TriggerLabel>Planned battery-full time changed</TriggerLabel>
+                <ControlPageLabel>Plan: Battery Full At</ControlPageLabel>
+            </State>
+            <State id="planBatteryLowestAt">
+                <ValueType>String</ValueType>
+                <TriggerLabel>Planned battery-lowest time changed</TriggerLabel>
+                <ControlPageLabel>Plan: Battery Lowest At</ControlPageLabel>
+            </State>
+            <State id="planBatteryLowestPct">
+                <ValueType>Integer</ValueType>
+                <TriggerLabel>Planned lowest battery level changed</TriggerLabel>
+                <ControlPageLabel>Plan: Battery Lowest (%)</ControlPageLabel>
+            </State>
             <State id="socAtDawn">
                 <ValueType>String</ValueType>
                 <TriggerLabel>Projected dawn SOC changed</TriggerLabel>

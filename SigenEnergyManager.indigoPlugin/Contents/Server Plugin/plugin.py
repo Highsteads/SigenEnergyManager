@@ -137,8 +137,9 @@
 #              Claude Fable 5.2 (5.150.27 - deep review batch J: two audit fixes)
 #              Claude Opus 5.5 (5.151.0 - inverter and plant alarms named in plain English, with two events)
 #              Claude Sonnet 5.5 (5.151.1 - Axle disagreement warning at 0.1 kWh)
+#              Claude Fable 5.2 (5.152.0 - the plan ahead, published; solar forecast hours put right)
 # Date:        10-12-2026 UK
-# Version:     5.151.1
+# Version:     5.152.0
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of
@@ -427,6 +428,17 @@ import axle_email as _axle_email  # noqa: F401  (used by the methods in plugin_v
 import axle_account as _axle_account  # noqa: F401  (used by the methods in plugin_vpp.py)
 from house_energy_cost import HouseCostLedger  # noqa: F401  (used by the methods in plugin_accounting.py)
 
+# 5.152.0: the plan ahead and the solar time-of-day sums. Pure standard library;
+# guarded so that a broken file costs its own feature and never the plugin.
+try:
+    import forward_plan as _forward_plan
+except Exception:                           # noqa: BLE001
+    _forward_plan = None
+try:
+    import solar_shape as _solar_shape
+except Exception:                           # noqa: BLE001
+    _solar_shape = None
+
 # ── Octopus Flux (draft, off by default) ─────────────────────────────────────
 # Two modules, imported together and guarded together. flux_strategy decides;
 # flux_execution carries the decision out and owns the durable claim. Neither is
@@ -550,6 +562,10 @@ AWAY_TRUTHY               = ("true", "1", "yes", "on", "away")
 MODBUS_POLL_INTERVAL      = 10
 MANAGER_EVAL_INTERVAL     = 60    # evaluation cadence — independent of poll cadence
 FORECAST_FETCH_INTERVAL   = 1800  # 30 minutes (Open-Meteo: 10,000 calls/day free)
+FORWARD_PLAN_INTERVAL     = 300   # the plan ahead is worked out again this often
+FORWARD_PLAN_HOURS        = 24    # how far ahead it looks
+FORWARD_PLAN_KEEP_S       = 1800  # a plan is kept this long when a new one cannot be made
+FORWARD_PLAN_FILE         = "forward_plan.json"
 OCTOPUS_RATES_INTERVAL    = 1800  # 30 minutes
 OCTOPUS_PROFILE_INTERVAL  = 86400 # 24 hours
 COST_SETTLE_INTERVAL      = 21600 # 6 hours - backfill settled whole-house costs into daily_history
@@ -4252,6 +4268,14 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
             if now - self.store["last_manager"] >= MANAGER_EVAL_INTERVAL:
                 self._evaluate_manager()
                 self.store["last_manager"] = now
+
+        # 3b. The plan ahead (5.152.0). Reads what the supervisor reads and
+        # commands nothing. Stamped before the call, so a plan that cannot be
+        # made is tried again after the interval and not on every tick.
+        with stage("plan ahead", now, "last_forward_plan", FORWARD_PLAN_INTERVAL):
+            if now - self.store.get("last_forward_plan", 0.0) >= FORWARD_PLAN_INTERVAL:
+                self.store["last_forward_plan"] = now
+                self._forward_plan_refresh()
 
         # 4. Octopus rates — on a worker (review 02-10-2026). Inline, a run of
         #    Octopus timeouts (15 s each) held the whole tick: no Modbus poll and

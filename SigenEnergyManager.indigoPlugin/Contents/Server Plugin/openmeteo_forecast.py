@@ -9,7 +9,15 @@
 # Author:      CliveS & Claude Opus 4.8; v1.9, v1.10, v1.11, v1.12 Claude Opus 5.5
 # Date:        05-09-2026 14:00; v1.9 22-09-2026; v1.10 02-10-2026; v1.11 30-10-2026;
 #              v1.12 01-11-2026
-# Version:     1.13 (01-11-2026: an hour Open-Meteo returns as null is left OUT, in
+# Version:     1.14 (10-12-2026, Claude Fable 5.2: each hourly figure is filed under
+#              the hour it is FOR. Open-Meteo labels a radiation figure with the
+#              END of its hour, and gives a whole reply the UTC offset in force
+#              when it was asked; the buckets were keyed by the label, one hour
+#              late. solar_shape.py holds the rule and the evidence. The forecast
+#              now says which keys it uses ("hourKeys"), a disk cache on the old
+#              keys is not served, the base hours are kept for the hourly record,
+#              and time-of-day factors are learnt and reported but not applied.)
+# Previous:    1.13 (01-11-2026: an hour Open-Meteo returns as null is left OUT, in
 #              every array, instead of being read as zero sun, so the planner's
 #              covers() sees it as unknown.)
 # Previous:    1.12 (01-11-2026: a forecast assembled from cached arrays carries the
@@ -118,6 +126,8 @@ from forecast_blend import (
     blend_day, calibration_factors, complete_day_totals, day_ahead_summary, merge_records,
 )
 from london_time import london_localise, london_now
+import solar_shape as _solar_shape
+from solar_shape import apply_factors, hour_factors, hour_start_key, tracking_days
 
 
 # ============================================================
@@ -187,6 +197,10 @@ MODEL_FALLBACK_TTL   = 6 * 3600   # a failed model fetch may reuse a cache this 
 SEED_DAYS            = 60         # days of archived forecasts fetched to start a scale
 SEED_RETRY_S         = 3600       # a failed seed is tried again after this
 DAY_AHEAD_HOUR       = 18         # the first fetch from this hour is tomorrow's graded figure
+
+# v1.14: marks a forecast whose buckets are keyed by the START of the hour each
+# figure is for (solar_shape.hour_start_key). Its absence marks the old keys.
+HOUR_KEYS_START      = "start"
 
 # Dawn detection: first hourly slot whose output exceeds this threshold (Wh).
 # 500 Wh/h ~ 500 W average sustained; below this = pre-dawn / post-dusk.
@@ -748,13 +762,14 @@ class OpenMeteoForecast:
                 self._cycle_fallback_count += 1
             factor = array_cfg["kwp"] * PERFORMANCE_RATIO * array_cfg["shade"]
 
+            # v1.14: a figure is the mean of the hour ENDING at its label, and the
+            # label is in the one offset the reply was stamped with when it was
+            # fetched. hour_start_key() gives the hour the figure is for.
+            labels_at = data_at or time.time()
             for time_str, gti_wm2 in gti_data:
-                # time_str from API: "YYYY-MM-DDTHH:MM" (local BST/GMT)
-                try:
-                    dt_naive = datetime.strptime(time_str, "%Y-%m-%dT%H:%M")
-                except ValueError:
+                key = hour_start_key(time_str, labels_at)
+                if key is None:
                     continue
-                key = dt_naive.strftime("%Y-%m-%d %H:%M:%S")
                 kwh = (gti_wm2 / 1000.0) * factor
                 hourly_raw[key] = hourly_raw.get(key, 0.0) + kwh
                 hour_arrays[key] = hour_arrays.get(key, 0) + 1
@@ -839,6 +854,22 @@ class OpenMeteoForecast:
         blend_tomorrow = self._apply_blend(hourly_tomorrow, tomorrow_total,
                                            (blend or {}).get("tomorrow"))
 
+        # v1.14: this house's own time-of-day factors (solar_shape.py). They are
+        # learnt and reported every day, and APPLIED only while
+        # solar_shape.APPLY_LEARNT_FACTORS is set (it is not: the replay of the
+        # charge and sale decisions found no gain from them). Applied, energy
+        # moves between the hours of a day; each day's total, and so raw x
+        # biasFactor, stays exactly as it was. The buckets as they stood before
+        # the factors are kept for today, because the factors must be learnt
+        # against a forecast they have not already changed.
+        hourly_base_today = dict(hourly_today)
+        shape, shape_days = self._shape_factors(today.strftime("%Y-%m-%d"))
+        shape_applied = bool(shape) and bool(_solar_shape.APPLY_LEARNT_FACTORS)
+        if shape_applied:
+            hourly_today    = apply_factors(hourly_today, shape)
+            hourly_tomorrow = apply_factors(hourly_tomorrow, shape)
+            hourly_ahead    = self._shape_each_day(hourly_ahead, shape)
+
         # Remaining today: bias-corrected, with the current hour pro-rated.
         # _enrich_forecast recomputes this against the current clock on every
         # serve path, but both call sites go through the one helper — keeping a
@@ -872,6 +903,13 @@ class OpenMeteoForecast:
             "_hourly_p50_today":    hourly_today,
             "_hourly_p50_tomorrow": hourly_tomorrow,
             "_hourly_p50_ahead":    hourly_ahead,
+            "_hourly_base_today":   hourly_base_today,
+            # v1.14: the buckets are keyed by the START of the hour each figure is
+            # for. A cache without this was written on the old keys, an hour late.
+            "hourKeys":             HOUR_KEYS_START,
+            "shapeFactors":         {str(h): f for h, f in sorted(shape.items())},
+            "shapeDays":            shape_days,
+            "shapeApplied":         shape_applied,
             "aheadDayKwh":          {d: round(v, 1) for d, v in sorted(ahead_totals.items())},
             "_dawn_times":          dawn_times,
             "blendFactorToday":     blend_today,
@@ -879,6 +917,57 @@ class OpenMeteoForecast:
             "blendModels":          (blend or {}).get("models", []),
             "modelDayKwh":          (blend or {}).get("model_day_kwh", {}),
         }
+
+    # ================================================================
+    # Time of day (v1.14) - the sums are in solar_shape.py
+    # ================================================================
+
+    def _tracking_path(self):
+        return os.path.join(self.data_dir, "intraday_pv_tracking.json")
+
+    def _shape_factors(self, today_str):
+        """({utc hour: factor}, days used) for today, learnt once a local day.
+
+        Read from the hourly record plugin_profile keeps beside this module's own
+        files. Anything wrong with that file means no correction, never a guess.
+        """
+        held = getattr(self, "_shape_cache", None)
+        if held and held[0] == today_str:
+            return held[1], held[2]
+        factors, used = {}, 0
+        try:
+            factors, used = hour_factors(
+                tracking_days(self._load_json_list(self._tracking_path())), today_str)
+        except Exception as e:                              # noqa: BLE001
+            self.logger.warning(f"[OpenMeteo] Time-of-day correction skipped: {e}")
+        was = getattr(self, "_shape_cache", None)
+        self._shape_cache = (today_str, factors, used)
+        if _solar_shape.APPLY_LEARNT_FACTORS:
+            if factors and not (was and was[1]):
+                self.logger.info(
+                    f"[OpenMeteo] Time-of-day factors in use, learnt from {used} days")
+            elif was and was[1] and not factors:
+                self.logger.warning(
+                    f"[OpenMeteo] Time-of-day factors not in use ({used} usable days)")
+        return factors, used
+
+    @staticmethod
+    def _shape_each_day(bucket, factors):
+        """apply_factors() to a bucket that holds several days, one day at a time."""
+        by_day = {}
+        for key, wh in bucket.items():
+            by_day.setdefault(str(key)[:10], {})[key] = wh
+        out = {}
+        for day in sorted(by_day):
+            out.update(apply_factors(by_day[day], factors))
+        return out
+
+    def get_shape_summary(self):
+        """(factors, days used) as last worked out, for the menu item."""
+        held = getattr(self, "_shape_cache", None)
+        if not held:
+            return self._shape_factors(self._now_local().strftime("%Y-%m-%d"))
+        return held[1], held[2]
 
     # ================================================================
     # Model blend (v1.11) - the sums are in forecast_blend.py
@@ -956,16 +1045,18 @@ class OpenMeteoForecast:
             bucket[key] = int(round(kwh / factor * 1000))
         return factor
 
-    @staticmethod
-    def _local_key(time_str):
-        """API time "YYYY-MM-DDTHH:MM" as the buckets' "YYYY-MM-DD HH:MM:SS"."""
-        return f"{str(time_str).replace('T', ' ')}:00"
+    def _add_model_rows(self, totals, array_cfg, times, values, fetched_at=None):
+        """Add one array's GTI series to a {local key: kWh or None} dict, capped.
 
-    def _add_model_rows(self, totals, array_cfg, times, values):
-        """Add one array's GTI series to a {local key: kWh or None} dict, capped."""
+        v1.14: keyed by the hour each figure is for (see solar_shape.py), worked
+        out from when the series was fetched.
+        """
         scale = array_cfg["kwp"] * PERFORMANCE_RATIO * array_cfg["shade"]
+        labels_at = fetched_at or time.time()
         for time_str, gti in zip(times, values):
-            key = self._local_key(time_str)
+            key = hour_start_key(time_str, labels_at)
+            if key is None:
+                continue
             if gti is None or (key in totals and totals[key] is None):
                 totals[key] = None
                 continue
@@ -981,7 +1072,8 @@ class OpenMeteoForecast:
                 return None
             for model in self.blend_models:
                 self._add_model_rows(hourly[model], array_cfg,
-                                     data.get("time", []), data.get(model, []))
+                                     data.get("time", []), data.get(model, []),
+                                     fetched_at=getattr(self, "_last_model_data_at", None))
         return hourly
 
     def _fetch_model_array(self, array_cfg):
@@ -992,6 +1084,9 @@ class OpenMeteoForecast:
         """
         path     = os.path.join(self.data_dir, f"openmeteo_models_{array_cfg['name']}.json")
         fallback = None
+        # v1.14: when the series handed back was fetched, which decides the hour
+        # each of its labels is for. The fallback's own time until a download lands.
+        self._last_model_data_at = None
         cached   = self._load_json_dict(path)
         if cached:
             age   = time.time() - float(cached.get("cached_time", 0))
@@ -999,6 +1094,8 @@ class OpenMeteoForecast:
             times = data.get("time") or []
             today = self._now_local().strftime("%Y-%m-%d")
             if times and str(times[0])[:10] >= today:
+                if age < MODEL_FALLBACK_TTL:
+                    self._last_model_data_at = float(cached.get("cached_time", 0) or 0) or None
                 if age < CACHE_TTL:
                     return data
                 if age < MODEL_FALLBACK_TTL:
@@ -1038,8 +1135,10 @@ class OpenMeteoForecast:
             data[model] = series
         if not data["time"]:
             return fallback
+        self._last_model_data_at = time.time()
         try:
-            self._atomic_write_json(path, {"cached_time": time.time(), "data": data})
+            self._atomic_write_json(path, {"cached_time": self._last_model_data_at,
+                                           "data": data})
         except Exception as e:                              # noqa: BLE001
             self.logger.debug(f"[OpenMeteo] Cannot write model cache: {e}")
         return data
@@ -1818,6 +1917,14 @@ class OpenMeteoForecast:
         try:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
+
+            # v1.14: a cache written before the hour keys were corrected holds
+            # every hour one hour late. It is not served; the first fetch replaces it.
+            if data.get("hourKeys") != HOUR_KEYS_START:
+                self.logger.info(
+                    "[OpenMeteo] Disk cache is on the old hour keys - skipping "
+                    "pre-warm; first fetch will refresh.")
+                return
 
             # Day-shift guard: a cache written just before midnight has its "today"
             # buckets dated yesterday, yet a 20-min-old cache loaded at 00:10 passes

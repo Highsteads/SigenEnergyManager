@@ -548,8 +548,10 @@ class TestNullIrradianceIsUnknown(unittest.TestCase):
         f._fetch_array = _fake
         combined = f._fetch_all_arrays()
         keys = set(combined.get("_hourly_p50_today", {}))
-        self.assertNotIn(f"{today} 11:00:00", keys)
-        self.assertIn(f"{today} 10:00:00", keys)
+        # 5.152.0: a figure labelled 11:00 is the hour that ENDS at 11:00, so
+        # the hour one array left out is the one starting at 10:00.
+        self.assertNotIn(f"{today} 10:00:00", keys)
+        self.assertIn(f"{today} 09:00:00", keys)
 
 
 class TestMetOfficeOverNewYear(unittest.TestCase):

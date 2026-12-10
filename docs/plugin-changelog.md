@@ -21,6 +21,28 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## 5.152.0 (10-Dec-2026)
+
+Competitor review wave 3: a published forward plan and the solar forecast's time of day. Nothing writes a register, and no constant in `flux_strategy` or `battery_manager` changed. What changes a decision is the hour each forecast figure is filed under; the evidence is in [Solar forecast, time of day](solar-time-of-day.md).
+
+**Solar hours (`solar_shape.py`, new; `openmeteo_forecast.py` 1.14).**
+- Open-Meteo's hourly radiation is the mean of the hour before the timestamp, and a reply carries one UTC offset, the one in force at the request. `hour_start_key(label, fetched_at)` gives the key of the London hour that ENDS at the label, through UTC. Both the raw path (`_fetch_all_arrays`) and the model path (`_add_model_rows(..., fetched_at=)`, fed by `_last_model_data_at`, the cache time or the download time) use it. `_local_key` is gone.
+- Every reader of `_hourly_p50_*` already read a key as the START of its hour (`flux_strategy.HourlyPvForecast`, `battery_manager` remaining-solar and dusk, `plugin_profile._forecast_kwh_between`, the dashboard bars, `_dawn_times`, the VPP daylight tests), so they are all corrected by the one change and none needed editing. Day totals, the bias bands, the model blend and the nightly accuracy records work on day totals and do not move.
+- The forecast dict gains `hourKeys: "start"`, `_hourly_base_today`, `shapeFactors`, `shapeDays`, `shapeApplied`. `_load_combined_cache` does not serve a cache whose `hourKeys` is not `"start"`, so the first forecast after the upgrade is fetched, not read from the old keys.
+- Learnt factors: `tracking_days()` reads `intraday_pv_tracking.json` (new rows by `fc_base_kwh`; old rows one hour on, both hours unclipped; the hour of the upgrade skipped), `hour_factors()` gives one factor per UTC hour from the 28 days before (shape only, at least 10 days and 1 kWh of forecast behind an hour, held to 0.5-1.5), `apply_factors()` moves energy between hours and keeps the day's Wh exactly. `APPLY_LEARNT_FACTORS = False`: learnt once a local day, carried on the forecast, shown by `menuShowSolarShape`, not applied. The replay showed no gain in the 2am target or the 4pm sale.
+- `plugin_profile._record_pv_tracking_hour` writes `fc_base_kwh` (None when the forecast is not today's or not on the new keys) through `_base_forecast_for_hour`.
+- `tools/solar_shape_backtest.py`: walk-forward check of the shipping path on a copy of the record.
+
+**The plan ahead (`forward_plan.py`, new).**
+- `build(inputs, hours=24)` steps in half hours to the next half-hour edge; every slot's action is `flux_strategy.plan()` asked with the clock at the slot's start, the battery level the plan has reached, the forecast's own flows and fresh ages. No second planner. A deferral at the first slot is "no plan" with the planner's reason; a later one ends the plan there with the reason. `day_rate_import_today` is carried only for today; a sale that reached its tail carries `sale_paused_at`. Never raises.
+- `_slot_energy` moves energy as `flux_strategy.walk()` does, with the household floor and with bought and sold totals per mode. A test holds it to `fs.simulate()` between decisions.
+- `sentences()`, `headline()`, `to_dict()`: one sentence per run of the same action, times as spoken ("2am tomorrow"), ASCII, and the three things the plan leaves out (`NOT_IN_PLAN`).
+- `plugin_flux`: `_forward_plan_inputs()` builds `FluxInputs` from the reading the poll already holds (no Modbus read of its own); `_forward_plan_refresh()` runs in the new tick stage "plan ahead" every `FORWARD_PLAN_INTERVAL` (300 s), keeps the last good plan up to `FORWARD_PLAN_KEEP_S` (1800 s) with `heldBecause`, writes `forward_plan.json` atomically and calls `_publish_plan_states()` (writes only what changed, and only keys the device has). `get_dashboard_plan()` serves `/api/plan`. These sit before `_cover_track_factor`, which stays the last method of FluxMixin.
+- Devices.xml: `planSummary`, `planBatteryFullAt`, `planBatteryLowestAt` (String), `planBatteryLowestPct` (Integer, -1 for no plan) on batteryManager. MenuItems.xml: `menuShowPlan`, `menuShowSolarShape`.
+- Known limits, said in the plan itself: the daytime manager's moves outside the two windows, unannounced events and free hours, and tomorrow's prices where they differ (the plan prices tomorrow's slots from today's bands).
+
+Tests: `test_solar_shape.py` (41) and `test_forward_plan.py` (43); `test_review_2026_11_01_b` moved to the new keys. Suite 4298. The new tests were checked by breaking the code they guard (18 mutants, all caught).
+
 ## 5.151.1 (10-Dec-2026)
 
 `SETTLEMENT_DIVERGENCE_KWH` 1.0 -> 0.1. Measured on 24 settled events: boundary_meter differs 0.001 to 0.018 kWh, asset_readings is short by 0.130 to 0.199 kWh. The warning's wording no longer claims a 0.2 kWh agreement. Two tests added, three fixtures moved inside the new limit.

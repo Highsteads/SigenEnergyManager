@@ -574,6 +574,33 @@ class MenusActionsMixin:
                 f"{BANK_FIRST_PROMOTE_MARGIN_KWH:.0f} kWh, not by any amount.")
         return True
 
+    def menuShowPlan(self):
+        """Menu: log the plan ahead, in sentences (5.152.0)."""
+        self._forward_plan_refresh()
+        payload = self.get_dashboard_plan()
+        for line in payload.get("sentences") or []:
+            log(f"[Plan] {line}")
+        if payload.get("heldBecause"):
+            log(f"[Plan] This is the last plan that could be made. A newer one is "
+                f"waiting because {payload['heldBecause']}.")
+        if payload.get("standingAside"):
+            log(f"[Plan] Right now the Flux controller is standing aside: "
+                f"{payload['standingAside']}.")
+        return True
+
+    def menuShowSolarShape(self):
+        """Menu: log the solar forecast's time-of-day table (5.152.0)."""
+        if _solar_shape is None or not self.forecast:
+            log("[Solar] The time-of-day table is not available: the solar forecast "
+                "is not running.", level="WARNING")
+            return True
+        log("[Solar] Each forecast figure now counts for the hour that ends at its "
+            "timestamp, which is the hour Open-Meteo means by it.")
+        factors, days = self.forecast.get_shape_summary()
+        for line in _solar_shape.describe(factors, days):
+            log(f"[Solar] {line}")
+        return True
+
     def menuShowTariffRates(self):
         """Menu: Log current Tracker/Go/Flux rates from cached Octopus data."""
         rates = self.latest_rates_data

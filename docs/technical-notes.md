@@ -12,4 +12,5 @@ These are the working notes kept while the plugin was built. They are written fo
 |---|---|
 | [Flux controller](flux-controller.md) | How the Flux strategy was designed, tested and switched on at my house, including the checks made on the inverter before it was trusted. |
 | [Weekend Happy Hour booking](happy-hour-booking.md) | How the plugin decides which Happy Hours to book, and what Octopus offer. |
+| [Solar forecast, time of day](solar-time-of-day.md) | Which clock hour an Open-Meteo figure belongs to, the tests that showed the plugin had it an hour late, and why the learnt hourly factors are shown but not used. |
 | [Developer changelog](plugin-changelog.md) | The technical record of each version — what changed inside, and why. |

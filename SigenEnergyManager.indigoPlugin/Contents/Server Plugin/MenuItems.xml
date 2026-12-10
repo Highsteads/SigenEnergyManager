@@ -56,6 +56,16 @@
         <CallbackMethod>importAxleLedger</CallbackMethod>
     </MenuItem>
 
+    <MenuItem id="menuShowPlan">
+        <Name>Show the Plan Ahead</Name>
+        <CallbackMethod>menuShowPlan</CallbackMethod>
+    </MenuItem>
+
+    <MenuItem id="menuShowSolarShape">
+        <Name>Show Solar Time-of-Day Table</Name>
+        <CallbackMethod>menuShowSolarShape</CallbackMethod>
+    </MenuItem>
+
     <MenuItem id="menuShowTodaySummary">
         <Name>Show Today's Energy Summary</Name>
         <CallbackMethod>menuShowTodaySummary</CallbackMethod>

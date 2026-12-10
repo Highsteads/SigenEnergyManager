@@ -1,0 +1,531 @@
+#! /usr/bin/env python
+# -*- coding: utf-8 -*-
+# Filename:    forward_plan.py
+# Description: The plan ahead: what the battery is expected to do in each half hour
+#              from now, and why. Pure functions, no network and no Indigo.
+# Author:      CliveS & Claude Fable 5.2
+# Date:        10-12-2026 15:30
+# Version:     1.0
+#
+# ONE PLANNER. Every half hour of the plan is decided by flux_strategy.plan(), the
+# same function the supervisor acts on, given the same inputs with the clock moved
+# on and the battery level the plan itself has reached. Nothing here decides
+# anything: this file only carries the battery level from one decision to the next.
+#
+# Between decisions the energy moves as flux_strategy.walk() moves it (the sun
+# serves the house, then a promised export, then the battery; the battery serves
+# what the sun did not), with two things walk() leaves to its callers: the battery
+# stops serving the house at the floor the decision names, and what is bought and
+# sold is counted. tests/suite/test_forward_plan.py pins the two together.
+#
+# WHAT THE PLAN DOES NOT KNOW (said in the plan itself, see NOT_IN_PLAN):
+#   * the daytime manager's own moves outside the 2am and 4pm windows: exporting
+#     ahead of a sunny afternoon, holding export back, a top-up at the day rate;
+#   * events nobody has announced yet (Axle, Saving Sessions, a free hour);
+#   * tomorrow's prices where they differ from today's, and a storm warning that
+#     has not been issued.
+# It is the plan as it stands, redone every few minutes, not a promise.
+
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta, timezone
+from typing import List
+
+import flux_strategy as fs
+
+SLOT_MINUTES       = 30
+DEFAULT_HOURS      = 24
+MAX_HOURS          = fs.MAX_HORIZON_HOURS
+FULL_PCT           = 99.0     # at or above this the battery is called full
+
+ACTION_CHARGE = "charge"
+ACTION_HOLD   = "hold"
+ACTION_SELL   = "sell"
+ACTION_HOUSE  = "house"
+ACTION_SELF   = "self"
+
+# What each action is called in a sentence. Internal names never reach a person.
+ACTION_WORDS = {
+    ACTION_CHARGE: "charging from the grid at the cheap rate",
+    ACTION_HOLD:   "holding the battery while the grid runs the house at the cheap rate",
+    ACTION_SELL:   "selling to the grid at the peak price",
+    ACTION_HOUSE:  "running the house from the battery through the peak",
+    ACTION_SELF:   "running the house on its own",
+}
+
+NOT_IN_PLAN = (
+    "the daytime manager's own moves outside the 2am and 4pm windows, such as "
+    "exporting ahead of a sunny afternoon or a top-up at the day rate",
+    "grid events and free hours that have not been announced yet",
+    "tomorrow's prices where they differ from today's",
+)
+
+_MODE_ACTION = {
+    fs.MODE_CHARGE:       ACTION_CHARGE,
+    fs.MODE_HOLD:         ACTION_HOLD,
+    fs.MODE_EXPORT:       ACTION_SELL,
+    fs.MODE_SUPPLY_HOUSE: ACTION_HOUSE,
+    fs.MODE_SOLAR:        ACTION_SELF,
+}
+
+
+@dataclass(frozen=True)
+class Slot:
+    start:         datetime
+    end:           datetime
+    action:        str
+    reason:        str
+    soc_start_pct: float
+    soc_end_pct:   float
+    pv_kwh:        float
+    house_kwh:     float
+    import_kwh:    float
+    export_kwh:    float
+    battery_kwh:   float      # into the battery positive, out negative, battery side
+
+
+@dataclass(frozen=True)
+class Plan:
+    made_at:     datetime
+    slots:       List[Slot] = field(default_factory=list)
+    # Why the plan stops where it does, or why there is none. "" when it ran the
+    # whole of what was asked.
+    stopped:     str = ""
+    reserve_pct: float = fs.DEFAULT_RESERVE_PCT
+
+    @property
+    def available(self):
+        return bool(self.slots)
+
+
+# ============================================================
+# One half hour of energy
+# ============================================================
+
+def _slot_energy(site, decision, energy, hours, house, pv, event, free):
+    """(energy after, import kWh, export kWh) for one slot under one decision.
+
+    Mirrors flux_strategy.walk() step for step, adding the floor the battery
+    stops at and the grid totals. All figures are kWh; `energy` is battery side.
+    """
+    eff      = site.one_way_efficiency
+    capacity = site.capacity_kwh
+    mode     = decision.mode
+    floor    = capacity * float(decision.household_floor_pct) / 100.0
+    max_in   = site.charge_power_w / 1000.0 * hours
+    max_out  = site.discharge_power_w / 1000.0 * hours
+    imported = 0.0
+    exported = 0.0
+
+    direct    = min(pv, house)
+    surplus   = pv - direct
+    house_rem = house - direct
+    out_left  = max_out
+
+    # A promised export: the sun first, then the battery, whatever the mode.
+    from_pv   = min(surplus, event)
+    surplus  -= from_pv
+    exported += from_pv
+    event_rem = event - from_pv
+    if event_rem > 0:
+        take = min(event_rem / eff, energy, out_left)
+        energy   -= take
+        out_left -= take
+        exported += take * eff
+
+    free_step = free > 0 and event <= 0
+
+    if mode == fs.MODE_EXPORT:
+        # The sale: the battery discharges at the planned power down to the level
+        # the decision holds back. It feeds the house first; the rest is sold, as
+        # is all the sun the house does not use (nothing charges during a sale).
+        sell_floor = capacity * float(decision.discharge_cutoff_pct) / 100.0
+        out = min(decision.discharge_limit_w / 1000.0 * hours, out_left,
+                  max(0.0, energy - sell_floor))
+        energy   -= out
+        delivered = out * eff
+        to_house  = min(delivered, house_rem)
+        imported += house_rem - to_house
+        exported += (delivered - to_house) + surplus
+        return energy, imported, exported
+
+    battery_serves = mode in (fs.MODE_SUPPLY_HOUSE, fs.MODE_SOLAR) and not free_step
+    if battery_serves and house_rem > 0:
+        take = min(house_rem / eff, max(0.0, energy - floor), out_left)
+        energy    -= take
+        house_rem -= take * eff
+    imported += max(0.0, house_rem)
+
+    if mode == fs.MODE_SUPPLY_HOUSE:
+        # Charge limit zero through the peak: spare sun goes to the grid.
+        exported += surplus
+        return energy, imported, exported
+
+    # Spare sun charges the battery, within the charge rate and the room left.
+    pv_in = min(surplus, max_in, max(0.0, capacity - energy) / eff)
+    energy   += pv_in * eff
+    exported += surplus - pv_in
+
+    grid_in = 0.0
+    if mode == fs.MODE_CHARGE:
+        target  = capacity * float(decision.charge_cutoff_pct) / 100.0
+        grid_in = min(decision.charge_limit_w / 1000.0 * hours, max(0.0, max_in - pv_in),
+                      max(0.0, target - energy) / eff)
+    elif free_step:
+        grid_in = min(free, max(0.0, max_in - pv_in), max(0.0, capacity - energy) / eff)
+    if grid_in > 0:
+        energy    = min(capacity, energy + grid_in * eff)
+        imported += grid_in
+    return energy, imported, exported
+
+
+# ============================================================
+# The plan
+# ============================================================
+
+def _next_edge(moment):
+    """The next clock half hour after `moment` (UTC)."""
+    base = moment.replace(minute=0, second=0, microsecond=0)
+    for minutes in (SLOT_MINUTES, 2 * SLOT_MINUTES):
+        edge = base + timedelta(minutes=minutes)
+        if edge > moment:
+            return edge
+    return base + timedelta(hours=1)
+
+
+def build(inputs, hours=DEFAULT_HOURS):
+    """The plan from `inputs.now` for up to `hours` hours. Never raises.
+
+    `inputs` is the FluxInputs the supervisor would plan on right now. The first
+    slot's decision is therefore the decision the supervisor makes: the two
+    cannot disagree about the present.
+    """
+    try:
+        return _build(inputs, hours)
+    except Exception as exc:                                    # noqa: BLE001
+        made = getattr(inputs, "now", None) or datetime.now(timezone.utc)
+        return Plan(made_at=made, stopped=f"the plan could not be worked out ({exc})")
+
+
+def _build(inputs, hours):
+    now = inputs.now.astimezone(timezone.utc)
+    hours = max(1.0, min(float(hours), float(MAX_HOURS)))
+    horizon = now + timedelta(hours=hours)
+    first = fs.plan(inputs)
+    if first.deferred:
+        return Plan(made_at=now, stopped=_why(first.reason))
+
+    site     = inputs.site
+    capacity = site.capacity_kwh
+    energy   = capacity * float(inputs.soc_pct) / 100.0
+    tz       = inputs.local_tz
+    today    = now.astimezone(tz).date()
+    paused   = inputs.sale_paused_at
+    slots    = []
+    stopped  = ""
+    cursor   = now
+    decision = first
+    while cursor < horizon:
+        end = min(_next_edge(cursor), horizon)
+        if cursor > now:
+            soc = max(0.0, min(100.0, energy / capacity * 100.0))
+            span_h  = (end - cursor).total_seconds() / 3600.0
+            pv_w    = inputs.pv.kwh_between(cursor, end) / span_h * 1000.0
+            house_w = inputs.house.kwh_between(cursor, end) / span_h * 1000.0
+            decision = fs.plan(replace(
+                inputs, now=cursor, soc_pct=soc,
+                flows=fs.FluxFlows(pv_w=pv_w, house_w=house_w,
+                                   grid_w=house_w - pv_w),
+                telemetry_age_s=0.0, flows_age_s=0.0,
+                # A top-up at the day rate is a fact about one day, not the next.
+                day_rate_import_today=(inputs.day_rate_import_today
+                                       and cursor.astimezone(tz).date() == today),
+                sale_paused_at=paused))
+            if decision.deferred:
+                stopped = _why(decision.reason)
+                break
+        # The supervisor keeps the time a sale stopped for being too small and
+        # hands it back; the planner itself checks it belongs to the current peak.
+        if decision.sale_tail:
+            paused = cursor
+
+        span_h = (end - cursor).total_seconds() / 3600.0
+        house  = inputs.house.kwh_between(cursor, end)
+        pv     = inputs.pv.kwh_between(cursor, end)
+        event  = fs.commitment_energy_kwh(inputs.commitments, cursor, end, "export")
+        free   = fs.commitment_energy_kwh(inputs.commitments, cursor, end, "import")
+        before = energy
+        energy, imported, exported = _slot_energy(
+            site, decision, energy, span_h, house, pv, event, free)
+        energy = max(0.0, min(capacity, energy))
+        slots.append(Slot(
+            start=cursor, end=end, action=_MODE_ACTION.get(decision.mode, ACTION_SELF),
+            reason=decision.reason,
+            soc_start_pct=round(before / capacity * 100.0, 1),
+            soc_end_pct=round(energy / capacity * 100.0, 1),
+            pv_kwh=round(pv, 3), house_kwh=round(house, 3),
+            import_kwh=round(imported, 3), export_kwh=round(exported, 3),
+            battery_kwh=round(energy - before, 3)))
+        cursor = end
+    return Plan(made_at=now, slots=slots, stopped=stopped,
+                reserve_pct=fs.reserve_floor_pct(site))
+
+
+def _why(reason):
+    """A planner's deferral reason without its "no Flux decision - " opening."""
+    text = str(reason or "").strip()
+    prefix = "no Flux decision - "
+    return text[len(prefix):] if text.startswith(prefix) else text
+
+
+# ============================================================
+# What the plan says
+# ============================================================
+
+def summary(plan):
+    """The plan's headline facts, or None when there is no plan.
+
+    full_at is None when the battery does not reach FULL_PCT in the plan, and
+    full_now says it is there already.
+    """
+    if not plan.available:
+        return None
+    slots   = plan.slots
+    lowest  = min(slots, key=lambda s: s.soc_end_pct)
+    highest = max(slots, key=lambda s: s.soc_end_pct)
+    full_at = next((s.end for s in slots if s.soc_end_pct >= FULL_PCT), None)
+    return {
+        "from":          slots[0].start,
+        "to":            slots[-1].end,
+        "soc_now_pct":   slots[0].soc_start_pct,
+        "full_now":      slots[0].soc_start_pct >= FULL_PCT,
+        "full_at":       full_at,
+        "lowest_pct":    lowest.soc_end_pct,
+        "lowest_at":     lowest.end,
+        "highest_pct":   highest.soc_end_pct,
+        "highest_at":    highest.end,
+        "end_pct":       slots[-1].soc_end_pct,
+        "pv_kwh":        round(sum(s.pv_kwh for s in slots), 1),
+        "house_kwh":     round(sum(s.house_kwh for s in slots), 1),
+        "import_kwh":    round(sum(s.import_kwh for s in slots), 1),
+        "export_kwh":    round(sum(s.export_kwh for s in slots), 1),
+    }
+
+
+def runs(plan):
+    """Neighbouring slots with the same action, joined: a list of dicts."""
+    out = []
+    for slot in plan.slots:
+        if out and out[-1]["action"] == slot.action:
+            run = out[-1]
+            run["end"]         = slot.end
+            run["soc_end_pct"] = slot.soc_end_pct
+            run["low_pct"]     = min(run["low_pct"], slot.soc_end_pct)
+            run["high_pct"]    = max(run["high_pct"], slot.soc_end_pct)
+            for key in ("pv_kwh", "house_kwh", "import_kwh", "export_kwh"):
+                run[key] += getattr(slot, key)
+        else:
+            out.append({
+                "action": slot.action, "start": slot.start, "end": slot.end,
+                "reason": slot.reason,
+                "soc_start_pct": slot.soc_start_pct, "soc_end_pct": slot.soc_end_pct,
+                "low_pct": min(slot.soc_start_pct, slot.soc_end_pct),
+                "high_pct": max(slot.soc_start_pct, slot.soc_end_pct),
+                "pv_kwh": slot.pv_kwh, "house_kwh": slot.house_kwh,
+                "import_kwh": slot.import_kwh, "export_kwh": slot.export_kwh,
+            })
+    return out
+
+
+def spoken_time(moment, tz, relative_to=None):
+    """A time as a person says it: "2am", "4:30pm", "midnight", "2am tomorrow"."""
+    local = moment.astimezone(tz)
+    hour, minute = local.hour, local.minute
+    if hour == 0 and minute == 0:
+        text = "midnight"
+    elif hour == 12 and minute == 0:
+        text = "12 noon"
+    else:
+        suffix = "am" if hour < 12 else "pm"
+        shown  = hour % 12 or 12
+        text   = f"{shown}{suffix}" if minute == 0 else f"{shown}:{minute:02d}{suffix}"
+    if relative_to is not None:
+        days = (local.date() - relative_to.astimezone(tz).date()).days
+        if days == 1:
+            text += " tomorrow"
+        elif days > 1:
+            text += f" on {local:%A}"
+    return text
+
+
+def _kwh(value):
+    """A kWh figure as a person says it: "6 kWh", "0.4 kWh"."""
+    return f"{value:.0f} kWh" if value >= 2.0 else f"{value:.1f} kWh"
+
+
+def _pct(value):
+    return f"{value:.0f}%"
+
+
+def sentences(plan, tz):
+    """The plan in plain English, one sentence to a line. ASCII only."""
+    if not plan.available:
+        return [f"There is no plan at the moment: {plan.stopped or 'nothing to plan on'}."]
+    head = summary(plan)
+    made = plan.made_at
+    lines = [f"The plan from {spoken_time(head['from'], tz)} to "
+             f"{spoken_time(head['to'], tz, made)}, with the battery at "
+             f"{_pct(head['soc_now_pct'])} now."]
+    for run in runs(plan):
+        end   = spoken_time(run["end"], tz, made)
+        # "From 2am to 5am tomorrow", not "from 2am tomorrow to 5am tomorrow".
+        same_day = (run["start"].astimezone(tz).date() == run["end"].astimezone(tz).date())
+        start = spoken_time(run["start"], tz, None if same_day else made)
+        words = ACTION_WORDS[run["action"]]
+        line  = f"From {start} to {end}: {words}."
+        a, b  = run["soc_start_pct"], run["soc_end_pct"]
+        if run["action"] == ACTION_CHARGE:
+            line += (f" The battery goes from {_pct(a)} to {_pct(b)}, buying about "
+                     f"{_kwh(run['import_kwh'])}.")
+        elif run["action"] == ACTION_SELL:
+            line += (f" The battery goes from {_pct(a)} to {_pct(b)}, selling about "
+                     f"{_kwh(run['export_kwh'])}.")
+        elif run["action"] == ACTION_HOLD:
+            line += f" The battery stays at about {_pct(b)}."
+        else:
+            if abs(b - a) < 1.0 and run["high_pct"] - run["low_pct"] < 2.0:
+                line += f" The battery stays at about {_pct(b)}"
+            elif run["high_pct"] > max(a, b) + 2.0:
+                line += (f" The battery goes from {_pct(a)} up to "
+                         f"{_pct(run['high_pct'])} and back to {_pct(b)}")
+            elif run["low_pct"] < min(a, b) - 2.0:
+                line += (f" The battery goes from {_pct(a)} down to "
+                         f"{_pct(run['low_pct'])} and back to {_pct(b)}")
+            else:
+                line += f" The battery goes from {_pct(a)} to {_pct(b)}"
+            extras = []
+            if run["pv_kwh"] >= 0.5:
+                extras.append(f"about {_kwh(run['pv_kwh'])} of sun is forecast")
+            if run["import_kwh"] >= 0.5:
+                extras.append(f"about {_kwh(run['import_kwh'])} is bought")
+            if run["export_kwh"] >= 0.5:
+                extras.append(f"about {_kwh(run['export_kwh'])} of spare sun goes "
+                              f"to the grid")
+            line += ("; " + _join(extras) + "." if extras else ".")
+        lines.append(line)
+    if head["full_now"]:
+        full = "The battery is full now"
+    elif head["full_at"] is not None:
+        full = f"The battery is full at about {spoken_time(head['full_at'], tz, made)}"
+    else:
+        full = (f"The battery does not fill in this plan: the most it holds is "
+                f"{_pct(head['highest_pct'])}, at about "
+                f"{spoken_time(head['highest_at'], tz, made)}")
+    lines.append(f"{full}. It is lowest at about "
+                 f"{spoken_time(head['lowest_at'], tz, made)}, at "
+                 f"{_pct(head['lowest_pct'])}, against a reserve of "
+                 f"{_pct(plan.reserve_pct)}.")
+    lines.append(f"Over the whole plan the house uses about {_kwh(head['house_kwh'])}, "
+                 f"the sun gives about {_kwh(head['pv_kwh'])}, about "
+                 f"{_kwh(head['import_kwh'])} is bought and about "
+                 f"{_kwh(head['export_kwh'])} is sold.")
+    if plan.stopped:
+        lines.append(f"The plan stops at {spoken_time(head['to'], tz, made)} because "
+                     f"{plan.stopped}.")
+    lines.append("This plan leaves out three things.")
+    lines.extend(f"It leaves out {item}." for item in NOT_IN_PLAN)
+    return lines
+
+
+def _join(items):
+    """"a", "a and b", "a, b and c"."""
+    items = [str(i) for i in items if i]
+    if len(items) <= 1:
+        return "".join(items)
+    return ", ".join(items[:-1]) + " and " + items[-1]
+
+
+def headline(plan, tz):
+    """One sentence for a device state: what happens next and where the battery goes."""
+    if not plan.available:
+        return f"No plan: {plan.stopped or 'nothing to plan on'}."
+    made  = plan.made_at
+    joined = runs(plan)
+    now_run = joined[0]
+    text = (f"{ACTION_WORDS[now_run['action']].capitalize()} until "
+            f"{spoken_time(now_run['end'], tz, made)}")
+    if len(joined) > 1:
+        text += f", then {ACTION_WORDS[joined[1]['action']]}"
+    head = summary(plan)
+    text += (f". Lowest {_pct(head['lowest_pct'])} at about "
+             f"{spoken_time(head['lowest_at'], tz, made)}.")
+    return text
+
+
+# ============================================================
+# The plan as data, for /api/plan and the file
+# ============================================================
+
+def _iso(moment):
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def to_dict(plan, tz):
+    """The plan as JSON-ready data. Times are UTC ISO strings; each slot also
+    carries its London wall time, so a reader need not convert."""
+    head = summary(plan)
+    out = {
+        "version":     1,
+        "madeAt":      _iso(plan.made_at),
+        "available":   plan.available,
+        "stopped":     plan.stopped,
+        "reservePct":  plan.reserve_pct,
+        "slotMinutes": SLOT_MINUTES,
+        "notInPlan":   list(NOT_IN_PLAN),
+        "sentences":   sentences(plan, tz),
+        "headline":    headline(plan, tz),
+        "summary":     None,
+        "runs":        [],
+        "slots":       [],
+    }
+    if head is None:
+        return out
+    out["summary"] = {
+        "from":         _iso(head["from"]),
+        "to":           _iso(head["to"]),
+        "socNowPct":    head["soc_now_pct"],
+        "fullNow":      head["full_now"],
+        "fullAt":       _iso(head["full_at"]) if head["full_at"] else None,
+        "fullAtLocal":  (spoken_time(head["full_at"], tz, plan.made_at)
+                         if head["full_at"] else None),
+        "lowestPct":    head["lowest_pct"],
+        "lowestAt":     _iso(head["lowest_at"]),
+        "lowestAtLocal": spoken_time(head["lowest_at"], tz, plan.made_at),
+        "highestPct":   head["highest_pct"],
+        "highestAt":    _iso(head["highest_at"]),
+        "endPct":       head["end_pct"],
+        "pvKwh":        head["pv_kwh"],
+        "houseKwh":     head["house_kwh"],
+        "importKwh":    head["import_kwh"],
+        "exportKwh":    head["export_kwh"],
+    }
+    for run in runs(plan):
+        out["runs"].append({
+            "action": run["action"], "what": ACTION_WORDS[run["action"]],
+            "start": _iso(run["start"]), "end": _iso(run["end"]),
+            "reason": run["reason"],
+            "socStartPct": run["soc_start_pct"], "socEndPct": run["soc_end_pct"],
+            "pvKwh": round(run["pv_kwh"], 2), "houseKwh": round(run["house_kwh"], 2),
+            "importKwh": round(run["import_kwh"], 2),
+            "exportKwh": round(run["export_kwh"], 2),
+        })
+    for slot in plan.slots:
+        out["slots"].append({
+            "start": _iso(slot.start), "end": _iso(slot.end),
+            "local": slot.start.astimezone(tz).strftime("%Y-%m-%d %H:%M"),
+            "action": slot.action,
+            "socStartPct": slot.soc_start_pct, "socEndPct": slot.soc_end_pct,
+            "pvKwh": slot.pv_kwh, "houseKwh": slot.house_kwh,
+            "importKwh": slot.import_kwh, "exportKwh": slot.export_kwh,
+            "batteryKwh": slot.battery_kwh,
+        })
+    return out
