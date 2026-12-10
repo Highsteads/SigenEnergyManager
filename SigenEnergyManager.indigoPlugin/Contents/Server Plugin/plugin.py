@@ -136,8 +136,9 @@
 #              Claude Fable 5.2 (5.150.26 - deep review batch I: closing fixes)
 #              Claude Fable 5.2 (5.150.27 - deep review batch J: two audit fixes)
 #              Claude Opus 5.5 (5.151.0 - inverter and plant alarms named in plain English, with two events)
-# Date:        07-12-2026 UK
-# Version:     5.151.0
+#              Claude Sonnet 5.5 (5.151.1 - Axle disagreement warning at 0.1 kWh)
+# Date:        10-12-2026 UK
+# Version:     5.151.1
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of
@@ -677,19 +678,18 @@ VPP_LEDGER_CHECK_INTERVAL = 21600  # 6 hours
 # hours is ample, and the walk costs ~1.6 s of the plugin's only thread.
 AXLE_MAIL_SCAN_INTERVAL   = 21600  # 6 hours
 AXLE_ACCOUNT_POLL_INTERVAL = 21600 # 6 hours — settlement moves in days, not minutes
-# How far our own in-window measurement may sit from what Axle settled before it
-# is treated as a fault rather than meter difference.
+# How far our own in-window measurement may sit from what Axle settled before
+# the plugin says so.
 #
-# MEASURED 06-09-2026 over the seven events Axle have settled and we drove:
-# every single one reads HIGH by 0.127 to 0.198 kWh, mean 0.172 - our inverter's
-# CT against the DCC settlement meter, consistently in the same direction.
-# Crucially the offset is ABSOLUTE and does not scale: the 8.0 kWh event of
-# 12-Aug diverges by +0.189, indistinguishable from the 4 kWh ones. So this is a
-# flat threshold, NOT a percentage - a proportional gate would have been fitted
-# to a pattern the data does not show. 1.0 kWh is about five times the largest
-# divergence ever observed, which is the margin a gate needs over its noise.
-# Re-measure if events much larger than 8 kWh ever appear.
-SETTLEMENT_DIVERGENCE_KWH = 1.0
+# MEASURED 10-12-2026 over every settled event with a measurement of ours (24):
+# the 17 Axle paid from the house meter (settled_via boundary_meter) differ by
+# 0.001 to 0.018 kWh, and the 7 they paid from the inverter's readings
+# (asset_readings) are all SHORT by 0.130 to 0.199 kWh, because those readings
+# run about four minutes late. 0.1 kWh sits between the two groups. It was 1.0
+# until 5.151.1, which let two short payments (3 and 5 December) pass unsaid.
+# The offset is absolute and does not scale (an 8 kWh event reads like a 4 kWh
+# one), so this is a flat figure, not a percentage.
+SETTLEMENT_DIVERGENCE_KWH = 0.1
 # Only look this far back. Older events pre-date self-drive and have no
 # measurement of ours to compare against, so scanning them would report the
 # absence of a record as a fault.

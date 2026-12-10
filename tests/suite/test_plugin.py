@@ -6498,7 +6498,7 @@ class TestSettlementDivergence(unittest.TestCase):
     # --- the real data must not cry wolf ---------------------------------
     def test_every_real_healthy_event_is_silent(self):
         for run, ours in self.REAL_HEALTHY:
-            p = self._p([self._ev(run=run, ours=ours, paid=ours - 0.17)])
+            p = self._p([self._ev(run=run, ours=ours, paid=ours - 0.005)])
             self.assertEqual(self._warn(p), [], f"run {run} / window {ours} should be silent")
 
     # --- the fault it exists for, with the real numbers -------------------
@@ -6527,7 +6527,7 @@ class TestSettlementDivergence(unittest.TestCase):
         gap is proportionally the same as an hour's 0.5. Without the fraction
         test the flat kWh alone would fire on a perfectly good event.
         Mutation-proven: dropping the fraction test survived until this case."""
-        msgs = self._warn(self._p([self._ev(run=20.0, ours=19.0, paid=18.83)]))
+        msgs = self._warn(self._p([self._ev(run=20.0, ours=19.0, paid=18.99)]))
         self.assertEqual(msgs, [], "95% inside is healthy however big the gap")
 
     def test_a_poor_fraction_on_a_trivial_amount_does_not_fire(self):
@@ -6563,6 +6563,19 @@ class TestSettlementDivergence(unittest.TestCase):
         self.assertEqual(len(msgs), 1)
         self.assertIn("settled a different amount", msgs[0])
 
+    def test_the_two_real_short_payments_fire(self):
+        """3 and 5 December 2026, paid from the inverter's readings: 0.148 and
+        0.199 kWh short. Both passed unsaid while the limit was 1.0."""
+        for run, ours, paid in ((4.18, 3.895, 3.747), (4.19, 4.007, 3.808)):
+            msgs = self._warn(self._p([self._ev(run=run, ours=ours, paid=paid)]))
+            self.assertEqual(len(msgs), 1, f"{ours} against {paid} should warn")
+            self.assertIn("settled a different amount", msgs[0])
+
+    def test_the_widest_real_meter_settled_gap_is_silent(self):
+        """21 November 2026, paid from the house meter, 0.018 kWh apart: the
+        widest of the 17 meter-settled events."""
+        self.assertEqual(self._warn(self._p([self._ev(run=4.18, ours=3.992, paid=4.01)])), [])
+
     def test_a_window_we_cannot_verify_is_reported_not_assumed_fine(self):
         """Snapshots lost, so our_kwh fell back to the run total and neither
         other check can speak. Absent is not agreement."""
@@ -6582,7 +6595,7 @@ class TestSettlementDivergence(unittest.TestCase):
         run, ours = self.REAL_FAILURE
         naive = datetime.now().replace(microsecond=0).isoformat()      # no offset
         msgs = self._warn(self._p([
-            self._ev(run=4.24, ours=4.00, paid=3.83, start=naive),
+            self._ev(run=4.24, ours=4.00, paid=3.99, start=naive),
             self._ev(run=run, ours=ours, paid=3.80),
         ]))
         self.assertEqual(len(msgs), 1)

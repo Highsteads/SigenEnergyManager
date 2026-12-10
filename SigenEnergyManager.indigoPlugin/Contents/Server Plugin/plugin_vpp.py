@@ -844,16 +844,16 @@ class VppMixin:
 
             # 2. THE METERS DISAGREE about the same hour. Different fault, and
             #    the flat threshold is right here: the offset is absolute and
-            #    does not scale (0.127 to 0.198 kWh across 4 to 8 kWh events).
+            #    does not scale (see SETTLEMENT_DIVERGENCE_KWH).
             if diff is not None and abs(diff) >= SETTLEMENT_DIVERGENCE_KWH:
                 warned.add(key)
                 short = "less" if diff > 0 else "more"
                 vpp_log(
                     f"[VPP] Axle settled a different amount from the one we measured. On "
                     f"{when} we recorded {ours:.2f} kWh inside the paid hour and they "
-                    f"settled {paid:.2f} kWh, {abs(diff):.2f} kWh {short}. The seven events "
-                    f"before this agreed to within 0.2 kWh, so a gap this size is worth "
-                    f"querying with them.", "WARNING")
+                    f"settled {paid:.2f} kWh, {abs(diff):.2f} kWh {short}. Events they pay "
+                    f"from the house meter normally agree with ours to within 0.02 kWh, "
+                    f"so a gap this size is worth querying with them.", "WARNING")
                 continue
 
             # 3. THEY PAID FOR A WINDOW WE HAVE NO MEASUREMENT OF. No floor on

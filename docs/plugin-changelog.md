@@ -21,6 +21,10 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## 5.151.1 (10-Dec-2026)
+
+`SETTLEMENT_DIVERGENCE_KWH` 1.0 -> 0.1. Measured on 24 settled events: boundary_meter differs 0.001 to 0.018 kWh, asset_readings is short by 0.130 to 0.199 kWh. The warning's wording no longer claims a 0.2 kWh agreement. Two tests added, three fixtures moved inside the new limit.
+
 ## v5.151.0 - 7 December 2026
 
 Inverter and plant alarms decoded into named alarms (competitor review wave 1, item 4). Reads only: no register write, and nothing in `flux_strategy`, `battery_manager`, the Flux supervisor, charge, sale or reserve logic is touched.
