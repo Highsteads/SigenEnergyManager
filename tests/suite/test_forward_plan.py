@@ -262,6 +262,38 @@ class TestTheSlots(unittest.TestCase):
             self.assertLessEqual(s.export_kwh, 2.0 + 1e-6, s)
             self.assertLessEqual(s.soc_end_pct, 100.0)
 
+    def test_spare_sun_through_the_rest_of_the_peak_is_held_to_the_limit_too(self):
+        """Running the house through the peak the battery takes no charge, so all
+        the spare sun goes to the grid, and the limit holds that as well."""
+        inputs = _inputs((17, 0), 20.0)
+        decision = replace(fs.plan(inputs), mode=fs.MODE_SUPPLY_HOUSE)
+        site = inputs.site
+        start = site.capacity_kwh * 0.5
+        energy, imported, exported, for_event = fp._slot_energy(
+            site, decision, start, 0.5, house=0.25, pv=3.0, event=0.0, free=False)
+        self.assertAlmostEqual(exported, 2.0, places=6)      # 4 kW for half an hour
+        self.assertEqual((energy, imported, for_event), (start, 0.0, 0.0))
+        _e, _i, small, _f = fp._slot_energy(
+            site, decision, start, 0.5, house=0.25, pv=1.0, event=0.0, free=False)
+        self.assertAlmostEqual(small, 0.75, places=6)
+
+    def test_a_later_stop_speaks_of_that_time_not_the_present(self):
+        real = fs.plan
+        count = []
+
+        def stops_later(i):
+            count.append(1)
+            decision = real(i)
+            if len(count) < 4:
+                return decision
+            return replace(decision, mode=fs.MODE_DEFER,
+                           reason="the published Flux rates do not reach the present moment")
+        with patch.object(fp.fs, "plan", side_effect=stops_later):
+            plan = fp.build(_inputs((10, 10), 60.0), 6)
+        self.assertEqual(len(plan.slots), 3)
+        self.assertIn("that time", plan.stopped)
+        self.assertNotIn("present moment", plan.stopped)
+
     def test_the_spare_sun_in_a_sale_counts_against_the_limit(self):
         d = datetime(*DAY, tzinfo=LONDON).date()
         sunny = FS._pv(d, 60.0, first_hour=8, last_hour=18)          # 6 kW until 6pm
@@ -326,6 +358,8 @@ class TestThePlanInWords(unittest.TestCase):
         self.assertEqual(fp._kwh(12.52), "13 kWh")
         self.assertEqual(fp._kwh(12.5), "13 kWh")
         self.assertEqual(fp._kwh(12.44), "12 kWh")
+        self.assertEqual(fp._kwh(12.46), "12 kWh")           # rounded once, not twice
+        self.assertEqual(fp._kwh(2.46), "2 kWh")
         self.assertEqual(fp._kwh(1.96), "2 kWh")
         self.assertEqual(fp._kwh(1.94), "1.9 kWh")
         self.assertEqual(fp._kwh(0.44), "0.4 kWh")
@@ -444,6 +478,25 @@ class TestThePlanAsData(unittest.TestCase):
             said.add(fp.lowest_words(head, LONDON, plan.made_at))
             self.assertIn("at about 2am.", fp.headline(plan, LONDON))
         self.assertEqual(said, {"2am"})
+
+    def test_a_plan_that_ends_below_its_low_point_says_both(self):
+        """The night's low is where the battery turns at 2am. A day later the plan
+        ends lower than that and still falling. The low named stays the 2am one,
+        the words say the end is lower, and the data carries the smallest figure."""
+        d = datetime(*DAY, tzinfo=LONDON).date()
+        plan = fp.build(_inputs((1, 30), 45.0), 24, later_pv=FS._pv(d, 20.0, days=5))
+        head = fp.summary(plan)
+        end = plan.slots[-1].soc_end_pct
+        self.assertEqual(head["lowest_at"].astimezone(LONDON).strftime("%H:%M"), "02:00")
+        self.assertGreater(head["lowest_pct"], end + 1.0)
+        self.assertTrue(head["falling_at_end"])
+        self.assertEqual(head["min_pct"], end)
+        self.assertEqual(fp.to_dict(plan, LONDON)["summary"]["minPct"], end)
+        text = " ".join(fp.sentences(plan, LONDON))
+        self.assertIn(f"It is lower still when the plan ends, at {fp._pct(end)}, and falling.",
+                      text)
+        self.assertIn(f"Lower still, {fp._pct(end)} and falling, when the plan ends.",
+                      fp.headline(plan, LONDON))
 
     def test_a_battery_that_only_falls_has_no_low_point(self):
         plan = fp.build(_inputs((19, 30), 80.0), 3)
@@ -589,6 +642,41 @@ class TestThePluginPublishesIt(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.p.data_dir,
                                                      plugin.FORWARD_PLAN_FILE)))
         self.assertEqual(len(self.dev.writes), writes)
+
+    def test_wanted_but_not_commissioned_says_so(self):
+        self.p.pluginPrefs["fluxCommissioned"] = False
+        self.p._forward_plan_refresh()
+        self.assertEqual(self.p.get_dashboard_plan()["stopped"],
+                         "the Flux strategy has not been commissioned")
+
+    def test_inputs_that_cannot_be_built_are_a_passing_fault(self):
+        self.p._forward_plan_refresh()
+        self.p._forward_plan_inputs = MagicMock(side_effect=RuntimeError("boom"))
+        self.p._forward_plan_refresh()                       # must not raise
+        out = self.p.get_dashboard_plan()
+        self.assertTrue(out["available"])
+        self.assertEqual(out["heldBecause"], "the planner's inputs could not be put together")
+        self.p._forward_plan_at -= plugin.FORWARD_PLAN_KEEP_S + 60
+        self.p._forward_plan_refresh()
+        self.assertFalse(self.p.get_dashboard_plan()["available"])
+
+    def test_a_held_plan_carries_who_has_the_inverter_now(self):
+        self.p.store["flux_owner_reason"] = ""
+        self.p._forward_plan_refresh()
+        self.p.store["flux_owner_reason"] = "a Happy Hour free import"
+        self.inputs = _inputs((10, 10), None)
+        self.p._forward_plan_refresh()
+        self.assertEqual(self.p.get_dashboard_plan()["standingAside"],
+                         "a Happy Hour free import")
+
+    def test_a_summary_too_long_for_a_state_is_cut_at_a_word(self):
+        short = "Running the house on its own until 4pm."
+        self.assertEqual(self.p._plan_summary_text(short), short)
+        long = " ".join(["standing"] * 60)
+        cut = self.p._plan_summary_text(long)
+        self.assertLessEqual(len(cut), 255)
+        self.assertTrue(cut.endswith("standing..."))
+        self.assertEqual(self.p._plan_summary_text(None), "")
 
     def test_a_missing_module_gives_its_own_reason(self):
         for name, words in (("_forward_plan", "the plan module could not be loaded"),

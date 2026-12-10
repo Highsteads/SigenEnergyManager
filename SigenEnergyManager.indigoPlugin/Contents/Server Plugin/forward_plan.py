@@ -219,8 +219,9 @@ def build(inputs, hours=DEFAULT_HOURS, later_pv=None):
     """The plan from `inputs.now` for up to `hours` hours. Never raises.
 
     `inputs` is the FluxInputs the supervisor would plan on right now. The first
-    slot's decision is therefore the decision the supervisor makes: the two
-    cannot disagree about the present.
+    slot's decision is therefore the one the planner gives the supervisor for
+    the same reading. (The plan can be up to five minutes old, and it does not
+    know whether something else has the inverter: the publisher adds that.)
 
     `later_pv` is the solar forecast for the slots after the first: the same
     forecast with the days after tomorrow added. The supervisor's own forecast
@@ -357,6 +358,7 @@ def summary(plan):
         "highest_at":     highest[0],
         "highest_is_now": highest[0] == slots[0].start,
         "end_pct":        slots[-1].soc_end_pct,
+        "min_pct":        min(level for _at, level in levels),
         "pv_kwh":         sum(s.pv_kwh for s in slots),
         "house_kwh":      sum(s.house_kwh for s in slots),
         "import_kwh":     sum(s.import_kwh for s in slots),
@@ -421,8 +423,10 @@ NOTHING_KWH = 0.05      # below this an amount of energy is "nothing"
 def _kwh(value):
     """A kWh figure as a person says it: "6 kWh", "0.4 kWh". Halves round up, so
     a figure and the total it belongs to are rounded the same way."""
-    tenths = int(float(value) * 10.0 + 0.5) / 10.0
-    return f"{int(tenths + 0.5)} kWh" if tenths >= 2.0 else f"{tenths:.1f} kWh"
+    value = float(value)
+    if value >= 1.95:                       # rounded once, from the figure itself
+        return f"{int(value + 0.5)} kWh"
+    return f"{int(value * 10.0 + 0.5) / 10.0:.1f} kWh"
 
 
 def _about(value):
@@ -558,6 +562,8 @@ def headline(plan, tz):
     else:
         text += (f". Lowest {_pct(head['lowest_pct'])} at about "
                  f"{spoken_time(head['lowest_at'], tz, made)}.")
+    if head["lowest_at"] is not None and head["end_pct"] < head["lowest_pct"]:
+        text += f" Lower still, {_pct(head['end_pct'])} and falling, when the plan ends."
     return text
 
 
@@ -600,6 +606,7 @@ def to_dict(plan, tz):
         # The low point: where the level turns, not the plan's moving end.
         # lowestAt is null when the battery falls from now to the end of the plan.
         "lowestPct":    head["lowest_pct"],
+        "minPct":       head["min_pct"],
         "lowestAt":     _iso(head["lowest_at"]) if head["lowest_at"] else None,
         "lowestAtLocal": lowest_words(head, tz, plan.made_at),
         "fallingAtEnd": head["falling_at_end"],

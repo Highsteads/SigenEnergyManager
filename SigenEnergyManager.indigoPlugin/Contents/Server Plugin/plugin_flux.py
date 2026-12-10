@@ -1613,8 +1613,10 @@ class FluxMixin:
             return "the Flux planner could not be loaded"
         if _london_tz() is None:
             return "the time zone could not be worked out"
-        if not self._flux_enabled():
+        if not _as_bool(self.pluginPrefs.get("fluxEnabled", False)):
             return "the Flux strategy is switched off"
+        if not self._flux_enabled():
+            return "the Flux strategy has not been commissioned"
         return ""
 
     def _forward_plan_refresh(self):
@@ -1632,12 +1634,16 @@ class FluxMixin:
             return
         tz = _london_tz()
         with self._state_lock:
-            inputs = self._forward_plan_inputs()
-            owner  = self.store.get("flux_owner_reason") or ""
+            owner = self.store.get("flux_owner_reason") or ""
+            try:
+                inputs, why = self._forward_plan_inputs(), "the inverter has not been read yet"
+            except Exception as exc:                    # noqa: BLE001
+                # A passing fault like any other: the last good plan is held, says
+                # why, and gives way to "no plan" after FORWARD_PLAN_KEEP_S.
+                self.logger.debug(f"[Plan] inputs could not be built: {exc!r}")
+                inputs, why = None, "the planner's inputs could not be put together"
             if inputs is None:
-                plan = _forward_plan.Plan(
-                    made_at=datetime.now(timezone.utc),
-                    stopped="the inverter has not been read yet")
+                plan = _forward_plan.Plan(made_at=datetime.now(timezone.utc), stopped=why)
             else:
                 plan = _forward_plan.build(inputs, FORWARD_PLAN_HOURS,
                                            later_pv=self._forward_plan_later_pv())
@@ -1664,7 +1670,8 @@ class FluxMixin:
                 age = time.time() - float(getattr(self, "_forward_plan_at", 0.0) or 0.0)
                 if 0 <= age <= FORWARD_PLAN_KEEP_S:
                     held = dict(held)
-                    held["heldBecause"] = plan.stopped
+                    held["heldBecause"]   = plan.stopped
+                    held["standingAside"] = owner
                     self._forward_plan_payload = held
                     self._forward_plan_write(held)
                     return
@@ -1673,6 +1680,14 @@ class FluxMixin:
                 self._forward_plan_at = time.time()
             self._forward_plan_write(payload)
             self._publish_plan_states(payload)
+
+    @staticmethod
+    def _plan_summary_text(headline, limit=255):
+        """The headline, cut at a word and marked when it is too long for a state."""
+        text = str(headline or "")
+        if len(text) <= limit:
+            return text
+        return text[:limit - 3].rsplit(" ", 1)[0] + "..."
 
     def _forward_plan_write(self, payload):
         """forward_plan.json, for anything that would rather read a file."""
@@ -1710,7 +1725,7 @@ class FluxMixin:
             full = ("full now" if head.get("fullNow")
                     else head.get("fullAtLocal") or "not in this plan")
             wanted = {
-                "planSummary":          str(payload.get("headline") or "")[:255],
+                "planSummary":          self._plan_summary_text(payload.get("headline")),
                 "planBatteryFullAt":    full,
                 "planBatteryLowestAt":  str(head.get("lowestAtLocal") or ""),
                 # Whole percent: the tenths move with every plan and mean nothing.
@@ -1721,7 +1736,7 @@ class FluxMixin:
             # "no figure", because an Integer state cannot be empty and 0% is a
             # real battery level.
             wanted = {
-                "planSummary":          str(payload.get("headline") or "")[:255],
+                "planSummary":          self._plan_summary_text(payload.get("headline")),
                 "planBatteryFullAt":    "",
                 "planBatteryLowestAt":  "",
                 "planBatteryLowestPct": -1,
