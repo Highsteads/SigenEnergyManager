@@ -1644,9 +1644,9 @@ class FluxMixin:
                 if not getattr(self, "_forward_plan_inputs_fault", False):
                     self._forward_plan_inputs_fault = True
                     self.logger.warning(
-                        f"[Plan] The plan ahead could not be worked out ({exc!r}). The "
-                        f"last plan stands for up to half an hour. Nothing the battery "
-                        f"does depends on the plan.")
+                        f"[Plan] The plan ahead could not be worked out ({exc!r}). A "
+                        f"plan made in the last half hour stands until it is that old. "
+                        f"Nothing the battery does depends on the plan.")
                 inputs, why = None, "the planner's inputs could not be put together"
             else:
                 self._forward_plan_inputs_fault = False

@@ -513,7 +513,7 @@ def sentences(plan, tz):
         low = (f"It falls all the way through this plan, to {_pct(head['end_pct'])} "
                f"at the end, {reserve}.")
     elif head["lowest_is_now"] and _ends_lower(head):
-        # It rises first, so "lowest now" would be true and no use: say the end.
+        # It rises or holds first, so "lowest now" would be true and no use: say the end.
         low = (f"It is at {_pct(head['lowest_pct'])} now and ends this plan lower, at "
                f"{_pct(head['end_pct'])} and still falling, {reserve}.")
     else:

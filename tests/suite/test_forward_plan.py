@@ -733,6 +733,9 @@ class TestThePluginPublishesIt(unittest.TestCase):
                          f"Then: {fresh['headline']}")
         self.assertEqual(len(held["sentences"]), len(fresh["sentences"]) + 1)
         self.assertIn("standing aside: a Happy Hour free import", held["sentences"][1])
+        # ... and in the device state, which is where a control page reads it.
+        self.assertTrue(self.dev.states["planSummary"].startswith(
+            "Standing aside for now: a Happy Hour free import. Then: "))
         # The owner goes: the held plan's words go back to the plan's own.
         self.p.store["flux_owner_reason"] = ""
         self.p._forward_plan_refresh()
