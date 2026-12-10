@@ -2938,6 +2938,18 @@ class BatteryManager:
         Conservative everywhere it can be: no forecast for the rest of today, a
         missing consumption profile (house taken as zero), or any error all answer
         False, which keeps the ordinary 95% target.
+
+        A MORNING BEHIND ITS FORECAST DOES NOT MAKE THE AFTERNOON SAFE (5.152.0).
+        The tracking factor may raise the forecast here and never lower it. This
+        house's mornings are shaded, so before noon the day runs behind a forecast
+        that does not know it, and the factor reads low on days whose afternoon
+        still goes over the line. On the forecast archive for September and
+        October 2026, with the forecast's hours put right, a factor allowed to
+        lower the forecast called the day safe at 10am on 10 of 30 days with an
+        hour over 4.5 kW still to come; held at one or above, on 3 (the old,
+        late hours: 2). Erring this way costs the last five points sold at the
+        export rate where they could have been banked; erring the other way
+        throws sun away. docs/solar-time-of-day.md has the figures.
         """
         try:
             if snapshot.tariff.tariff_key != TARIFF_FLUX:
@@ -2946,7 +2958,7 @@ class BatteryManager:
             now_hour  = local_now.replace(minute=0, second=0, microsecond=0)
             today     = local_now.strftime("%Y-%m-%d")
             scale     = (float(snapshot.bias_factor_today or 1.0)
-                         * float(snapshot.pv_tracking_factor or 1.0))
+                         * max(1.0, float(snapshot.pv_tracking_factor or 1.0)))
             today_p   = profile_for_weekday(snapshot, local_now.weekday()) or []
             profile   = today_p if len(today_p) == 48 else None
             seen = False

@@ -92,13 +92,14 @@ class TestWhichHourAFigureBelongsTo(unittest.TestCase):
 def _new_rows(day, actual_by_hour, forecast_by_hour, clipped_by_hour=None):
     """Rows as 5.152.0 writes them: one at the first tick of each local hour,
     carrying the day's totals so far and the base forecast for the hour just ended."""
-    rows, total, clipped = [], 0.0, 0.0
+    rows, total, clipped, fc = [], 0.0, 0.0, 0.0
     for hour in range(24):
         rows.append({"date": day, "hour": hour, "pv_today_kwh": round(total, 3),
-                     "clipped_min": round(clipped, 1), "forecast_kwh": 0.0,
+                     "clipped_min": round(clipped, 1), "forecast_kwh": round(fc, 3),
                      "fc_base_kwh": (forecast_by_hour.get(hour - 1, 0.0)
                                      if hour > 0 else None)})
         total   += actual_by_hour.get(hour, 0.0)
+        fc      += forecast_by_hour.get(hour, 0.0)       # the plugin's own running sum
         clipped += (clipped_by_hour or {}).get(hour, 0.0)
     return rows
 
@@ -297,12 +298,24 @@ class TestTheTableInWords(unittest.TestCase):
         self._check(ss.describe({}, 4) + ss.describe({}, 0))
 
 
-def _forecaster():
+# These tests are about hours, so they must not move with the day they are run
+# on: on a clock-change night the real clock puts every key an hour out.
+FIXED_NOW = _epoch(2026, 12, 10, 12, 0)            # a winter noon, GMT
+
+
+def _forecaster(case=None):
+    """A forecaster whose clock is FIXED_NOW. With a test case, time.time() in the
+    forecast module is pinned too, for that test."""
     tmp = _tmpdirs.mkdtemp()
     f = omf.OpenMeteoForecast(data_dir=tmp, latitude=51.5, longitude=-0.12,
                               optimiser_file=os.path.join(tmp, "o.json"))
     f.logger = MagicMock()
     f.blend_models = []                 # no model fetch: the raw buckets stand
+    f._now_local = lambda: datetime.fromtimestamp(FIXED_NOW, tz=LONDON)
+    if case is not None:
+        pin = patch.object(omf.time, "time", lambda: FIXED_NOW)
+        pin.start()
+        case.addCleanup(pin.stop)
     return f, tmp
 
 
@@ -313,8 +326,9 @@ def _fake_arrays(f, labels_and_gti):
 class TestTheForecastModule(unittest.TestCase):
 
     def setUp(self):
-        self.f, self.tmp = _forecaster()
+        self.f, self.tmp = _forecaster(self)
         self.today = self.f._now_local().strftime("%Y-%m-%d")
+        self.assertEqual(self.today, "2026-12-10")
         self.series = [(f"{self.today}T{hour:02d}:00", gti) for hour, gti in
                        ((9, 100.0), (10, 300.0), (11, 500.0), (12, 500.0),
                         (13, 300.0), (14, 100.0))]
@@ -649,7 +663,7 @@ class TestDaylightForAGridEvent(unittest.TestCase):
     called dark and the panels were curtailed in it."""
 
     def setUp(self):
-        self.f, _tmp = _forecaster()
+        self.f, _tmp = _forecaster(self)
         today = self.f._now_local().date()
         self.day = today.strftime("%Y-%m-%d")
         # Sun in the hours ending 09:00 to 15:00: up from 08:00 until 15:00.
@@ -687,6 +701,77 @@ class TestDaylightForAGridEvent(unittest.TestCase):
         self.p.latest_forecast_data = {}
         self.assertFalse(self.p._event_is_daytime(self._at(12, 0)))
         self.assertFalse(self.p._event_is_daytime(None))
+
+
+class TestAReplyThatStatesAnotherOffsetIsReported(unittest.TestCase):
+    """The hours are keyed on the offset at the fetch. The reply states its own.
+    A difference would put every hour out, so it is said, once a day."""
+
+    def setUp(self):
+        self.f, _tmp = _forecaster(self)                 # a winter noon: 0 expected
+
+    def _warnings(self):
+        return [c.args[0] for c in self.f.logger.warning.call_args_list]
+
+    def test_the_expected_offset_says_nothing(self):
+        self.f._check_reply_offset({"utc_offset_seconds": 0})
+        self.assertEqual(self._warnings(), [])
+
+    def test_another_offset_is_warned_of_once_a_day(self):
+        self.f._check_reply_offset({"utc_offset_seconds": 3600})
+        self.f._check_reply_offset({"utc_offset_seconds": 3600})
+        said = self._warnings()
+        self.assertEqual(len(said), 1)
+        self.assertIn("60 minutes ahead of UTC", said[0])
+        self.assertIn("keyed on 0", said[0])
+        self.assertTrue(said[0].isascii())
+
+    def test_a_reply_without_the_field_or_with_rubbish_says_nothing(self):
+        for data in ({}, {"utc_offset_seconds": None}, {"utc_offset_seconds": "x"},
+                     {"utc_offset_seconds": True}, None, []):
+            self.f._check_reply_offset(data)             # must not raise
+        self.assertEqual(self._warnings(), [])
+
+    def test_the_download_makes_the_check(self):
+        reply = MagicMock()
+        reply.status_code = 200
+        reply.json.return_value = {"utc_offset_seconds": 3600, "hourly": {
+            "time": ["2026-12-10T12:00"], "global_tilted_irradiance": [100.0]}}
+        with patch.object(omf.requests, "get", return_value=reply):
+            self.f._fetch_array(self.f.arrays[0])
+        self.assertEqual(len(self._warnings()), 1)
+
+
+class TestTheForecastSoFarReadsAKeyAsItsHoursStart(unittest.TestCase):
+    """_forecast_kwh_between feeds the tracking ratio. A key is the hour that
+    starts at it: read as the hour's end, the forecast so far runs an hour late."""
+
+    def setUp(self):
+        self.p = plugin.Plugin.__new__(plugin.Plugin)
+        self.p.latest_forecast_data = {
+            "biasFactor": 1.0,
+            "_hourly_p50_today": {"2026-12-10 11:00:00": 0, "2026-12-10 12:00:00": 2000,
+                                  "2026-12-10 13:00:00": 0}}
+
+    def _between(self, *hhmm):
+        (h0, m0), (h1, m1) = hhmm
+        return self.p._forecast_kwh_between(_epoch(2026, 12, 10, h0, m0),
+                                            _epoch(2026, 12, 10, h1, m1))
+
+    def test_the_energy_is_in_the_hour_after_the_key(self):
+        self.assertAlmostEqual(self._between((12, 0), (13, 0)), 2.0)
+        self.assertAlmostEqual(self._between((12, 0), (12, 30)), 1.0)
+        self.assertAlmostEqual(self._between((12, 45), (13, 30)), 0.5)
+
+    def test_none_of_it_is_in_the_hour_before(self):
+        self.assertEqual(self._between((11, 0), (12, 0)), 0.0)
+        self.assertEqual(self._between((13, 0), (14, 0)), 0.0)
+
+    def test_in_summer_the_key_is_still_the_clock_hour(self):
+        self.p.latest_forecast_data["_hourly_p50_today"] = {"2026-07-01 12:00:00": 2000}
+        noon_bst = _epoch(2026, 7, 1, 11, 0)                 # 12:00 on the clock
+        self.assertAlmostEqual(self.p._forecast_kwh_between(noon_bst, noon_bst + 3600), 2.0)
+        self.assertEqual(self.p._forecast_kwh_between(noon_bst - 3600, noon_bst), 0.0)
 
 
 class TestTheSumsStartAgainOnTheNewKeys(unittest.TestCase):
@@ -732,11 +817,49 @@ class TestTheSumsStartAgainOnTheNewKeys(unittest.TestCase):
         self.assertEqual(p.store["pv_track_hour_keys"], "start")
         self.assertEqual(p.store["pv_track_actual_kwh"], 0.0)
 
-    def test_the_marker_is_saved_and_restored_with_the_sums(self):
-        import inspect
-        import plugin_accounting
-        text = inspect.getsource(plugin_accounting)
-        self.assertGreaterEqual(text.count('"pv_track_hour_keys"'), 3)
+    SUMS = {"pv_track_actual_kwh": 3.0, "pv_track_forecast_kwh": 4.0,
+            "pv_track_clipped_min": 2.0, "pv_track_last_hour": 11}
+
+    def _through_a_restart(self, store, edit=None):
+        """Save with the real saver, load with the real loader, run one tick."""
+        import test_plugin_daily_energy as DE
+        today = plugin._local_today_str()
+        tmp = _tmpdirs.mkdtemp()
+
+        def make(extra):
+            p = DE._mk(tmp, {"today_date": today})
+            p.store.update(extra)
+            p.daily_energy = None
+            p._day_kwh = lambda _key: 6.0
+            p._forecast_kwh_between = lambda _a, _b: 0.0
+            p._pv_unclipped = lambda _data: True
+            p._record_pv_tracking_hour = lambda _today: None
+            return p
+        path = os.path.join(tmp, "accumulators.json")
+        plugin.Plugin._save_accumulators_locked(make(dict(store, pv_track_date=today)), path)
+        if edit:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            edit(data)
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(data, fh)
+        after = make({})
+        after._load_accumulators()
+        after._update_pv_tracking()
+        return after.store
+
+    def test_a_restart_keeps_the_marker_and_the_sums(self):
+        store = self._through_a_restart(dict(self.SUMS, pv_track_hour_keys="start"))
+        self.assertEqual(store["pv_track_hour_keys"], "start")
+        self.assertEqual(store["pv_track_actual_kwh"], 3.0)
+        self.assertEqual(store["pv_track_forecast_kwh"], 4.0)
+
+    def test_a_file_from_before_the_upgrade_starts_the_sums_again(self):
+        store = self._through_a_restart(dict(self.SUMS, pv_track_hour_keys="start"),
+                                        edit=lambda data: data.pop("pv_track_hour_keys"))
+        self.assertEqual(store["pv_track_hour_keys"], "start")
+        self.assertEqual(store["pv_track_actual_kwh"], 0.0)
+        self.assertEqual(store["pv_track_forecast_kwh"], 0.0)
 
 
 if __name__ == "__main__":

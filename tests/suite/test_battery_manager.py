@@ -1820,6 +1820,29 @@ class TestSolarOverflowFillsToFullOnFluxOnceClipRiskHasPassed(unittest.TestCase)
         bm, snap, _ = self._run(15, {**self.MIDDAY, **self.AFTERNOON})
         self.assertTrue(bm._flux_clip_risk_passed(snap))
 
+    def test_a_morning_behind_its_forecast_does_not_make_the_afternoon_safe(self):
+        """5.152.0. 4.0 kW forecast for 3pm is over the line once grossed up
+        (4.0 * 1.25 = 5.0 > 4.5). A tracking factor of 0.7 would bring it under
+        (3.5 kW). This house's mornings are shaded, so a low factor before noon
+        says little about the afternoon: it may not lower the forecast here."""
+        bm, snap, _ = self._run(11, {15: 4.0})
+        snap.pv_tracking_factor = 0.7
+        self.assertFalse(bm._flux_clip_risk_passed(snap))
+        snap.pv_tracking_factor = 1.0
+        self.assertFalse(bm._flux_clip_risk_passed(snap))
+
+    def test_a_morning_ahead_of_its_forecast_still_raises_the_afternoon(self):
+        bm, snap, _ = self._run(11, {15: 3.5})                 # 3.5 * 1.25 = 4.375: safe
+        self.assertTrue(bm._flux_clip_risk_passed(snap))
+        snap.pv_tracking_factor = 1.2                           # 4.2 * 1.25 = 5.25
+        self.assertFalse(bm._flux_clip_risk_passed(snap))
+
+    def test_the_day_bias_still_lowers_the_forecast(self):
+        """The bias factor is learnt over weeks of whole days, not one morning."""
+        bm, snap, _ = self._run(11, {15: 4.0})
+        snap.bias_factor_today = 0.85                           # 3.4 * 1.25 = 4.25: safe
+        self.assertTrue(bm._flux_clip_risk_passed(snap))
+
     def test_other_tariffs_and_storms_unchanged(self):
         for key in ("tracker", "agile", "iflux", "go"):
             with self.subTest(key=key):

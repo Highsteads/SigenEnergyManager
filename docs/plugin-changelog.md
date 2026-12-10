@@ -23,7 +23,7 @@ New entries go at the top, as they were kept in the file.
 
 ## 5.152.0 (10-Dec-2026)
 
-Competitor review wave 3: a published forward plan and the solar forecast's time of day. Nothing writes a register, and no constant in `flux_strategy` or `battery_manager` changed. What changes a decision is the hour each forecast figure is filed under; the evidence is in [Solar forecast, time of day](solar-time-of-day.md).
+Competitor review wave 3: a published forward plan and the solar forecast's time of day. Nothing writes a register, and no constant in `flux_strategy` or `battery_manager` changed. One line of `battery_manager` did: `_flux_clip_risk_passed` holds the tracking factor at one or above (below). What changes a decision is the hour each forecast figure is filed under; the evidence is in [Solar forecast, time of day](solar-time-of-day.md).
 
 **Solar hours (`solar_shape.py`, new; `openmeteo_forecast.py` 1.14).**
 - Open-Meteo's hourly radiation is the mean of the hour before the timestamp, and a reply carries one UTC offset, the one in force at the request. `hour_start_key(label, fetched_at)` gives the key of the London hour that ENDS at the label, through UTC. Both the raw path (`_fetch_all_arrays`) and the model path (`_add_model_rows(..., fetched_at=)`, fed by `_last_model_data_at`, the cache time or the download time) use it. `_local_key` is gone.
@@ -33,6 +33,9 @@ Competitor review wave 3: a published forward plan and the solar forecast's time
 - Learnt factors: `tracking_days()` reads `intraday_pv_tracking.json` (new rows by `fc_base_kwh`; old rows one hour on, both hours unclipped; the hour of the upgrade skipped), `hour_factors()` gives one factor per UTC hour from the 28 days before (shape only, at least 10 days and 1 kWh of forecast behind an hour, held to 0.5-1.5), `apply_factors()` moves energy between hours and keeps the day's Wh exactly. `APPLY_LEARNT_FACTORS = False`: learnt once a local day, carried on the forecast, shown by `menuShowSolarShape`, not applied. The replay showed no gain in the 2am target or the 4pm sale.
 - `plugin_profile._record_pv_tracking_hour` writes `fc_base_kwh` (None when the forecast is not today's or not on the new keys) through `_base_forecast_for_hour` (None too for an hour the forecast does not have).
 - `tools/solar_shape_backtest.py`: walk-forward check of the shipping path on a copy of the record.
+- `battery_manager._flux_clip_risk_passed`: the tracking factor may raise the forecast and never lower it (`max(1.0, pv_tracking_factor)`; the bias factor is untouched). On the right keys the morning factor reads low at this house (shaded mornings; mean 0.82 to 0.84 at 10am to noon in September and October against 1.02 to 1.07 on the old keys), and the check called the day safe with an hour over 4.5 kW still to come on 10 of 30 archive days at 10am; held at one or above, 3 (old keys 2). No day in November or December is called differently. Found by the second review.
+- `openmeteo_forecast._check_reply_offset`: one warning a day if a reply's `utc_offset_seconds` is not the offset its hours were keyed on. Changes nothing; it is a tripwire for the clock change of 28 March 2027.
+- Second-review test gaps closed: the marker through the real save and load, `_forecast_kwh_between` reading a key as its hour's start, the upgrade hour with a running forecast in the new rows, and the forecast tests' clock pinned (they failed if run on a clock-change night).
 
 **The plan ahead (`forward_plan.py`, new).**
 - `build(inputs, hours=24, later_pv=None)` steps in half hours to the next half-hour edge; every slot's action is `flux_strategy.plan()` asked with the clock at the slot's start, the battery level the plan has reached, the forecast's own flows and fresh ages. No second planner. A deferral at the first slot is "no plan" with the planner's reason; a later one ends the plan there with the reason. `day_rate_import_today` is carried only for today; a sale that reached its tail carries `sale_paused_at`, and a sale running again clears it, as the supervisor does. Never raises.
@@ -44,7 +47,7 @@ Competitor review wave 3: a published forward plan and the solar forecast's time
 - Devices.xml: `planSummary`, `planBatteryFullAt`, `planBatteryLowestAt` (String), `planBatteryLowestPct` (Integer, -1 for no plan) on batteryManager. MenuItems.xml: `menuShowPlan`, `menuShowSolarShape`.
 - Known limits, said in the plan itself: the daytime manager's moves outside the two windows, unannounced events and free hours, and tomorrow's prices where they differ (the plan prices tomorrow's slots from today's bands).
 
-Tests: `test_solar_shape.py` (59) and `test_forward_plan.py` (68); `test_review_2026_11_01_b` moved to the new keys. The new tests were checked by breaking the code they guard.
+Tests: `test_solar_shape.py` (67) and `test_forward_plan.py` (68), three in `test_battery_manager.py`; `test_review_2026_11_01_b` moved to the new keys. The new tests were checked by breaking the code they guard.
 
 ## 5.151.1 (10-Dec-2026)
 

@@ -1045,6 +1045,35 @@ class OpenMeteoForecast:
             bucket[key] = int(round(kwh / factor * 1000))
         return factor
 
+    def _check_reply_offset(self, data):
+        """Warn, once a day, when a reply's own clock offset is not the one its
+        hours are keyed on.
+
+        hour_start_key() takes the offset from the time of the fetch, because that
+        is what Open-Meteo was measured to stamp on a whole reply. The reply says
+        the offset itself (`utc_offset_seconds`). If the two ever differ, every
+        hourly figure would sit an hour out and nothing else would say so. Never
+        raises and changes nothing: it is a tripwire for the measured behaviour.
+        """
+        try:
+            stated = data.get("utc_offset_seconds") if isinstance(data, dict) else None
+            if stated is None or isinstance(stated, bool):
+                return
+            expected = _solar_shape.reply_offset(time.time())
+            if expected is None or int(stated) == int(expected.total_seconds()):
+                return
+            today = self._now_local().strftime("%Y-%m-%d")
+            if getattr(self, "_offset_warned_on", None) == today:
+                return
+            self._offset_warned_on = today
+            self.logger.warning(
+                f"[OpenMeteo] The forecast reply gives its clock as {int(stated) // 60} "
+                f"minutes ahead of UTC, and its hours were keyed on "
+                f"{int(expected.total_seconds()) // 60}. The hourly solar forecast may "
+                f"sit an hour out until this is looked at; the day totals are not affected.")
+        except Exception:                                    # noqa: BLE001
+            return
+
     def _add_model_rows(self, totals, array_cfg, times, values, fetched_at=None):
         """Add one array's GTI series to a {local key: kWh or None} dict, capped.
 
@@ -1388,6 +1417,7 @@ class OpenMeteoForecast:
                     f"[OpenMeteo] Malformed JSON for {array_cfg['name']}: {e}"
                 )
                 return self._served_fallback(fallback_data, fallback_at)
+            self._check_reply_offset(data)
             hourly = data.get("hourly", {})
             times  = hourly.get("time", [])
             gti    = hourly.get("global_tilted_irradiance", [])
