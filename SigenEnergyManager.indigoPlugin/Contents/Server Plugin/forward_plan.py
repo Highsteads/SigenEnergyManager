@@ -14,9 +14,17 @@
 #
 # Between decisions the energy moves as flux_strategy.walk() moves it (the sun
 # serves the house, then a promised export, then the battery; the battery serves
-# what the sun did not), with two things walk() leaves to its callers: the battery
-# stops serving the house at the floor the decision names, and what is bought and
-# sold is counted. tests/suite/test_forward_plan.py pins the two together.
+# what the sun did not), with three things walk() leaves to its callers: the
+# battery stops serving the house at the floor the decision names, what goes to
+# and comes from the grid is counted, and nothing passes the site's export limit.
+# tests/suite/test_forward_plan.py pins the two together.
+#
+# WHERE THE PLAN AND THE SUPERVISOR CAN DIFFER. The decisions are the planner's
+# own, but the plan steps in half hours and the supervisor every minute, so a
+# sale that ends at ten past is shown ending on the half hour; the plan assumes
+# every decision reaches the inverter at once, with no stand-down and nothing
+# else holding it; and the slots after the first read the forecast with the days
+# after tomorrow added (see build()).
 #
 # WHAT THE PLAN DOES NOT KNOW (said in the plan itself, see NOT_IN_PLAN):
 #   * the daytime manager's own moves outside the 2am and 4pm windows: exporting
@@ -79,8 +87,9 @@ class Slot:
     pv_kwh:        float
     house_kwh:     float
     import_kwh:    float
-    export_kwh:    float
+    export_kwh:    float      # everything sent to the grid, a promised export included
     battery_kwh:   float      # into the battery positive, out negative, battery side
+    event_kwh:     float = 0.0   # the part of export_kwh sent for a promised export
 
 
 @dataclass(frozen=True)
@@ -102,10 +111,19 @@ class Plan:
 # ============================================================
 
 def _slot_energy(site, decision, energy, hours, house, pv, event, free):
-    """(energy after, import kWh, export kWh) for one slot under one decision.
+    """(energy after, import kWh, export kWh, event export kWh) for one slot
+    under one decision.
 
     Mirrors flux_strategy.walk() step for step, adding the floor the battery
-    stops at and the grid totals. All figures are kWh; `energy` is battery side.
+    stops at, the grid totals and the site's export limit. All figures are kWh;
+    `energy` is battery side. The event export is part of the export figure.
+
+    THE EXPORT LIMIT. The inverter holds the meter at the site's limit whatever
+    the battery is asked for (flux_strategy._export_plan: full battery power is
+    requested and register 40038 caps the grid). So a sale moves at most the
+    limit to the grid, less the spare sun already going there, and the battery
+    gives the house's draw on top. Sun that neither the house, the battery nor
+    the limit can take is not generated, and is not counted as sold.
     """
     eff      = site.one_way_efficiency
     capacity = site.capacity_kwh
@@ -113,6 +131,7 @@ def _slot_energy(site, decision, energy, hours, house, pv, event, free):
     floor    = capacity * float(decision.household_floor_pct) / 100.0
     max_in   = site.charge_power_w / 1000.0 * hours
     max_out  = site.discharge_power_w / 1000.0 * hours
+    room     = max(0.0, site.export_limit_w / 1000.0 * hours)   # grid export left
     imported = 0.0
     exported = 0.0
 
@@ -131,22 +150,26 @@ def _slot_energy(site, decision, energy, hours, house, pv, event, free):
         energy   -= take
         out_left -= take
         exported += take * eff
+    for_event = exported
+    room = max(0.0, room - exported)
 
     free_step = free > 0 and event <= 0
 
     if mode == fs.MODE_EXPORT:
-        # The sale: the battery discharges at the planned power down to the level
-        # the decision holds back. It feeds the house first; the rest is sold, as
-        # is all the sun the house does not use (nothing charges during a sale).
+        # The sale. Nothing charges, so the spare sun goes to the grid first;
+        # the battery then feeds the house and fills what is left of the limit,
+        # down to the level the decision holds back.
+        sun_out    = min(surplus, room)
+        room      -= sun_out
         sell_floor = capacity * float(decision.discharge_cutoff_pct) / 100.0
         out = min(decision.discharge_limit_w / 1000.0 * hours, out_left,
-                  max(0.0, energy - sell_floor))
+                  max(0.0, energy - sell_floor), (house_rem + room) / eff)
         energy   -= out
         delivered = out * eff
         to_house  = min(delivered, house_rem)
         imported += house_rem - to_house
-        exported += (delivered - to_house) + surplus
-        return energy, imported, exported
+        exported += (delivered - to_house) + sun_out
+        return energy, imported, exported, for_event
 
     battery_serves = mode in (fs.MODE_SUPPLY_HOUSE, fs.MODE_SOLAR) and not free_step
     if battery_serves and house_rem > 0:
@@ -157,13 +180,13 @@ def _slot_energy(site, decision, energy, hours, house, pv, event, free):
 
     if mode == fs.MODE_SUPPLY_HOUSE:
         # Charge limit zero through the peak: spare sun goes to the grid.
-        exported += surplus
-        return energy, imported, exported
+        exported += min(surplus, room)
+        return energy, imported, exported, for_event
 
     # Spare sun charges the battery, within the charge rate and the room left.
     pv_in = min(surplus, max_in, max(0.0, capacity - energy) / eff)
     energy   += pv_in * eff
-    exported += surplus - pv_in
+    exported += min(surplus - pv_in, room)
 
     grid_in = 0.0
     if mode == fs.MODE_CHARGE:
@@ -175,7 +198,7 @@ def _slot_energy(site, decision, energy, hours, house, pv, event, free):
     if grid_in > 0:
         energy    = min(capacity, energy + grid_in * eff)
         imported += grid_in
-    return energy, imported, exported
+    return energy, imported, exported, for_event
 
 
 # ============================================================
@@ -192,21 +215,27 @@ def _next_edge(moment):
     return base + timedelta(hours=1)
 
 
-def build(inputs, hours=DEFAULT_HOURS):
+def build(inputs, hours=DEFAULT_HOURS, later_pv=None):
     """The plan from `inputs.now` for up to `hours` hours. Never raises.
 
     `inputs` is the FluxInputs the supervisor would plan on right now. The first
     slot's decision is therefore the decision the supervisor makes: the two
     cannot disagree about the present.
+
+    `later_pv` is the solar forecast for the slots after the first: the same
+    forecast with the days after tomorrow added. The supervisor's own forecast
+    stops at the end of tomorrow, which is all it needs today. Asked about 2am
+    tomorrow, the planner looks a day past that, so without the further days
+    every plan made after 2am would stop at 2am tomorrow, before the charge.
     """
     try:
-        return _build(inputs, hours)
+        return _build(inputs, hours, later_pv)
     except Exception as exc:                                    # noqa: BLE001
         made = getattr(inputs, "now", None) or datetime.now(timezone.utc)
         return Plan(made_at=made, stopped=f"the plan could not be worked out ({exc})")
 
 
-def _build(inputs, hours):
+def _build(inputs, hours, later_pv=None):
     now = inputs.now.astimezone(timezone.utc)
     hours = max(1.0, min(float(hours), float(MAX_HOURS)))
     horizon = now + timedelta(hours=hours)
@@ -220,6 +249,7 @@ def _build(inputs, hours):
     tz       = inputs.local_tz
     today    = now.astimezone(tz).date()
     paused   = inputs.sale_paused_at
+    pv_later = later_pv if later_pv is not None else inputs.pv
     slots    = []
     stopped  = ""
     cursor   = now
@@ -229,10 +259,10 @@ def _build(inputs, hours):
         if cursor > now:
             soc = max(0.0, min(100.0, energy / capacity * 100.0))
             span_h  = (end - cursor).total_seconds() / 3600.0
-            pv_w    = inputs.pv.kwh_between(cursor, end) / span_h * 1000.0
+            pv_w    = pv_later.kwh_between(cursor, end) / span_h * 1000.0
             house_w = inputs.house.kwh_between(cursor, end) / span_h * 1000.0
             decision = fs.plan(replace(
-                inputs, now=cursor, soc_pct=soc,
+                inputs, now=cursor, soc_pct=soc, pv=pv_later,
                 flows=fs.FluxFlows(pv_w=pv_w, house_w=house_w,
                                    grid_w=house_w - pv_w),
                 telemetry_age_s=0.0, flows_age_s=0.0,
@@ -241,20 +271,24 @@ def _build(inputs, hours):
                                        and cursor.astimezone(tz).date() == today),
                 sale_paused_at=paused))
             if decision.deferred:
-                stopped = _why(decision.reason)
+                stopped = _why(decision.reason).replace("the present moment", "that time")
                 break
         # The supervisor keeps the time a sale stopped for being too small and
-        # hands it back; the planner itself checks it belongs to the current peak.
+        # hands it back, and forgets it once a sale is running again
+        # (plugin_flux._flux_supervisor_step). The planner itself checks the time
+        # belongs to the current peak.
         if decision.sale_tail:
             paused = cursor
+        elif decision.mode == fs.MODE_EXPORT:
+            paused = None
 
         span_h = (end - cursor).total_seconds() / 3600.0
         house  = inputs.house.kwh_between(cursor, end)
-        pv     = inputs.pv.kwh_between(cursor, end)
+        pv     = (pv_later if cursor > now else inputs.pv).kwh_between(cursor, end)
         event  = fs.commitment_energy_kwh(inputs.commitments, cursor, end, "export")
         free   = fs.commitment_energy_kwh(inputs.commitments, cursor, end, "import")
         before = energy
-        energy, imported, exported = _slot_energy(
+        energy, imported, exported, for_event = _slot_energy(
             site, decision, energy, span_h, house, pv, event, free)
         energy = max(0.0, min(capacity, energy))
         slots.append(Slot(
@@ -264,7 +298,7 @@ def _build(inputs, hours):
             soc_end_pct=round(energy / capacity * 100.0, 1),
             pv_kwh=round(pv, 3), house_kwh=round(house, 3),
             import_kwh=round(imported, 3), export_kwh=round(exported, 3),
-            battery_kwh=round(energy - before, 3)))
+            battery_kwh=round(energy - before, 3), event_kwh=round(for_event, 3)))
         cursor = end
     return Plan(made_at=now, slots=slots, stopped=stopped,
                 reserve_pct=fs.reserve_floor_pct(site))
@@ -286,28 +320,48 @@ def summary(plan):
 
     full_at is None when the battery does not reach FULL_PCT in the plan, and
     full_now says it is there already.
+
+    THE LOW POINT is where the level stops falling and turns, not simply the
+    smallest figure in the plan. A plan cut off while the battery is still
+    falling has its smallest figure at its own moving end: a time that changes
+    with every plan and is not a low at all. So a final fall is left out
+    (`falling_at_end`), and the low point is the lowest level before it. When
+    the battery falls from now to the end there is no low point: lowest_at is
+    None and lowest_pct is the level at the end.
     """
     if not plan.available:
         return None
-    slots   = plan.slots
-    lowest  = min(slots, key=lambda s: s.soc_end_pct)
-    highest = max(slots, key=lambda s: s.soc_end_pct)
+    slots  = plan.slots
+    levels = [(slots[0].start, slots[0].soc_start_pct)] + [(s.end, s.soc_end_pct) for s in slots]
+    highest = max(levels, key=lambda p: p[1])
+    turn = len(levels) - 1                  # where the final fall starts
+    while turn > 0 and levels[turn - 1][1] > levels[turn][1]:
+        turn -= 1
+    falling_at_end = turn < len(levels) - 1
+    if falling_at_end and turn == 0:
+        lowest = (None, levels[-1][1])
+    else:
+        lowest = min(levels[:turn + 1], key=lambda p: p[1])
     full_at = next((s.end for s in slots if s.soc_end_pct >= FULL_PCT), None)
     return {
-        "from":          slots[0].start,
-        "to":            slots[-1].end,
-        "soc_now_pct":   slots[0].soc_start_pct,
-        "full_now":      slots[0].soc_start_pct >= FULL_PCT,
-        "full_at":       full_at,
-        "lowest_pct":    lowest.soc_end_pct,
-        "lowest_at":     lowest.end,
-        "highest_pct":   highest.soc_end_pct,
-        "highest_at":    highest.end,
-        "end_pct":       slots[-1].soc_end_pct,
-        "pv_kwh":        round(sum(s.pv_kwh for s in slots), 1),
-        "house_kwh":     round(sum(s.house_kwh for s in slots), 1),
-        "import_kwh":    round(sum(s.import_kwh for s in slots), 1),
-        "export_kwh":    round(sum(s.export_kwh for s in slots), 1),
+        "from":           slots[0].start,
+        "to":             slots[-1].end,
+        "soc_now_pct":    slots[0].soc_start_pct,
+        "full_now":       slots[0].soc_start_pct >= FULL_PCT,
+        "full_at":        full_at,
+        "lowest_pct":     lowest[1],
+        "lowest_at":      lowest[0],
+        "lowest_is_now":  lowest[0] is not None and lowest[0] == slots[0].start,
+        "falling_at_end": falling_at_end,
+        "highest_pct":    highest[1],
+        "highest_at":     highest[0],
+        "highest_is_now": highest[0] == slots[0].start,
+        "end_pct":        slots[-1].soc_end_pct,
+        "pv_kwh":         sum(s.pv_kwh for s in slots),
+        "house_kwh":      sum(s.house_kwh for s in slots),
+        "import_kwh":     sum(s.import_kwh for s in slots),
+        "export_kwh":     sum(s.export_kwh for s in slots),
+        "event_kwh":      sum(s.event_kwh for s in slots),
     }
 
 
@@ -321,7 +375,7 @@ def runs(plan):
             run["soc_end_pct"] = slot.soc_end_pct
             run["low_pct"]     = min(run["low_pct"], slot.soc_end_pct)
             run["high_pct"]    = max(run["high_pct"], slot.soc_end_pct)
-            for key in ("pv_kwh", "house_kwh", "import_kwh", "export_kwh"):
+            for key in ("pv_kwh", "house_kwh", "import_kwh", "export_kwh", "event_kwh"):
                 run[key] += getattr(slot, key)
         else:
             out.append({
@@ -332,15 +386,17 @@ def runs(plan):
                 "high_pct": max(slot.soc_start_pct, slot.soc_end_pct),
                 "pv_kwh": slot.pv_kwh, "house_kwh": slot.house_kwh,
                 "import_kwh": slot.import_kwh, "export_kwh": slot.export_kwh,
+                "event_kwh": slot.event_kwh,
             })
     return out
 
 
 def spoken_time(moment, tz, relative_to=None):
-    """A time as a person says it: "2am", "4:30pm", "midnight", "2am tomorrow"."""
+    """A time as a person says it: "2am", "4:30pm", "midnight tonight", "2am tomorrow"."""
     local = moment.astimezone(tz)
     hour, minute = local.hour, local.minute
-    if hour == 0 and minute == 0:
+    midnight = hour == 0 and minute == 0
+    if midnight:
         text = "midnight"
     elif hour == 12 and minute == 0:
         text = "12 noon"
@@ -351,15 +407,27 @@ def spoken_time(moment, tz, relative_to=None):
     if relative_to is not None:
         days = (local.date() - relative_to.astimezone(tz).date()).days
         if days == 1:
-            text += " tomorrow"
+            # The midnight that starts tomorrow is tonight's: "midnight tomorrow"
+            # reads as the one a day later.
+            text += " tonight" if midnight else " tomorrow"
         elif days > 1:
             text += f" on {local:%A}"
     return text
 
 
+NOTHING_KWH = 0.05      # below this an amount of energy is "nothing"
+
+
 def _kwh(value):
-    """A kWh figure as a person says it: "6 kWh", "0.4 kWh"."""
-    return f"{value:.0f} kWh" if value >= 2.0 else f"{value:.1f} kWh"
+    """A kWh figure as a person says it: "6 kWh", "0.4 kWh". Halves round up, so
+    a figure and the total it belongs to are rounded the same way."""
+    tenths = int(float(value) * 10.0 + 0.5) / 10.0
+    return f"{int(tenths + 0.5)} kWh" if tenths >= 2.0 else f"{tenths:.1f} kWh"
+
+
+def _about(value):
+    """"about 6 kWh", or "nothing" for an amount too small to name."""
+    return "nothing" if value < NOTHING_KWH else f"about {_kwh(value)}"
 
 
 def _pct(value):
@@ -384,11 +452,13 @@ def sentences(plan, tz):
         line  = f"From {start} to {end}: {words}."
         a, b  = run["soc_start_pct"], run["soc_end_pct"]
         if run["action"] == ACTION_CHARGE:
-            line += (f" The battery goes from {_pct(a)} to {_pct(b)}, buying about "
-                     f"{_kwh(run['import_kwh'])}.")
+            line += f" The battery goes from {_pct(a)} to {_pct(b)}"
+            line += (f", buying about {_kwh(run['import_kwh'])}."
+                     if run["import_kwh"] >= NOTHING_KWH else ".")
         elif run["action"] == ACTION_SELL:
-            line += (f" The battery goes from {_pct(a)} to {_pct(b)}, selling about "
-                     f"{_kwh(run['export_kwh'])}.")
+            line += f" The battery goes from {_pct(a)} to {_pct(b)}"
+            line += (f", selling about {_kwh(run['export_kwh'])}."
+                     if run["export_kwh"] >= NOTHING_KWH else ".")
         elif run["action"] == ACTION_HOLD:
             line += f" The battery stays at about {_pct(b)}."
         else:
@@ -403,31 +473,46 @@ def sentences(plan, tz):
             else:
                 line += f" The battery goes from {_pct(a)} to {_pct(b)}"
             extras = []
+            spare_sun = run["export_kwh"] - run["event_kwh"]
             if run["pv_kwh"] >= 0.5:
                 extras.append(f"about {_kwh(run['pv_kwh'])} of sun is forecast")
             if run["import_kwh"] >= 0.5:
-                extras.append(f"about {_kwh(run['import_kwh'])} is bought")
-            if run["export_kwh"] >= 0.5:
-                extras.append(f"about {_kwh(run['export_kwh'])} of spare sun goes "
-                              f"to the grid")
+                extras.append(f"about {_kwh(run['import_kwh'])} comes from the grid")
+            if run["event_kwh"] >= 0.5:
+                extras.append(f"about {_kwh(run['event_kwh'])} goes to the grid for "
+                              f"a grid event")
+            if spare_sun >= 0.5:
+                extras.append(f"about {_kwh(spare_sun)} of spare sun goes to the grid")
             line += ("; " + _join(extras) + "." if extras else ".")
         lines.append(line)
     if head["full_now"]:
-        full = "The battery is full now"
+        full = "The battery is full now."
     elif head["full_at"] is not None:
-        full = f"The battery is full at about {spoken_time(head['full_at'], tz, made)}"
+        full = f"The battery is full at about {spoken_time(head['full_at'], tz, made)}."
+    elif head["highest_is_now"]:
+        full = (f"The battery does not fill in this plan: it is at its highest now, "
+                f"at {_pct(head['highest_pct'])}.")
     else:
         full = (f"The battery does not fill in this plan: the most it holds is "
                 f"{_pct(head['highest_pct'])}, at about "
-                f"{spoken_time(head['highest_at'], tz, made)}")
-    lines.append(f"{full}. It is lowest at about "
-                 f"{spoken_time(head['lowest_at'], tz, made)}, at "
-                 f"{_pct(head['lowest_pct'])}, against a reserve of "
-                 f"{_pct(plan.reserve_pct)}.")
-    lines.append(f"Over the whole plan the house uses about {_kwh(head['house_kwh'])}, "
-                 f"the sun gives about {_kwh(head['pv_kwh'])}, about "
-                 f"{_kwh(head['import_kwh'])} is bought and about "
-                 f"{_kwh(head['export_kwh'])} is sold.")
+                f"{spoken_time(head['highest_at'], tz, made)}.")
+    reserve = f"against a reserve of {_pct(plan.reserve_pct)}"
+    if head["lowest_at"] is None:
+        low = (f"It falls all the way through this plan, to {_pct(head['end_pct'])} "
+               f"at the end, {reserve}.")
+    else:
+        when = ("now" if head["lowest_is_now"]
+                else f"at about {spoken_time(head['lowest_at'], tz, made)}")
+        low = f"It is lowest {when}, at {_pct(head['lowest_pct'])}, {reserve}."
+        if head["falling_at_end"] and head["end_pct"] < head["lowest_pct"]:
+            low += (f" It is lower still when the plan ends, at "
+                    f"{_pct(head['end_pct'])}, and falling.")
+    lines.append(f"{full} {low}")
+    sun = ("no sun is forecast" if head["pv_kwh"] < NOTHING_KWH
+           else f"about {_kwh(head['pv_kwh'])} of sun is forecast")
+    lines.append(f"Over the whole plan the house uses {_about(head['house_kwh'])}, "
+                 f"{sun}, {_about(head['import_kwh'])} comes from the grid and "
+                 f"{_about(head['export_kwh'])} goes to it.")
     if plan.stopped:
         lines.append(f"The plan stops at {spoken_time(head['to'], tz, made)} because "
                      f"{plan.stopped}.")
@@ -444,6 +529,16 @@ def _join(items):
     return ", ".join(items[:-1]) + " and " + items[-1]
 
 
+def lowest_words(head, tz, made):
+    """When the battery is lowest, for a device state: "2am tomorrow", "now", or
+    "after this plan ends" when it is still falling at the end."""
+    if head["lowest_at"] is None:
+        return "after this plan ends"
+    if head["lowest_is_now"]:
+        return "now"
+    return spoken_time(head["lowest_at"], tz, made)
+
+
 def headline(plan, tz):
     """One sentence for a device state: what happens next and where the battery goes."""
     if not plan.available:
@@ -456,8 +551,13 @@ def headline(plan, tz):
     if len(joined) > 1:
         text += f", then {ACTION_WORDS[joined[1]['action']]}"
     head = summary(plan)
-    text += (f". Lowest {_pct(head['lowest_pct'])} at about "
-             f"{spoken_time(head['lowest_at'], tz, made)}.")
+    if head["lowest_at"] is None:
+        text += f". Still falling when the plan ends, at {_pct(head['end_pct'])}."
+    elif head["lowest_is_now"]:
+        text += f". Lowest now, at {_pct(head['lowest_pct'])}."
+    else:
+        text += (f". Lowest {_pct(head['lowest_pct'])} at about "
+                 f"{spoken_time(head['lowest_at'], tz, made)}.")
     return text
 
 
@@ -497,16 +597,20 @@ def to_dict(plan, tz):
         "fullAt":       _iso(head["full_at"]) if head["full_at"] else None,
         "fullAtLocal":  (spoken_time(head["full_at"], tz, plan.made_at)
                          if head["full_at"] else None),
+        # The low point: where the level turns, not the plan's moving end.
+        # lowestAt is null when the battery falls from now to the end of the plan.
         "lowestPct":    head["lowest_pct"],
-        "lowestAt":     _iso(head["lowest_at"]),
-        "lowestAtLocal": spoken_time(head["lowest_at"], tz, plan.made_at),
+        "lowestAt":     _iso(head["lowest_at"]) if head["lowest_at"] else None,
+        "lowestAtLocal": lowest_words(head, tz, plan.made_at),
+        "fallingAtEnd": head["falling_at_end"],
         "highestPct":   head["highest_pct"],
         "highestAt":    _iso(head["highest_at"]),
         "endPct":       head["end_pct"],
-        "pvKwh":        head["pv_kwh"],
-        "houseKwh":     head["house_kwh"],
-        "importKwh":    head["import_kwh"],
-        "exportKwh":    head["export_kwh"],
+        "pvKwh":        round(head["pv_kwh"], 1),
+        "houseKwh":     round(head["house_kwh"], 1),
+        "importKwh":    round(head["import_kwh"], 1),
+        "exportKwh":    round(head["export_kwh"], 1),
+        "eventExportKwh": round(head["event_kwh"], 1),
     }
     for run in runs(plan):
         out["runs"].append({
@@ -517,6 +621,7 @@ def to_dict(plan, tz):
             "pvKwh": round(run["pv_kwh"], 2), "houseKwh": round(run["house_kwh"], 2),
             "importKwh": round(run["import_kwh"], 2),
             "exportKwh": round(run["export_kwh"], 2),
+            "eventExportKwh": round(run["event_kwh"], 2),
         })
     for slot in plan.slots:
         out["slots"].append({
@@ -526,6 +631,6 @@ def to_dict(plan, tz):
             "socStartPct": slot.soc_start_pct, "socEndPct": slot.soc_end_pct,
             "pvKwh": slot.pv_kwh, "houseKwh": slot.house_kwh,
             "importKwh": slot.import_kwh, "exportKwh": slot.export_kwh,
-            "batteryKwh": slot.battery_kwh,
+            "batteryKwh": slot.battery_kwh, "eventExportKwh": slot.event_kwh,
         })
     return out

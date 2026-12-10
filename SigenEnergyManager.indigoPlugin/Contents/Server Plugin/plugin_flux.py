@@ -1594,13 +1594,43 @@ class FluxMixin:
             return None
         return self._flux_inputs(observed, read_at)
 
+    def _forward_plan_later_pv(self):
+        """The solar forecast for the plan's later slots: the supervisor's own,
+        with the days after tomorrow added. None when it cannot be built, and
+        the plan then uses the supervisor's and stops where that runs out."""
+        try:
+            return self._flux_pv_forecast(include_ahead=True)
+        except Exception as exc:                        # noqa: BLE001
+            self.logger.debug(f"[Plan] no forecast beyond tomorrow: {exc!r}")
+            return None
+
+    def _forward_plan_unavailable(self):
+        """Why no plan can be made at all, or "". Checked before any inputs are
+        built, so a strategy that is switched off does no planning work."""
+        if _forward_plan is None:
+            return "the plan module could not be loaded"
+        if not FLUX_AVAILABLE:
+            return "the Flux planner could not be loaded"
+        if _london_tz() is None:
+            return "the time zone could not be worked out"
+        if not self._flux_enabled():
+            return "the Flux strategy is switched off"
+        return ""
+
     def _forward_plan_refresh(self):
         """Work the plan out again and publish it. Self-locking; never commands."""
-        if not FLUX_AVAILABLE or _forward_plan is None:
+        why_not = self._forward_plan_unavailable()
+        if why_not:
+            # Not a passing fault: nothing is held over from an earlier plan.
+            payload = self._forward_plan_none(why_not)
+            with _FORWARD_PLAN_PUBLISH_LOCK:
+                if getattr(self, "_forward_plan_payload", None) == payload:
+                    return                              # said already; nothing to rewrite
+                self._forward_plan_payload = payload
+                self._forward_plan_write(payload)
+                self._publish_plan_states(payload)
             return
         tz = _london_tz()
-        if tz is None:
-            return
         with self._state_lock:
             inputs = self._forward_plan_inputs()
             owner  = self.store.get("flux_owner_reason") or ""
@@ -1609,28 +1639,55 @@ class FluxMixin:
                     made_at=datetime.now(timezone.utc),
                     stopped="the inverter has not been read yet")
             else:
-                plan = _forward_plan.build(inputs, FORWARD_PLAN_HOURS)
+                plan = _forward_plan.build(inputs, FORWARD_PLAN_HOURS,
+                                           later_pv=self._forward_plan_later_pv())
         payload = _forward_plan.to_dict(plan, tz)
         payload["standingAside"] = owner
         payload["heldBecause"]   = ""
-        held = getattr(self, "_forward_plan_payload", None)
-        if not plan.available and held and held.get("available"):
-            # A missed reading or a late forecast must not blank a plan that was
-            # good a few minutes ago. The older plan stands, and says why.
-            age = time.time() - float(getattr(self, "_forward_plan_at", 0.0) or 0.0)
-            if 0 <= age <= FORWARD_PLAN_KEEP_S:
-                held = dict(held)
-                held["heldBecause"] = plan.stopped
-                self._forward_plan_payload = held
-                return
-        self._forward_plan_payload = payload
-        if plan.available:
-            self._forward_plan_at = time.time()
+        if owner and plan.available:
+            # The plan is what the Flux controller does once it has the inverter.
+            # While something else has it, say so where the plan is read.
+            aside = (f"Right now the Flux controller is standing aside: {owner}. "
+                     f"The plan is what it does once that ends.")
+            payload["sentences"] = (payload["sentences"][:1] + [aside]
+                                    + payload["sentences"][1:])
+            payload["headline"] = f"Standing aside for now: {owner}. Then: {payload['headline']}"
+        # A missed reading or a late forecast must not blank a plan that was good
+        # a few minutes ago: the older plan stands, and says why. A plan refused
+        # because the tariff is no longer Flux, or the strategy is not
+        # commissioned, is not a passing fault and is not held over.
+        passing = inputs is None or (inputs.enabled and inputs.commissioned
+                                     and inputs.tariff_verified)
+        with _FORWARD_PLAN_PUBLISH_LOCK:
+            held = getattr(self, "_forward_plan_payload", None)
+            if not plan.available and passing and held and held.get("available"):
+                age = time.time() - float(getattr(self, "_forward_plan_at", 0.0) or 0.0)
+                if 0 <= age <= FORWARD_PLAN_KEEP_S:
+                    held = dict(held)
+                    held["heldBecause"] = plan.stopped
+                    self._forward_plan_payload = held
+                    self._forward_plan_write(held)
+                    return
+            self._forward_plan_payload = payload
+            if plan.available:
+                self._forward_plan_at = time.time()
+            self._forward_plan_write(payload)
+            self._publish_plan_states(payload)
+
+    def _forward_plan_write(self, payload):
+        """forward_plan.json, for anything that would rather read a file."""
         try:
             _atomic_write_json(os.path.join(self.data_dir, FORWARD_PLAN_FILE), payload)
         except Exception as exc:                        # noqa: BLE001
             self.logger.debug(f"[Plan] could not write {FORWARD_PLAN_FILE}: {exc}")
-        self._publish_plan_states(payload)
+
+    @staticmethod
+    def _forward_plan_none(why):
+        """The payload for "no plan", with the reason. Same keys as a plan."""
+        return {"version": 1, "available": False, "slots": [], "runs": [],
+                "summary": None, "standingAside": "", "heldBecause": "",
+                "stopped": why, "headline": f"No plan: {why}.",
+                "sentences": [f"There is no plan at the moment: {why}."]}
 
     def get_dashboard_plan(self):
         """The /api/plan payload: the plan as last worked out (forward_plan.to_dict),
@@ -1639,12 +1696,7 @@ class FluxMixin:
         payload = getattr(self, "_forward_plan_payload", None)
         if payload:
             return payload
-        return {"version": 1, "available": False, "slots": [], "runs": [],
-                "summary": None, "standingAside": "", "heldBecause": "",
-                "stopped": "the plan has not been worked out yet",
-                "headline": "No plan: the plan has not been worked out yet.",
-                "sentences": ["There is no plan at the moment: the plan has not "
-                              "been worked out yet."]}
+        return self._forward_plan_none("the plan has not been worked out yet")
 
     def _publish_plan_states(self, payload):
         """The plan's headline facts as Battery Manager states. Written only when

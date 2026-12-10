@@ -90,23 +90,66 @@ class TestOnePlanner(unittest.TestCase):
     def test_a_sale_that_reached_its_end_is_remembered_for_the_rest_of_the_peak(self):
         """The supervisor records when a sale tails off and tells the planner, so a
         few minutes of house load do not restart it. The plan must do the same."""
-        inputs = _inputs((16, 0), 95.0)
+        inputs = _inputs((16, 0), 60.0)
+        calls = self._spied(inputs, 4)
+        tails = [n for n, (_now, _paused, _mode, tail) in enumerate(calls) if tail]
+        self.assertTrue(tails, "the fixture must reach the end of a sale")
+        first = tails[0]
+        self.assertIsNone(calls[first][1])
+        self.assertEqual(calls[first + 1][1], calls[first][0])
+        for _now, paused, _mode, _tail in calls[first + 1:]:
+            self.assertIsNotNone(paused)
+
+    def _spied(self, inputs, hours, **kwargs):
         calls = []
         real = fs.plan
 
         def spy(i):
             decision = real(i)
-            calls.append((i.now, i.sale_paused_at, decision.sale_tail))
+            calls.append((i.now, i.sale_paused_at, decision.mode, decision.sale_tail))
             return decision
         with patch.object(fp.fs, "plan", side_effect=spy):
-            fp.build(inputs, 4)
-        tails = [n for n, (_now, _paused, tail) in enumerate(calls) if tail]
-        self.assertTrue(tails, "the fixture must reach the end of a sale")
-        first = tails[0]
-        self.assertIsNone(calls[first][1])
-        self.assertEqual(calls[first + 1][1], calls[first][0])
-        for _now, paused, _tail in calls[first + 1:]:
-            self.assertIsNotNone(paused)
+            fp.build(inputs, hours, **kwargs)
+        return calls
+
+    def test_a_sale_running_again_is_no_longer_a_stopped_sale(self):
+        """The supervisor forgets the stop once a sale is back on the inverter.
+        Left set, the restart bar would apply to a sale that had restarted."""
+        stopped_at = datetime(*DAY, 16, 10, tzinfo=LONDON)
+        calls = self._spied(_inputs((16, 30), 95.0, sale_paused_at=stopped_at), 2)
+        self.assertEqual(calls[0][1], stopped_at)
+        self.assertEqual(calls[0][2], fs.MODE_EXPORT)
+        self.assertIsNone(calls[1][1])
+
+    def test_the_slots_after_the_first_see_the_days_after_tomorrow(self):
+        """The supervisor's forecast ends with tomorrow. Asked about 2am tomorrow
+        the planner looks a day beyond that, so on that forecast alone every plan
+        made after 2am stopped at 2am tomorrow and never showed the charge."""
+        d = datetime(*DAY, tzinfo=LONDON).date()
+        for hhmm in ((4, 0), (10, 10), (16, 5), (21, 0)):
+            inputs = _inputs(hhmm, 50.0, pv=FS._pv(d, 20.0, days=2))
+            short = fp.build(inputs, 24)
+            self.assertIn("solar forecast", short.stopped, hhmm)
+            whole = fp.build(inputs, 24, later_pv=FS._pv(d, 20.0, days=5))
+            self.assertEqual(whole.stopped, "", hhmm)
+            self.assertEqual(whole.slots[-1].end, inputs.now + timedelta(hours=24), hhmm)
+            self.assertIn(fp.ACTION_CHARGE, {s.action for s in whole.slots}, hhmm)
+
+    def test_the_first_decision_is_still_made_on_the_supervisors_own_forecast(self):
+        d = datetime(*DAY, tzinfo=LONDON).date()
+        inputs = _inputs((10, 10), 60.0, pv=FS._pv(d, 20.0, days=2))
+        later  = FS._pv(d, 20.0, days=5)
+        seen = []
+        real = fs.plan
+
+        def spy(i):
+            seen.append(i.pv)
+            return real(i)
+        with patch.object(fp.fs, "plan", side_effect=spy):
+            fp.build(inputs, 6, later_pv=later)
+        self.assertIs(seen[0], inputs.pv)
+        self.assertTrue(all(pv is later for pv in seen[1:]))
+        self.assertGreater(len(seen), 5)
 
     def test_a_day_rate_top_up_is_not_carried_into_tomorrow(self):
         inputs = _inputs((15, 30), 90.0, day_rate_import_today=True)
@@ -185,16 +228,51 @@ class TestTheSlots(unittest.TestCase):
         self.assertGreater(sum(s.import_kwh for s in charging), 5.0)
 
     def test_the_sale_stops_at_the_level_the_planner_holds_back(self):
-        inputs = _inputs((16, 0), 95.0)
+        inputs = _inputs((16, 0), 60.0)
         first = fs.plan(inputs)
         self.assertEqual(first.mode, fs.MODE_EXPORT)
         plan = fp.build(inputs, 3)
         selling = [s for s in plan.slots if s.action == fp.ACTION_SELL]
         self.assertGreater(sum(s.export_kwh for s in selling), 5.0)
+        self.assertLess(len(selling), 6)                     # it ran out before 7pm
         self.assertGreaterEqual(min(s.soc_end_pct for s in plan.slots),
                                 first.household_floor_pct - 0.1)
         for s in selling:                                    # nothing charges in a sale
             self.assertLessEqual(s.battery_kwh, 0.0)
+
+    def test_a_sale_moves_no_more_than_the_export_limit(self):
+        """The inverter holds the meter at the site's limit however hard the
+        battery is asked to discharge. A full battery sells 4 kW for three hours,
+        12 kWh, and is not empty at 7pm."""
+        inputs = _inputs((16, 0), 95.0)
+        self.assertEqual(inputs.site.export_limit_w, 4000)
+        self.assertGreater(fs.plan(inputs).discharge_limit_w, 4000)
+        plan = fp.build(inputs, 3)
+        self.assertEqual({s.action for s in plan.slots}, {fp.ACTION_SELL})
+        for s in plan.slots:
+            self.assertLessEqual(s.export_kwh, 2.0 + 1e-6, s)
+        self.assertAlmostEqual(sum(s.export_kwh for s in plan.slots), 12.0, delta=0.01)
+        self.assertGreater(plan.slots[-1].soc_end_pct, 50.0)
+
+    def test_sun_the_limit_cannot_take_is_not_counted_as_sold(self):
+        d = datetime(*DAY, tzinfo=LONDON).date()
+        plan = fp.build(_inputs((9, 0), 99.0, pv=FS._pv(d, 70.0)), 6)
+        for s in plan.slots[1:]:
+            self.assertGreater(s.pv_kwh, 3.0)
+            self.assertLessEqual(s.export_kwh, 2.0 + 1e-6, s)
+            self.assertLessEqual(s.soc_end_pct, 100.0)
+
+    def test_the_spare_sun_in_a_sale_counts_against_the_limit(self):
+        d = datetime(*DAY, tzinfo=LONDON).date()
+        sunny = FS._pv(d, 60.0, first_hour=8, last_hour=18)          # 6 kW until 6pm
+        plan = fp.build(_inputs((16, 0), 95.0, pv=sunny), 2)
+        for s in plan.slots:
+            self.assertEqual(s.action, fp.ACTION_SELL)
+            self.assertLessEqual(s.export_kwh, 2.0 + 1e-6, s)
+            # The sun alone fills the limit, so the battery gives nothing.
+            self.assertAlmostEqual(s.battery_kwh, 0.0, delta=0.01)
+        dull = fp.build(_inputs((16, 0), 95.0, pv=FS._pv(d, 0.0)), 2)
+        self.assertGreater(plan.slots[-1].soc_end_pct, dull.slots[-1].soc_end_pct + 5.0)
 
     def test_a_promised_export_is_sold_in_its_own_slot(self):
         event = FS._axle(DAY, 20, 21, kw=3.0)
@@ -202,6 +280,10 @@ class TestTheSlots(unittest.TestCase):
         in_event = [s for s in plan.slots
                     if s.start >= event.start and s.end <= event.end]
         self.assertAlmostEqual(sum(s.export_kwh for s in in_event), 3.0, delta=0.05)
+        self.assertAlmostEqual(sum(s.event_kwh for s in plan.slots), 3.0, delta=0.05)
+        text = " ".join(fp.sentences(plan, LONDON))
+        self.assertIn("about 3 kWh goes to the grid for a grid event", text)
+        self.assertNotIn("spare sun", text)                  # there is no sun at 8pm
 
 
 class TestThePlanInWords(unittest.TestCase):
@@ -232,6 +314,36 @@ class TestThePlanInWords(unittest.TestCase):
         self.assertIn("against a reserve of 15%", text)
         self.assertIn("This plan leaves out three things.", text)
 
+    def test_an_amount_too_small_to_name_is_nothing(self):
+        d = datetime(*DAY, tzinfo=LONDON).date()
+        text = " ".join(self._lines((21, 0), 60.0, 4, pv=FS._pv(d, 0.0)))
+        self.assertIn("no sun is forecast, nothing comes from the grid and nothing "
+                      "goes to it.", text)
+        self.assertNotIn("0.0 kWh", text)
+        self.assertNotIn("about nothing", text)
+
+    def test_a_figure_and_its_total_round_the_same_way(self):
+        self.assertEqual(fp._kwh(12.52), "13 kWh")
+        self.assertEqual(fp._kwh(12.5), "13 kWh")
+        self.assertEqual(fp._kwh(12.44), "12 kWh")
+        self.assertEqual(fp._kwh(1.96), "2 kWh")
+        self.assertEqual(fp._kwh(1.94), "1.9 kWh")
+        self.assertEqual(fp._kwh(0.44), "0.4 kWh")
+        self.assertEqual(fp._about(0.04), "nothing")
+        self.assertEqual(fp._about(6.0), "about 6 kWh")
+        plan = fp.build(_inputs((16, 0), 95.0), 4)
+        text = " ".join(fp.sentences(plan, LONDON))
+        self.assertIn("selling about 12 kWh", text)
+        self.assertIn("about 12 kWh goes to it", text)
+
+    def test_the_level_now_counts_as_the_highest_and_the_lowest(self):
+        falling = " ".join(self._lines((16, 0), 95.0, 4))
+        self.assertIn("it is at its highest now, at 95%", falling)
+        self.assertIn("It falls all the way through this plan, to 54% at the end", falling)
+        d = datetime(*DAY, tzinfo=LONDON).date()
+        rising = " ".join(self._lines((9, 0), 50.0, 5, pv=FS._pv(d, 40.0)))
+        self.assertIn("It is lowest now, at 50%", rising)
+
     def test_a_stretch_inside_tomorrow_names_the_day_once(self):
         text = " ".join(self._lines((10, 10), 60.0, 24))
         self.assertIn("From 2am to 5am tomorrow:", text)
@@ -259,6 +371,8 @@ class TestThePlanInWords(unittest.TestCase):
         self.assertEqual(fp.spoken_time(at(16, 12, 30), LONDON), "12:30pm")
         self.assertEqual(fp.spoken_time(at(16, 0, 30), LONDON), "12:30am")
         self.assertEqual(fp.spoken_time(at(17, 2), LONDON, made), "2am tomorrow")
+        self.assertEqual(fp.spoken_time(at(17, 0), LONDON, made), "midnight tonight")
+        self.assertEqual(fp.spoken_time(at(17, 0, 30), LONDON, made), "12:30am tomorrow")
         self.assertEqual(fp.spoken_time(at(18, 2), LONDON, made), "2am on Friday")
         self.assertEqual(fp.spoken_time(at(16, 19), LONDON, made), "7pm")
 
@@ -271,8 +385,11 @@ class TestThePlanInWords(unittest.TestCase):
     def test_the_headline_is_one_ascii_sentence_pair(self):
         head = fp.headline(fp.build(_inputs((10, 10), 60.0)), LONDON)
         self.assertEqual(head, "Running the house on its own until 4pm, then selling "
-                               "to the grid at the peak price. Lowest 20% at about "
+                               "to the grid at the peak price. Lowest 22% at about "
                                "2am tomorrow.")
+        self.assertEqual(fp.headline(fp.build(_inputs((16, 0), 95.0), 4), LONDON),
+                         "Selling to the grid at the peak price until 7pm, then running "
+                         "the house on its own. Still falling when the plan ends, at 54%.")
         self.assertTrue(head.isascii())
         self.assertTrue(fp.headline(fp.build(_inputs((1, 40), 30.0, enabled=False)),
                                     LONDON).startswith("No plan: "))
@@ -289,7 +406,7 @@ class TestThePlanAsData(unittest.TestCase):
         self.assertTrue(data["slots"][0]["start"].endswith("Z"))
         self.assertEqual(set(data["slots"][0]), {
             "start", "end", "local", "action", "socStartPct", "socEndPct", "pvKwh",
-            "houseKwh", "importKwh", "exportKwh", "batteryKwh"})
+            "houseKwh", "importKwh", "exportKwh", "batteryKwh", "eventExportKwh"})
         self.assertEqual(data["sentences"], fp.sentences(plan, LONDON))
         self.assertEqual(data["summary"]["lowestAtLocal"], "2am tomorrow")
         self.assertEqual(data["reservePct"], 15.0)
@@ -309,7 +426,35 @@ class TestThePlanAsData(unittest.TestCase):
         self.assertIsNotNone(head["full_at"])               # the dull-day fill
         self.assertFalse(head["full_now"])
         self.assertEqual(head["lowest_pct"], min(s.soc_end_pct for s in plan.slots))
+        self.assertEqual(head["lowest_at"].astimezone(LONDON).hour, 2)
         self.assertIsNone(fp.summary(fp.build(None)))
+
+    def test_the_low_point_is_where_the_level_turns_not_where_the_plan_ends(self):
+        """A plan redone five minutes later ends five minutes later. Its smallest
+        figure used to be that moving end, so three device states changed with
+        every plan and the "lowest" named was not a low."""
+        d = datetime(*DAY, tzinfo=LONDON).date()
+        later = FS._pv(d, 20.0, days=5)
+        said = set()
+        for minute in (30, 35, 40, 45):
+            plan = fp.build(_inputs((0, minute), 30.0), 24, later_pv=later)
+            head = fp.summary(plan)
+            self.assertTrue(head["falling_at_end"])
+            self.assertEqual(head["lowest_at"].astimezone(LONDON).strftime("%H:%M"), "02:00")
+            said.add(fp.lowest_words(head, LONDON, plan.made_at))
+            self.assertIn("at about 2am.", fp.headline(plan, LONDON))
+        self.assertEqual(said, {"2am"})
+
+    def test_a_battery_that_only_falls_has_no_low_point(self):
+        plan = fp.build(_inputs((19, 30), 80.0), 3)
+        head = fp.summary(plan)
+        self.assertIsNone(head["lowest_at"])
+        self.assertEqual(head["lowest_pct"], plan.slots[-1].soc_end_pct)
+        self.assertEqual(fp.lowest_words(head, LONDON, plan.made_at), "after this plan ends")
+        data = json.loads(json.dumps(fp.to_dict(plan, LONDON)))
+        self.assertIsNone(data["summary"]["lowestAt"])
+        self.assertEqual(data["summary"]["lowestAtLocal"], "after this plan ends")
+        self.assertTrue(data["summary"]["fallingAtEnd"])
 
 
 class _Device:
@@ -337,6 +482,8 @@ class TestThePluginPublishesIt(unittest.TestCase):
         self.p.store = {}
         self.p._state_lock = threading.RLock()
         self.p.modbus = MagicMock()
+        self.p.pluginPrefs = {"fluxEnabled": True, "fluxCommissioned": True}
+        self.p.latest_forecast_data = {}
         self.dev = _Device(PLAN_STATES)
         self.p._find_device = lambda type_id: self.dev if type_id == "batteryManager" else None
         self.inputs = _inputs((10, 10), 60.0)
@@ -361,9 +508,14 @@ class TestThePluginPublishesIt(unittest.TestCase):
         self.assertEqual(out["standingAside"], "an Axle event is running")
         self.assertEqual(self._file(), json.loads(json.dumps(out)))
         self.assertEqual(self.dev.states["planBatteryLowestAt"], "2am tomorrow")
-        self.assertEqual(self.dev.states["planBatteryLowestPct"], 20)
+        self.assertEqual(self.dev.states["planBatteryLowestPct"], 22)
         self.assertEqual(self.dev.states["planBatteryFullAt"], "not in this plan")
-        self.assertTrue(self.dev.states["planSummary"].startswith("Running the house"))
+        # Something else has the inverter, and the state a person reads says so.
+        self.assertTrue(self.dev.states["planSummary"].startswith(
+            "Standing aside for now: an Axle event is running. Then: Running the house"))
+        self.assertIn("Right now the Flux controller is standing aside: an Axle event "
+                      "is running. The plan is what it does once that ends.",
+                      out["sentences"])
         self.assertLessEqual(len(self.dev.states["planSummary"]), 255)
 
     def test_it_never_commands_or_reads_the_inverter(self):
@@ -394,6 +546,83 @@ class TestThePluginPublishesIt(unittest.TestCase):
         self.assertTrue(out["available"])
         self.assertIn("state of charge is unknown", out["heldBecause"])
         self.assertEqual(self.dev.states["planBatteryLowestAt"], "2am tomorrow")
+
+    def test_a_held_plan_says_so_in_the_file_as_well(self):
+        self.p._forward_plan_refresh()
+        self.inputs = _inputs((10, 10), None)
+        self.p._forward_plan_refresh()
+        self.assertIn("state of charge is unknown", self._file()["heldBecause"])
+        self.assertTrue(self._file()["available"])
+
+    def test_a_plan_is_not_held_once_the_tariff_is_not_flux(self):
+        """Holding is for a missed reading or a late forecast. A tariff that has
+        changed, or a strategy not commissioned, is not a passing fault."""
+        for change in ({"tariff_verified": False}, {"commissioned": False},
+                       {"enabled": False}):
+            self.inputs = _inputs((10, 10), 60.0)
+            self.p._forward_plan_refresh()
+            self.assertTrue(self.p.get_dashboard_plan()["available"])
+            self.inputs = _inputs((10, 10), 60.0, **change)
+            self.p._forward_plan_refresh()
+            out = self.p.get_dashboard_plan()
+            self.assertFalse(out["available"], change)
+            self.assertEqual(self.dev.states["planBatteryLowestPct"], -1)
+            self.assertFalse(self._file()["available"])
+
+    def test_switched_off_there_is_no_plan_at_once_and_no_planning_is_done(self):
+        self.p._forward_plan_refresh()
+        self.assertTrue(self.p.get_dashboard_plan()["available"])
+        self.p.pluginPrefs["fluxEnabled"] = False
+        self.p._forward_plan_inputs = MagicMock(side_effect=AssertionError("planned"))
+        self.p._forward_plan_refresh()
+        out = self.p.get_dashboard_plan()
+        self.assertFalse(out["available"])
+        self.assertEqual(out["stopped"], "the Flux strategy is switched off")
+        self.assertEqual(self.dev.states["planSummary"],
+                         "No plan: the Flux strategy is switched off.")
+        self.assertEqual(self._file()["stopped"], "the Flux strategy is switched off")
+        json.dumps(out)
+        # Said once: a second look rewrites nothing.
+        os.remove(os.path.join(self.p.data_dir, plugin.FORWARD_PLAN_FILE))
+        writes = len(self.dev.writes)
+        self.p._forward_plan_refresh()
+        self.assertFalse(os.path.exists(os.path.join(self.p.data_dir,
+                                                     plugin.FORWARD_PLAN_FILE)))
+        self.assertEqual(len(self.dev.writes), writes)
+
+    def test_a_missing_module_gives_its_own_reason(self):
+        for name, words in (("_forward_plan", "the plan module could not be loaded"),
+                            ("FLUX_AVAILABLE", "the Flux planner could not be loaded")):
+            with patch.object(plugin, name, None if name.startswith("_") else False):
+                self.p._forward_plan_refresh()
+                self.assertEqual(self.p.get_dashboard_plan()["stopped"], words)
+        with patch.object(plugin, "_london_tz", return_value=None):
+            self.p._forward_plan_refresh()
+            self.assertEqual(self.p.get_dashboard_plan()["stopped"],
+                             "the time zone could not be worked out")
+
+    def test_the_plan_is_built_with_the_days_after_tomorrow(self):
+        later = object()
+        self.p._flux_pv_forecast = MagicMock(return_value=later)
+        with patch.object(plugin._forward_plan, "build",
+                          wraps=plugin._forward_plan.build) as build:
+            self.p._forward_plan_refresh()
+        self.p._flux_pv_forecast.assert_called_once_with(include_ahead=True)
+        self.assertIs(build.call_args.kwargs["later_pv"], later)
+
+    def test_no_forecast_beyond_tomorrow_is_not_a_fault(self):
+        self.p._flux_pv_forecast = MagicMock(side_effect=RuntimeError("no forecast"))
+        self.p._forward_plan_refresh()
+        self.assertTrue(self.p.get_dashboard_plan()["available"])
+
+    def test_one_publisher_at_a_time(self):
+        self.assertFalse(plugin._FORWARD_PLAN_PUBLISH_LOCK.locked())
+        seen = []
+        self.p._publish_plan_states = lambda payload: seen.append(
+            plugin._FORWARD_PLAN_PUBLISH_LOCK.locked())
+        self.p._forward_plan_refresh()
+        self.assertEqual(seen, [True])
+        self.assertFalse(plugin._FORWARD_PLAN_PUBLISH_LOCK.locked())
 
     def test_a_plan_twenty_minutes_old_is_still_kept(self):
         self.p._forward_plan_refresh()
@@ -445,7 +674,7 @@ class TestThePluginPublishesIt(unittest.TestCase):
         said = [c.args[0] for c in log.call_args_list]
         self.assertTrue(all(line.startswith("[Plan] ") for line in said))
         self.assertIn("[Plan] This plan leaves out three things.", said)
-        self.assertIn("standing aside: an Axle event is running.", said[-1])
+        self.assertIn("standing aside: an Axle event is running.", said[1])
         self.assertTrue(all(line.isascii() for line in said))
 
     def test_the_solar_table_menu_item(self):

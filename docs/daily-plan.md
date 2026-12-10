@@ -57,15 +57,15 @@ The plugin also learns which hours of the day give more or less than the forecas
 
 ## The plan ahead
 
-On Octopus Flux the plugin works out, every five minutes, what the battery will do over the next 24 hours, half hour by half hour: when it will charge, when it will sell, when it will hold, and how full it expects the battery to be at each step. It makes the plan with the same planner that runs the 2am charge and the 4pm sale, with the clock moved on, so the plan and what the plugin then does cannot tell two stories.
+On Octopus Flux the plugin works out, every five minutes, what the battery will do over the next 24 hours, half hour by half hour: when it will charge, when it will sell, when it will hold, and how full it expects the battery to be at each step. It makes the plan with the same planner that runs the 2am charge and the 4pm sale, asked about each half hour in turn, so the plan is that planner's own answer and not a second opinion. It works in half hours, so a sale that ends at ten past the hour is shown ending on the half hour.
 
 You can read it three ways:
 
 - **Show the Plan Ahead** in the plugin's menu writes it to the Event Log in sentences, such as "From 2am to 5am tomorrow: charging from the grid at the cheap rate. The battery goes from 20% to 100%, buying about 33 kWh."
-- The **Battery Manager** device has four states for triggers and control pages: **Plan Ahead**, a one-line summary; **Plan: Battery Full At** and **Plan: Battery Lowest At**, as times such as "5am tomorrow"; and **Plan: Battery Lowest (%)**.
+- The **Battery Manager** device has four states for triggers and control pages: **Plan Ahead**, a one-line summary; **Plan: Battery Full At** and **Plan: Battery Lowest At**, as times such as "5am tomorrow"; and **Plan: Battery Lowest (%)**. The lowest is the next low point, where the battery stops falling and starts to fill, which on most days is 2am.
 - Other software can read the whole plan, every half hour of it, at `/api/plan` on the plugin's own web page, or from the file `forward_plan.json` in the plugin's data folder.
 
-The plan is a forecast, and it says what it leaves out: the daytime manager's own moves outside the two Flux windows, such as selling ahead of a sunny afternoon; grid events and free hours that have not been announced; and tomorrow's prices where they differ from today's. If the plugin cannot make a plan — the inverter has not been read, say, or the forecast is too old — it says why, and keeps the last good plan for up to half an hour. On any tariff but Flux there is no plan.
+The plan is a forecast, and it says what it leaves out: the daytime manager's own moves outside the two Flux windows, such as selling ahead of a sunny afternoon; grid events and free hours that have not been announced; and tomorrow's prices where they differ from today's. While something else has the inverter — an Axle event, a free hour, a power cut — the plan says so, and shows what the Flux controller does once that ends. If the plugin cannot make a plan because the inverter has not been read, say, or the forecast is too old, it says why, and keeps the last good plan for up to half an hour. With the Flux strategy switched off, or on any tariff but Flux, there is no plan.
 
 ## Keeping the inverter right
 

@@ -566,6 +566,9 @@ FORWARD_PLAN_INTERVAL     = 300   # the plan ahead is worked out again this ofte
 FORWARD_PLAN_HOURS        = 24    # how far ahead it looks
 FORWARD_PLAN_KEEP_S       = 1800  # a plan is kept this long when a new one cannot be made
 FORWARD_PLAN_FILE         = "forward_plan.json"
+# The tick and the menu item can both redo the plan. One at a time may swap the
+# payload, write the file and write the states; held for nothing slow but those.
+_FORWARD_PLAN_PUBLISH_LOCK = threading.Lock()
 OCTOPUS_RATES_INTERVAL    = 1800  # 30 minutes
 OCTOPUS_PROFILE_INTERVAL  = 86400 # 24 hours
 COST_SETTLE_INTERVAL      = 21600 # 6 hours - backfill settled whole-house costs into daily_history

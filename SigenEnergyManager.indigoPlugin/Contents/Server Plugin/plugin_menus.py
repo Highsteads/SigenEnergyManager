@@ -583,9 +583,6 @@ class MenusActionsMixin:
         if payload.get("heldBecause"):
             log(f"[Plan] This is the last plan that could be made. A newer one is "
                 f"waiting because {payload['heldBecause']}.")
-        if payload.get("standingAside"):
-            log(f"[Plan] Right now the Flux controller is standing aside: "
-                f"{payload['standingAside']}.")
         return True
 
     def menuShowSolarShape(self):
