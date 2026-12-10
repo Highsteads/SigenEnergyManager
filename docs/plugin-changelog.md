@@ -27,10 +27,11 @@ Competitor review wave 3: a published forward plan and the solar forecast's time
 
 **Solar hours (`solar_shape.py`, new; `openmeteo_forecast.py` 1.14).**
 - Open-Meteo's hourly radiation is the mean of the hour before the timestamp, and a reply carries one UTC offset, the one in force at the request. `hour_start_key(label, fetched_at)` gives the key of the London hour that ENDS at the label, through UTC. Both the raw path (`_fetch_all_arrays`) and the model path (`_add_model_rows(..., fetched_at=)`, fed by `_last_model_data_at`, the cache time or the download time) use it. `_local_key` is gone.
-- Every reader of `_hourly_p50_*` already read a key as the START of its hour (`flux_strategy.HourlyPvForecast`, `battery_manager` remaining-solar and dusk, `plugin_profile._forecast_kwh_between`, the dashboard bars, `_dawn_times`, the VPP daylight tests), so they are all corrected by the one change and none needed editing. Day totals, the bias bands, the model blend and the nightly accuracy records work on day totals and do not move.
+- Every reader of `_hourly_p50_*` but one already read a key as the START of its hour (`flux_strategy.HourlyPvForecast`, `battery_manager` remaining-solar and dusk, `plugin_profile._forecast_kwh_between`, the dashboard bars, `_dawn_times`, `_forecast_peak_w_for_window`), so they are corrected by the one change. The one was `plugin_vpp._event_is_daytime`, which took the last non-zero key as dusk: right while the keys ran an hour late, an hour early on the new keys, which would have called the last generating hour dark and run 0x06 in it (the 07-Sep-2026 fault). It now adds the hour (found in review, before release).
+- Upgrade day: `_update_pv_tracking` drops `pv_track_*` sums made on the old keys once (`pv_track_hour_keys`, saved and restored with them), so the ratio does not read high until midnight. Day totals, the bias bands, the model blend and the nightly accuracy records work on day totals and do not move.
 - The forecast dict gains `hourKeys: "start"`, `_hourly_base_today`, `shapeFactors`, `shapeDays`, `shapeApplied`. `_load_combined_cache` does not serve a cache whose `hourKeys` is not `"start"`, so the first forecast after the upgrade is fetched, not read from the old keys.
 - Learnt factors: `tracking_days()` reads `intraday_pv_tracking.json` (new rows by `fc_base_kwh`; old rows one hour on, both hours unclipped; the hour of the upgrade skipped), `hour_factors()` gives one factor per UTC hour from the 28 days before (shape only, at least 10 days and 1 kWh of forecast behind an hour, held to 0.5-1.5), `apply_factors()` moves energy between hours and keeps the day's Wh exactly. `APPLY_LEARNT_FACTORS = False`: learnt once a local day, carried on the forecast, shown by `menuShowSolarShape`, not applied. The replay showed no gain in the 2am target or the 4pm sale.
-- `plugin_profile._record_pv_tracking_hour` writes `fc_base_kwh` (None when the forecast is not today's or not on the new keys) through `_base_forecast_for_hour`.
+- `plugin_profile._record_pv_tracking_hour` writes `fc_base_kwh` (None when the forecast is not today's or not on the new keys) through `_base_forecast_for_hour` (None too for an hour the forecast does not have).
 - `tools/solar_shape_backtest.py`: walk-forward check of the shipping path on a copy of the record.
 
 **The plan ahead (`forward_plan.py`, new).**
@@ -43,7 +44,7 @@ Competitor review wave 3: a published forward plan and the solar forecast's time
 - Devices.xml: `planSummary`, `planBatteryFullAt`, `planBatteryLowestAt` (String), `planBatteryLowestPct` (Integer, -1 for no plan) on batteryManager. MenuItems.xml: `menuShowPlan`, `menuShowSolarShape`.
 - Known limits, said in the plan itself: the daytime manager's moves outside the two windows, unannounced events and free hours, and tomorrow's prices where they differ (the plan prices tomorrow's slots from today's bands).
 
-Tests: `test_solar_shape.py` (41) and `test_forward_plan.py` (61); `test_review_2026_11_01_b` moved to the new keys. The new tests were checked by breaking the code they guard.
+Tests: `test_solar_shape.py` (59) and `test_forward_plan.py` (61); `test_review_2026_11_01_b` moved to the new keys. The new tests were checked by breaking the code they guard.
 
 ## 5.151.1 (10-Dec-2026)
 

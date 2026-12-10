@@ -29,6 +29,8 @@ Four tests, each against what the panels really did. None wrote to the inverter 
 
 The gain is 1.63 kWh a day (95% range 1.09 to 2.19), and the relabel was better on 77 of the 100 days. The forecast for 4pm to 7pm read 1.2 kWh a day too high as the plugin ran, and 0.4 too low after. Before 10am it read 1.9 too low, and 0.7 too high after.
 
+Two cautions on that figure. On 82 of the 100 days the house was exporting at its 4 kW limit for part of the day, and in those hours the panels may have been held back, so the record is not what the sun offered. With those hours left out the gain is 1.33 kWh a day (0.79 to 1.87). And a full hour is not the best fit: moving the forecast three quarters of an hour scores 7.36, a little better than the full hour's 7.61. So the relabel goes about a quarter of an hour too far for this house. The cause is not established; morning shade is one candidate. The full hour is used because it is what Open-Meteo documents, and a part-hour shift would be a number fitted to 100 days.
+
 **2. Solar still to come today.** The daytime manager reads the same hours as the solar left in the day. On the same 100 days:
 
 | From | Read too high by, as it ran | After the relabel | Mean error, before and after |
@@ -37,9 +39,17 @@ The gain is 1.63 kWh a day (95% range 1.09 to 2.19), and the relabel was better 
 | 1pm | 2.8 kWh | 0.7 too low | 3.39 and 1.98 |
 | 4pm | 2.1 kWh | 0.4 too low | 2.18 and 0.98 |
 
-The gain is clear of zero at every hour from 9am to 5pm (at 1pm, 1.41 kWh, 95% range 0.88 to 1.95).
+Over all 100 days the gain is clear of zero at every hour from 9am to 5pm (at 1pm, 1.41 kWh, 95% range 0.88 to 1.95). It is not the same in every season:
 
-**3. The two Flux decisions, on 30 days.** The real planner, `flux_strategy.plan()`, was run at 2:01am and 4:01pm on each of 30 Flux days, 17 September to 8 December, with the day's actual battery level, the house's own half-hourly pattern from the 28 days before, the site's real settings, and the same day total in each shape. Each answer was compared with the one the planner gives for the shape the panels really had.
+| Mean error from 10am, kWh | As it ran | After the relabel |
+|---|---|---|
+| June to August (49 days) | 5.86 | 4.07 |
+| September and October (30 days) | 2.21 | 3.05 |
+| November and December (21 days) | 1.70 | 1.23 |
+
+In September and October the relabel is **worse** from 9am to noon: the solar still to come reads about 2 kWh too low, where the old keys read about right. From 1pm it is better in every season (in September and October, from 2pm, 2.30 against 1.19). The reason is the quarter hour above together with these mornings: the house gets less sun early than the forecast says, and the old keys' hour of lateness happened to hide it. The learnt factors recover only part of it (3.05 to 2.74 from 10am) and cost a little in the other seasons, so they do not settle it.
+
+**3. The two Flux decisions, on 30 days.** The real planner, `flux_strategy.plan()`, was run at 2:01am and 4:01pm on each of 30 Flux days, 3 October to 8 December, with the day's actual battery level, the house's own half-hourly pattern from the 28 days before, the site's real settings, and the same day total in each shape. Each answer was compared with the one the planner gives for the shape the panels really had.
 
 | | Old keys | Relabel | Relabel and learnt factors |
 |---|---|---|---|
@@ -47,6 +57,8 @@ The gain is clear of zero at every hour from 9am to 5pm (at 1pm, 1.41 kWh, 95% r
 | 4pm sale, kWh sold too much | 0.68 | 0.12 | 0.12 |
 
 The relabel moves the charge target 1.17 points nearer (95% range 0.50 to 1.83; nearer on 12 days, further on 2) and the sale 0.55 kWh nearer (0.37 to 0.74; nearer on 23, further on 1). The learnt factors do not move the sale at all, and leave the charge target 0.07 points further off, which is within the noise.
+
+On 14 of the 30 days all three shapes gave the same charge target, so the test rests on the other 16. The old keys were never below the right answer; the relabel was below it on 5 days, by up to 4 points, and above it on 5. A target set too low means a little less bought at 2am than the day turned out to need. There is no summer day in this test: Flux began on 17 September.
 
 **4. The day's own tracking.** Through the morning the plugin compares the solar so far with the forecast so far and scales the rest of the day. With the old keys the forecast-so-far was an hour short, so the ratio read high. The error of the ratio at 11am UTC against the day's final ratio fell from 0.40 to 0.22 (mean log error) with the relabel.
 
@@ -60,8 +72,15 @@ On the forecast alone the factors help: on the 72 days with 28 days of record be
 
 - The archive holds day-ahead forecasts. The plugin plans from forecasts fetched the same day, which are a little better, so the sizes above are a guide and not a promise.
 - Test 3 used the Flux prices from the test fixtures, which have the shape of the real ones, and 30 days is a small sample.
-- The daytime manager's own decisions were not replayed. Test 2 shows its input is nearer the truth at every hour tested.
+- The daytime manager's own decisions were not replayed. Test 2 shows its input is nearer the truth in summer and winter at every hour tested, and in September and October from 1pm, and further from it on September and October mornings, where it now reads about 2 kWh low. Reading low is the direction that keeps energy in the battery; it could also hold back an export ahead of a sunny afternoon. March and April have the same sun as September and October, so that replay should be done before then.
+- Test 3 has no day before 3 October, and no summer day.
 - The plugin's own hourly record (`intraday_pv_tracking.json`) keeps only the hours when the inverter was free to take all the sun. From about 3pm most hours are missing, because the battery is full or the peak sale is running. Those are the hours the old keys got most wrong, so on that record the relabel scores level with the old keys (1.62 against 1.62 kWh a day in the wrong hour) while the factors gain 0.17. `tools/solar_shape_backtest.py` re-runs that check on a copy of the record.
+
+## What else the change touched
+
+One reader took the last forecast key with sun in it as dusk. Under the old keys that key was the end of the last hour of sun, so it was right; under the new keys it is the start, and the last hour of sun would have been called dark. `_event_is_daytime`, which decides whether a grid event or Saving Session may use the mode that lets the panels run, now adds the hour, as `battery_manager` already did. Found in review, before release. The dawn edge moves the other way and is now right: the first hour of sun used to be called dark.
+
+On the day of the upgrade the tracking sums made so far that day are on the old keys. The plugin drops them once and starts the day's ratio again, so there is no tracking ratio for an hour or two after the first start on 5.152.0.
 
 ## The hourly record
 

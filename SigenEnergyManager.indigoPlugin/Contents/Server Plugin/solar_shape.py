@@ -52,7 +52,7 @@
 # 0.4 too low after the relabel.
 #
 # Decision test: the real planner (flux_strategy.plan) replayed at 2am and 4pm on
-# 30 Flux days, 17 Sep to 8 Dec, with each shape of the same day total, against
+# 30 Flux days, 3 Oct to 8 Dec, with each shape of the same day total, against
 # the answer the shape the panels really had would give:
 #     2am charge target   old keys 1.7 points out (always high), relabel 0.5
 #     4pm sale            old keys 0.68 kWh too much sold, relabel 0.12
@@ -62,7 +62,12 @@
 # the 100 days that figure read 2.0 to 2.8 kWh too high from every hour between
 # 9am and 4pm as the plugin ran, and within 0.8 kWh after the relabel (mean error
 # from 1pm: 3.39 to 1.98 kWh, gain 1.41, 95% range 0.88 to 1.95). Its decisions
-# were not replayed; its input is nearer the truth at every hour tested.
+# were not replayed. By season its input is nearer the truth in summer and winter
+# at every hour tested and in September and October from 1pm, and FURTHER from it
+# on September and October mornings (from 10am: mean error 2.21 before, 3.05
+# after, reading about 2 kWh low). The best fit on the 100 days is three quarters
+# of an hour, not the full hour; the full hour is what Open-Meteo documents.
+# docs/solar-time-of-day.md has the tables and the limits.
 #
 # So the relabel is evidence-backed for the forecast and for both decisions, and
 # the factors improve the forecast's mornings without improving a decision. They
@@ -140,11 +145,14 @@ def hour_start_key(label, fetched_at):
     if naive is None:
         return None
     offset = reply_offset(fetched_at)
-    if offset is None:
-        return (naive - timedelta(hours=1)).strftime(KEY_FORMAT)
-    end_utc = (naive - offset).replace(tzinfo=timezone.utc)
-    start   = to_london(end_utc - timedelta(hours=1))
-    return start.replace(tzinfo=None).strftime(KEY_FORMAT)
+    try:
+        if offset is None:
+            return (naive - timedelta(hours=1)).strftime(KEY_FORMAT)
+        end_utc = (naive - offset).replace(tzinfo=timezone.utc)
+        start   = to_london(end_utc - timedelta(hours=1))
+        return start.replace(tzinfo=None).strftime(KEY_FORMAT)
+    except (OverflowError, ValueError):
+        return None                                     # a date at the edge of the calendar
 
 
 def utc_hour_of_key(key):
@@ -155,12 +163,12 @@ def utc_hour_of_key(key):
     """
     try:
         naive = datetime.strptime(str(key), KEY_FORMAT)
-    except ValueError:
+        local = london_localise(naive)
+        if local is None:
+            return None
+        return local.astimezone(timezone.utc).hour
+    except (OverflowError, ValueError):
         return None
-    local = london_localise(naive)
-    if local is None:
-        return None
-    return local.astimezone(timezone.utc).hour
 
 
 # ============================================================

@@ -1164,9 +1164,11 @@ class OpenMeteoForecast:
             if data is None:
                 self.logger.warning("[OpenMeteo] Blend seed failed - retrying in an hour")
                 return
+            fetched_at = time.time()        # the archive is never cached: its labels are now's
             for model in self.blend_models:
                 self._add_model_rows(hourly[model], array_cfg,
-                                     data.get("time", []), data.get(model, []))
+                                     data.get("time", []), data.get(model, []),
+                                     fetched_at=fetched_at)
         rows = []
         for day in sorted(actuals):
             models = complete_day_totals(hourly, day)

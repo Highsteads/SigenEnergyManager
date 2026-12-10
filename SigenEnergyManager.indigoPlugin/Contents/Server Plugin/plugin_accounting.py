@@ -2231,6 +2231,8 @@ class AccountingMixin:
             "pv_track_forecast_kwh":       self.store.get("pv_track_forecast_kwh", 0.0),
             "pv_track_clipped_min":        self.store.get("pv_track_clipped_min", 0.0),
             "pv_track_last_hour":          self.store.get("pv_track_last_hour"),
+            # 5.152.0: which hour keys those sums were made on (see _update_pv_tracking)
+            "pv_track_hour_keys":          self.store.get("pv_track_hour_keys"),
             # v5.89.0: the lifetime anchors the daily figures derive from. Carries
             # its own dates, so it is restored whatever day the plugin starts on.
             "daily_energy":                (self.daily_energy.to_dict()
@@ -2606,7 +2608,8 @@ class AccountingMixin:
                 for _ek in ("battery_charge_daily_kwh", "battery_discharge_daily_kwh",
                             "energy_balance_kwh", "energy_day_partial", "energy_reconcile_warned",
                             "pv_track_date", "pv_track_actual_kwh", "pv_track_forecast_kwh",
-                            "pv_track_clipped_min", "pv_track_last_hour"):
+                            "pv_track_clipped_min", "pv_track_last_hour",
+                            "pv_track_hour_keys"):
                     if _ek in data:
                         self.store[_ek] = data[_ek]
                 self.store["energy_implausible_logged"] = self._implausible_latch(

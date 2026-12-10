@@ -587,7 +587,7 @@ class MenusActionsMixin:
 
     def menuShowSolarShape(self):
         """Menu: log the solar forecast's time-of-day table (5.152.0)."""
-        if _solar_shape is None or not self.forecast:
+        if not self.forecast:
             log("[Solar] The time-of-day table is not available: the solar forecast "
                 "is not running.", level="WARNING")
             return True

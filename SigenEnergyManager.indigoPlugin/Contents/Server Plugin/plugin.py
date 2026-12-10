@@ -428,16 +428,14 @@ import axle_email as _axle_email  # noqa: F401  (used by the methods in plugin_v
 import axle_account as _axle_account  # noqa: F401  (used by the methods in plugin_vpp.py)
 from house_energy_cost import HouseCostLedger  # noqa: F401  (used by the methods in plugin_accounting.py)
 
-# 5.152.0: the plan ahead and the solar time-of-day sums. Pure standard library;
-# guarded so that a broken file costs its own feature and never the plugin.
+# 5.152.0: the plan ahead. Pure standard library; guarded so that a broken file
+# costs the plan and never the plugin. solar_shape is not guarded: the forecast
+# (openmeteo_forecast, imported above) cannot key its hours without it.
 try:
     import forward_plan as _forward_plan
 except Exception:                           # noqa: BLE001
     _forward_plan = None
-try:
-    import solar_shape as _solar_shape
-except Exception:                           # noqa: BLE001
-    _solar_shape = None
+import solar_shape as _solar_shape  # noqa: F401  (used by the methods in plugin_menus.py)
 
 # ── Octopus Flux (draft, off by default) ─────────────────────────────────────
 # Two modules, imported together and guarded together. flux_strategy decides;

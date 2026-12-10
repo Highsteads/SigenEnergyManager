@@ -3294,7 +3294,9 @@ class VppMixin:
         """Return True if event_start falls within the solar generation window.
 
         Uses _dawn_times (first PV slot above threshold) and the hourly forecast
-        (last non-zero slot) to bracket the solar window for the event's date.
+        (the END of the last non-zero hour) to bracket the solar window for the
+        event's date. A forecast key is the START of its hour (5.152.0), so the
+        sun is still up for the hour after the last non-zero key.
         Returns False if event_start is None or solar data is unavailable —
         night-event behaviour is the safe fallback.
         """
@@ -3319,15 +3321,21 @@ class VppMixin:
         if dawn is None:
             return False   # no solar expected that day
 
-        # Dusk: last slot with non-zero generation on the event's date
-        # Check both today and tomorrow hourly dicts
+        # Dusk: the end of the last hour with generation on the event's date.
+        # Check both today and tomorrow hourly dicts.
+        # 5.152.0: a key is the hour's START. Until then it was the hour's end
+        # (the keys ran an hour late), so the key itself was dusk. Read as dusk
+        # now it calls the last generating hour dark, an event starting in it
+        # runs the night mode, and that mode curtails the panels: the
+        # 07-Sep-2026 fault. battery_manager adds the same hour.
         dusk = None
         for hourly_key in ("_hourly_p50_today", "_hourly_p50_tomorrow"):
             hourly = fcast.get(hourly_key, {})
             for slot_str in sorted(hourly.keys(), reverse=True):
                 if slot_str.startswith(event_date_str) and hourly[slot_str] > 0:
                     try:
-                        dt_naive = datetime.strptime(slot_str, "%Y-%m-%d %H:%M:%S")
+                        dt_naive = (datetime.strptime(slot_str, "%Y-%m-%d %H:%M:%S")
+                                    + timedelta(hours=1))
                         # Forecast slots are local wall-clock, so localise (not
                         # stamp) — see _london_localise on why that distinction
                         # cannot be hand-rolled per site.

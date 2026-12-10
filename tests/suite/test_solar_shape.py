@@ -18,6 +18,7 @@ import os
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
+from zoneinfo import ZoneInfo
 
 import test_halfhourly_api  # noqa: F401  (installs the indigo stub and imports plugin)
 import _tmpdirs
@@ -34,6 +35,7 @@ WINTER_FETCH = _epoch(2026, 12, 10, 9, 0)     # GMT, offset 0
 SUMMER_FETCH = _epoch(2026, 7, 1, 9, 0)       # BST, offset +1
 BEFORE_AUTUMN_CHANGE = _epoch(2026, 10, 24, 9, 0)   # BST; clocks go back on the 25th
 BEFORE_SPRING_CHANGE = _epoch(2027, 3, 27, 9, 0)    # GMT; clocks go forward on the 28th
+LONDON = ZoneInfo("Europe/London")
 
 
 class TestWhichHourAFigureBelongsTo(unittest.TestCase):
@@ -417,7 +419,28 @@ class TestTheRecordKeepsTheBaseForecast(unittest.TestCase):
               "_hourly_p50_today":  {"2026-12-10 11:00:00": 999}}
         p = self._plugin(fc)
         self.assertEqual(p._base_forecast_for_hour("2026-12-10", 11), 1.234)
+
+    def test_an_hour_the_forecast_does_not_have_is_unknown_not_dark(self):
+        fc = {"hourKeys": "start", "forecastDate": "2026-12-10",
+              "_hourly_base_today": {"2026-12-10 03:00:00": 0, "2026-12-10 11:00:00": 1234}}
+        p = self._plugin(fc)
         self.assertEqual(p._base_forecast_for_hour("2026-12-10", 3), 0.0)
+        self.assertIsNone(p._base_forecast_for_hour("2026-12-10", 4))
+
+    def test_the_row_written_at_noon_carries_the_hour_from_eleven(self):
+        tmp = _tmpdirs.mkdtemp()
+        fc = {"hourKeys": "start", "forecastDate": "2026-12-10",
+              "_hourly_base_today": {"2026-12-10 10:00:00": 1000, "2026-12-10 11:00:00": 2000,
+                                     "2026-12-10 12:00:00": 3000}}
+        p = self._plugin(fc)
+        p.data_dir, p.logger, p.store = tmp, MagicMock(), {}
+        p._day_kwh = lambda _key: 5.0
+        noon = datetime(2026, 12, 10, 12, 0, 30, tzinfo=LONDON)
+        with patch.object(plugin, "_london_now", return_value=noon):
+            p._record_pv_tracking_hour("2026-12-10")
+        with open(os.path.join(tmp, "intraday_pv_tracking.json"), encoding="utf-8") as fh:
+            rows = json.load(fh)
+        self.assertEqual((rows[-1]["hour"], rows[-1]["fc_base_kwh"]), (12, 2.0))
 
     def test_unknown_is_none_never_zero(self):
         good = {"hourKeys": "start", "forecastDate": "2026-12-10",
@@ -428,6 +451,292 @@ class TestTheRecordKeepsTheBaseForecast(unittest.TestCase):
         for fc in cases:
             self.assertIsNone(self._plugin(fc)._base_forecast_for_hour("2026-12-10", 11), fc)
         self.assertIsNone(self._plugin(good)._base_forecast_for_hour("2026-12-10", -1))
+
+
+def _labels(fetch_epoch, first_day, days, sun):
+    """A reply as Open-Meteo stamps it: every label in the one offset London had
+    when it was fetched. sun(utc_hour) is the W/m2 for the hour STARTING then."""
+    offset = datetime.fromtimestamp(fetch_epoch, tz=LONDON).utcoffset()
+    start = datetime.strptime(first_day, "%Y-%m-%d")
+    out = []
+    for step in range(24 * days):
+        label = start + timedelta(hours=step)
+        end_utc = (label - offset).replace(tzinfo=timezone.utc)
+        out.append([label.strftime("%Y-%m-%dT%H:%M"),
+                    sun((end_utc - timedelta(hours=1)).hour)])
+    return out
+
+
+def _marker_sun(utc_hour):
+    """Daylight from 08:00 to 16:00 UTC, with one hour that stands out: 12:00 UTC."""
+    if utc_hour == 12:
+        return 900.0
+    return 100.0 if 8 <= utc_hour <= 15 else 0.0
+
+
+def _true_marker(day):
+    """The London clock hour that starts at 12:00 UTC on `day`."""
+    return (datetime.strptime(day, "%Y-%m-%d").replace(hour=12, tzinfo=timezone.utc)
+            .astimezone(LONDON).strftime("%H:%M"))
+
+
+class TestACacheReadAcrossAClockChange(unittest.TestCase):
+    """A reply fetched before a clock change and read after it still carries the
+    old offset on every label. The time it was fetched has to travel with it,
+    through the fresh cache, the fallback cache and the model cache. Run through
+    the real class with real cache files: nothing below the network is replaced."""
+
+    CASES = (   # name, cache written (UTC), read (UTC), first day in the reply
+        ("spring, fresh cache",    (2027, 3, 28, 0, 50), (2027, 3, 28, 1, 10),  "2027-03-28"),
+        ("spring, fallback",       (2027, 3, 28, 0, 10), (2027, 3, 28, 4, 0),   "2027-03-28"),
+        ("autumn, fresh cache",    (2026, 10, 25, 0, 45), (2026, 10, 25, 1, 5), "2026-10-25"),
+        ("autumn, fallback",       (2026, 10, 24, 23, 30), (2026, 10, 25, 1, 20), "2026-10-25"),
+        ("winter, no change",      (2026, 12, 10, 10, 0), (2026, 12, 10, 10, 10), "2026-12-10"),
+        ("summer, no change",      (2026, 7, 10, 10, 0),  (2026, 7, 10, 10, 10),  "2026-07-10"),
+    )
+
+    def _forecaster(self, models):
+        tmp = _tmpdirs.mkdtemp()
+        f = omf.OpenMeteoForecast(data_dir=tmp, latitude=52.0, longitude=0.0,
+                                  optimiser_file=os.path.join(tmp, "o.json"))
+        f.logger = MagicMock()
+        f.blend_models = models
+        f._network_down_this_cycle = False
+        return f, tmp
+
+    def _read(self, f, now, call, get):
+        now_local = datetime.fromtimestamp(now, tz=LONDON)
+        with patch.object(omf.time, "time", lambda: now), \
+             patch.object(omf.time, "sleep", lambda _s: None), \
+             patch.object(f, "_now_local", lambda: now_local), \
+             patch.object(omf.requests, "get", get):
+            return call()
+
+    @staticmethod
+    def _down(*_args, **_kwargs):
+        """The service answers and refuses, so only a cache can be served. (The
+        suite's stand-in for requests has no real exception classes to raise.)"""
+        reply = MagicMock()
+        reply.status_code = 503
+        return reply
+
+    def _markers(self, buckets):
+        """{day: [clock hours holding the stand-out figure]} from {key: value}."""
+        top = max(buckets.values())
+        found = {}
+        for key, value in buckets.items():
+            if value is not None and value > 0.8 * top:
+                found.setdefault(key[:10], []).append(key[11:16])
+        return found
+
+    def test_the_array_cache_keeps_its_own_fetch_time(self):
+        for name, written, read, first_day in self.CASES:
+            f, _tmp = self._forecaster([])
+            wrote, now = _epoch(*written), _epoch(*read)
+            for array in f.arrays:
+                with open(f._array_cache_path(array["name"]), "w", encoding="utf-8") as fh:
+                    json.dump({"cached_time": wrote,
+                               "data": _labels(wrote, first_day, 6, _marker_sun)}, fh)
+            out = self._read(f, now, f._fetch_all_arrays, self._down)
+            self.assertIsNotNone(out, name)
+            buckets = {}
+            for part in ("_hourly_p50_today", "_hourly_p50_tomorrow", "_hourly_p50_ahead"):
+                buckets.update(out[part])
+            found = self._markers(buckets)
+            self.assertGreaterEqual(len(found), 3, name)
+            self.assertEqual(found, {day: [_true_marker(day)] for day in found}, name)
+
+    def test_the_model_cache_keeps_its_own_fetch_time(self):
+        for name, written, read, first_day in self.CASES:
+            f, tmp = self._forecaster(["m1", "m2"])
+            wrote, now = _epoch(*written), _epoch(*read)
+            for array in f.arrays:
+                rows = _labels(wrote, first_day, 6, _marker_sun)
+                data = {"time": [r[0] for r in rows], "m1": [r[1] for r in rows],
+                        "m2": [r[1] for r in rows]}
+                with open(os.path.join(tmp, f"openmeteo_models_{array['name']}.json"), "w",
+                          encoding="utf-8") as fh:
+                    json.dump({"cached_time": wrote, "data": data}, fh)
+            hourly = self._read(f, now, f._fetch_model_hourly, self._down)
+            self.assertIsNotNone(hourly, name)
+            found = self._markers(hourly["m1"])
+            self.assertGreaterEqual(len(found), 3, name)
+            self.assertEqual(found, {day: [_true_marker(day)] for day in found}, name)
+
+    def test_a_download_after_the_change_is_read_in_the_new_offset(self):
+        """The cache is from before the clocks went forward and too old to serve;
+        the download that replaces it is stamped in summer time."""
+        f, tmp = self._forecaster(["m1", "m2"])
+        wrote, now = _epoch(2027, 3, 28, 0, 10), _epoch(2027, 3, 28, 4, 0)
+        old = _labels(wrote, "2027-03-28", 6, lambda _h: 0.0)
+        for array in f.arrays:
+            with open(os.path.join(tmp, f"openmeteo_models_{array['name']}.json"), "w",
+                      encoding="utf-8") as fh:
+                json.dump({"cached_time": wrote,
+                           "data": {"time": [r[0] for r in old], "m1": [r[1] for r in old],
+                                    "m2": [r[1] for r in old]}}, fh)
+        fresh = _labels(now, "2027-03-28", 6, _marker_sun)
+
+        def get(*_args, **_kwargs):
+            reply = MagicMock()
+            reply.status_code = 200
+            reply.json.return_value = {"hourly": {
+                "time": [r[0] for r in fresh],
+                "global_tilted_irradiance_m1": [r[1] for r in fresh],
+                "global_tilted_irradiance_m2": [r[1] for r in fresh]}}
+            return reply
+        hourly = self._read(f, now, f._fetch_model_hourly, get)
+        found = self._markers(hourly["m1"])
+        self.assertEqual(found, {day: [_true_marker(day)] for day in found})
+        self.assertGreaterEqual(len(found), 3)
+
+    def test_the_archive_is_read_in_the_offset_of_the_moment_it_is_fetched(self):
+        f, _tmp = self._forecaster(["m1"])
+        f._last_model_data_at = SUMMER_FETCH                 # a stale time from elsewhere
+        f._seed_tried_at = 0.0
+        f._load_accuracy_records = lambda: [{"date": "2026-12-01", "actual_kwh": 5.0}]
+        f._fetch_model_history = lambda _cfg, _a, _b: {"time": ["2026-12-01T12:00"],
+                                                       "m1": [500.0]}
+        f._save_model_records = lambda: None
+        seen = []
+        real = f._add_model_rows
+
+        def spy(totals, cfg, times, values, fetched_at=None):
+            seen.append(fetched_at)
+            return real(totals, cfg, times, values, fetched_at=fetched_at)
+        f._add_model_rows = spy
+        with patch.object(omf.time, "time", lambda: WINTER_FETCH):
+            f._seed_model_records()
+        self.assertEqual(seen, [WINTER_FETCH] * len(f.arrays))
+
+
+class TestFactorsBelongToTheSunNotTheClock(unittest.TestCase):
+    """A factor is for an hour of UTC, which is an hour of the sun's day. Keyed
+    by the clock it would slide an hour at each clock change. The fixtures above
+    are all in winter, where the two are the same hour and cannot be told apart."""
+
+    SUMMER_DAY = "2026-07-01"                    # BST: the clock is an hour ahead of UTC
+
+    def test_the_record_is_read_by_utc_hour(self):
+        days = ss.tracking_days(_new_rows(self.SUMMER_DAY, {12: 1.5}, {12: 1.0}))
+        self.assertEqual(days[self.SUMMER_DAY][11], (1.5, 1.0))     # noon BST is 11:00 UTC
+        self.assertNotEqual(days[self.SUMMER_DAY].get(12), (1.5, 1.0))
+
+    def test_old_rows_are_read_by_utc_hour_too(self):
+        days = ss.tracking_days(_old_rows(self.SUMMER_DAY, {12: 1.5}, {13: 1.0}))
+        self.assertEqual(days[self.SUMMER_DAY][11], (1.5, 1.0))
+
+    def test_a_factor_lands_on_the_clock_hour_that_utc_hour_is_today(self):
+        for day, clock_hour in ((self.SUMMER_DAY, 12), ("2026-12-01", 11)):
+            bucket = {f"{day} {hour:02d}:00:00": 1000 for hour in range(8, 16)}
+            shaped = ss.apply_factors(bucket, {11: 0.5})
+            smallest = min(shaped, key=lambda key: shaped[key])
+            self.assertEqual(smallest, f"{day} {clock_hour:02d}:00:00")
+            self.assertEqual(sum(shaped.values()), sum(bucket.values()))
+
+    def test_a_date_at_the_edge_of_the_calendar_gives_no_key(self):
+        self.assertIsNone(ss.hour_start_key("0001-01-01T00:00", WINTER_FETCH))
+        self.assertIsNone(ss.hour_start_key("0001-01-01T00:00", None))
+        ss.utc_hour_of_key("0001-01-01 00:00:00")            # must not raise
+        ss.utc_hour_of_key("9999-12-31 23:00:00")
+
+
+class TestDaylightForAGridEvent(unittest.TestCase):
+    """plugin._event_is_daytime decides whether a grid event may use the mode that
+    lets the panels run. From the labels to the verdict, with the real forecast
+    module in between: the sun is up from the start of the first hour with
+    generation to the END of the last. Read at its start, the last hour was
+    called dark and the panels were curtailed in it."""
+
+    def setUp(self):
+        self.f, _tmp = _forecaster()
+        today = self.f._now_local().date()
+        self.day = today.strftime("%Y-%m-%d")
+        # Sun in the hours ending 09:00 to 15:00: up from 08:00 until 15:00.
+        _fake_arrays(self.f, [(f"{self.day}T{hour:02d}:00", 300.0) for hour in range(9, 16)])
+        self.p = plugin.Plugin.__new__(plugin.Plugin)
+        self.p.logger = MagicMock()
+        self.p.latest_forecast_data = self.f._fetch_all_arrays()
+        self.today = today
+
+    def _at(self, hour, minute):
+        return datetime(self.today.year, self.today.month, self.today.day,
+                        hour, minute, tzinfo=LONDON)
+
+    def test_the_forecast_gives_the_hours_this_test_expects(self):
+        keys = sorted(k for k, v in self.p.latest_forecast_data["_hourly_p50_today"].items()
+                      if v > 0)
+        self.assertEqual(keys[0], f"{self.day} 08:00:00")
+        self.assertEqual(keys[-1], f"{self.day} 14:00:00")
+
+    def test_the_last_hour_with_generation_is_daylight_to_its_end(self):
+        for hour, minute in ((14, 0), (14, 5), (14, 30), (14, 59), (15, 0)):
+            self.assertTrue(self.p._event_is_daytime(self._at(hour, minute)), (hour, minute))
+
+    def test_after_the_last_hour_ends_it_is_dark(self):
+        for hour, minute in ((15, 1), (15, 30), (18, 0), (23, 0)):
+            self.assertFalse(self.p._event_is_daytime(self._at(hour, minute)), (hour, minute))
+
+    def test_the_first_hour_with_generation_is_daylight_from_its_start(self):
+        for hour, minute in ((8, 0), (8, 10), (8, 59), (11, 0)):
+            self.assertTrue(self.p._event_is_daytime(self._at(hour, minute)), (hour, minute))
+        for hour, minute in ((7, 59), (7, 0), (3, 0)):
+            self.assertFalse(self.p._event_is_daytime(self._at(hour, minute)), (hour, minute))
+
+    def test_no_forecast_is_dark(self):
+        self.p.latest_forecast_data = {}
+        self.assertFalse(self.p._event_is_daytime(self._at(12, 0)))
+        self.assertFalse(self.p._event_is_daytime(None))
+
+
+class TestTheSumsStartAgainOnTheNewKeys(unittest.TestCase):
+    """On the day of the upgrade the tracking sums so far were made on the old
+    keys. Kept, the ratio that scales the forecast would read high until midnight."""
+
+    def _plugin(self, store):
+        p = plugin.Plugin.__new__(plugin.Plugin)
+        p.store = store
+        p.logger = MagicMock()
+        p.latest_forecast_data = {}
+        p.latest_inverter_data = {}
+        p.daily_energy = None
+        p._day_kwh = lambda _key: 6.0
+        p._forecast_kwh_between = lambda _a, _b: 0.0
+        p._pv_unclipped = lambda _data: True
+        p._record_pv_tracking_hour = lambda _today: None
+        return p
+
+    def test_sums_from_the_old_keys_are_dropped_once(self):
+        today = plugin._local_today_str()
+        p = self._plugin({"pv_track_date": today, "pv_track_actual_kwh": 6.0,
+                          "pv_track_forecast_kwh": 3.0, "pv_track_ratio": 2.0,
+                          "pv_track_factor": 1.3, "pv_track_clipped_min": 4.0,
+                          "pv_track_last_epoch": 1.0, "pv_track_last_pv_kwh": 5.0,
+                          "pv_track_last_hour": 11})
+        p._update_pv_tracking()
+        self.assertEqual(p.store["pv_track_hour_keys"], "start")
+        self.assertEqual(p.store["pv_track_actual_kwh"], 0.0)
+        self.assertEqual(p.store["pv_track_forecast_kwh"], 0.0)
+        self.assertEqual(p.store["pv_track_factor"], 1.0)
+        self.assertIsNone(p.store["pv_track_ratio"])
+        self.assertEqual(p.store["pv_track_last_hour"], 11)      # no second row this hour
+        # Sums made since are kept.
+        p.store.update(pv_track_actual_kwh=2.0, pv_track_forecast_kwh=2.5)
+        p._update_pv_tracking()
+        self.assertEqual(p.store["pv_track_actual_kwh"], 2.0)
+        self.assertEqual(p.store["pv_track_forecast_kwh"], 2.5)
+
+    def test_a_new_day_starts_on_the_new_keys(self):
+        p = self._plugin({"pv_track_date": "2026-01-01", "pv_track_actual_kwh": 6.0})
+        p._update_pv_tracking()
+        self.assertEqual(p.store["pv_track_hour_keys"], "start")
+        self.assertEqual(p.store["pv_track_actual_kwh"], 0.0)
+
+    def test_the_marker_is_saved_and_restored_with_the_sums(self):
+        import inspect
+        import plugin_accounting
+        text = inspect.getsource(plugin_accounting)
+        self.assertGreaterEqual(text.count('"pv_track_hour_keys"'), 3)
 
 
 if __name__ == "__main__":

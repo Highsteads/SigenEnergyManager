@@ -101,6 +101,17 @@ class ProfileMixin:
                                ("pv_track_ratio", None), ("pv_track_last_hour", None)):
                 self.store[key] = value
             self.store["pv_track_date"] = today
+        if self.store.get("pv_track_hour_keys") != "start":
+            # 5.152.0: today's sums so far were made on the old hour keys, which
+            # ran an hour late, so the forecast half is short of the morning it
+            # covers and the ratio would read high until midnight. Start again
+            # from here: no ratio for a while is better than a wrong one.
+            for key, value in (("pv_track_actual_kwh", 0.0), ("pv_track_forecast_kwh", 0.0),
+                               ("pv_track_clipped_min", 0.0), ("pv_track_last_epoch", 0.0),
+                               ("pv_track_last_pv_kwh", None), ("pv_track_factor", 1.0),
+                               ("pv_track_ratio", None)):
+                self.store[key] = value
+            self.store["pv_track_hour_keys"] = "start"
         now     = time.time()
         pv_now  = self._day_kwh("pv_daily_kwh")       # None while not read today
         partial = bool(self.store.get("energy_day_partial", False)) or pv_now is None
@@ -145,8 +156,11 @@ class ProfileMixin:
         base = fc.get("_hourly_base_today")
         if not isinstance(base, dict) or not base:
             return None
+        key = f"{today} {hour:02d}:00:00"
+        if key not in base:
+            return None                                 # not known is not "no sun"
         try:
-            return round(float(base.get(f"{today} {hour:02d}:00:00", 0)) / 1000.0, 3)
+            return round(float(base[key]) / 1000.0, 3)
         except (TypeError, ValueError):
             return None
 

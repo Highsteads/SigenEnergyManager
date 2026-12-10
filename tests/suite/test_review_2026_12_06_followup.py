@@ -2282,6 +2282,7 @@ class TestBatchIGap2NoSolarFigureMeansNoTrackingFactor(unittest.TestCase):
         p._forecast_kwh_between    = MagicMock(return_value=0.0)
         p._pv_unclipped            = MagicMock(return_value=True)
         p.store.update({"pv_track_date": DE.D1, "pv_track_actual_kwh": 6.0,
+                        "pv_track_hour_keys": "start",       # sums made on 5.152.0's keys
                         "pv_track_forecast_kwh": 10.0, "pv_track_last_epoch": 0.0,
                         "pv_track_last_pv_kwh": None, "pv_track_clipped_min": 0.0,
                         "energy_day_partial": False,
