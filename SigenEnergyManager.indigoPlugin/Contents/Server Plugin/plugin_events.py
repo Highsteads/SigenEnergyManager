@@ -618,6 +618,10 @@ class OctopusEventsMixin:
         `happy_hour_booked_codes` is a fact the plugin holds on the API's own
         word — not a guess — and it outranks a feed that has not caught up.
         """
+        # Octopus's own answer, kept before it is overridden: the saved booking
+        # file needs it. setdefault, because the reply is cached between polls.
+        for e in (data or {}).get("events") or []:
+            e.setdefault("listed", bool(e.get("joined")))
         codes = {str(x) for x in (self.store.get("happy_hour_booked_codes") or [])}
         if not codes:
             return
@@ -625,6 +629,37 @@ class OctopusEventsMixin:
             if (e.get("direction") == SAVING_SESSION_HAPPY_HOUR
                     and str(e.get("code") or "") in codes):
                 e["joined"] = True
+
+    def _save_booked_free_hours(self, data, now_utc):
+        """Write the booked Happy Hours to booked_free_hours.json (5.152.1).
+
+        The morning and evening report scripts read it. A "Booked" line in the log
+        says only what was asked for at the time, not a slot moved since.
+        """
+        cutoff = now_utc - timedelta(days=1)      # today's finished hours stay in
+        tz = _london_tz()
+        booked = [e for e in (data or {}).get("events") or []
+                  if e.get("direction") == SAVING_SESSION_HAPPY_HOUR and e.get("joined")
+                  and e.get("start_at") and e.get("end_at") and e["end_at"] > cutoff]
+        # On a day Octopus lists, only what it lists: a slot moved in the app must
+        # not stay because the plugin first booked it. A day it lists nothing for
+        # keeps the plugin's own bookings, which the feed may not show yet.
+        def _day(e):
+            return e["start_at"].astimezone(tz).date() if tz else e["start_at"].date()
+
+        listed_days = {_day(e) for e in booked if e.get("listed", True)}
+        slots = [{"code": str(e.get("code") or ""),
+                  "start": e["start_at"].isoformat(), "end": e["end_at"].isoformat()}
+                 for e in booked
+                 if e.get("listed", True) or _day(e) not in listed_days]
+        # When the data was fetched, not when this ran: a failed fetch hands back
+        # the last good reply, and the reader must be able to see its age.
+        fetched = (data or {}).get("fetched_at")
+        checked = (datetime.fromtimestamp(fetched, timezone.utc)
+                   if isinstance(fetched, (int, float)) else now_utc)
+        _atomic_write_json(os.path.join(self.data_dir, "booked_free_hours.json"),
+                           {"version": 1, "checkedAt": checked.isoformat(),
+                            "slots": slots})
 
     def _mark_happy_hour_note_sent(self, key):
         """Record a note key. True if it was new. Keys are structured (kind, day,
@@ -1128,6 +1163,10 @@ class OctopusEventsMixin:
         except Exception:                                           # noqa: BLE001
             self.logger.exception("[HappyHour] The booking check raised - skipped "
                                   "this poll")
+        try:
+            self._save_booked_free_hours(data, now_utc)
+        except Exception as exc:                                    # noqa: BLE001
+            log(f"[HappyHour] Could not save the booked hours: {exc}", level="WARNING")
         # Normalised to str on BOTH sides. GraphQL's ID type is specified to
         # serialise as a STRING, and this payload happens to return an int — so
         # comparing the raw value against a persisted set is one API tweak away

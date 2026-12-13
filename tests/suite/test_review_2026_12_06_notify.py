@@ -666,7 +666,7 @@ class TestVppShortfallAlertText(unittest.TestCase):
         with patch.object(plugin, "vpp_log"), patch.object(plugin, "log"):
             p._start_vpp_precharge(case._event())
         title, body = p._send_pushover.call_args.args[:2]
-        self.assertRegex(title, r"^The battery is short for the \d{1,2}(:\d\d)?[ap]m Axle window$")
+        self.assertRegex(title, r"^The battery is short for the (\d{1,2}(:\d\d)?[ap]m|midday|midnight) Axle window$")
         _is_plain(self, title, sentence=False)
         for paragraph in body.split("\n\n"):
             _is_plain(self, paragraph)

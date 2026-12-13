@@ -138,8 +138,9 @@
 #              Claude Opus 5.5 (5.151.0 - inverter and plant alarms named in plain English, with two events)
 #              Claude Sonnet 5.5 (5.151.1 - Axle disagreement warning at 0.1 kWh)
 #              Claude Fable 5.2 (5.152.0 - the plan ahead, published; solar forecast hours put right)
-# Date:        10-12-2026 UK
-# Version:     5.152.0
+#              Claude Sonnet 5.5 (5.152.1 - the booked free hours saved to a file)
+# Date:        13-12-2026 UK
+# Version:     5.152.1
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of

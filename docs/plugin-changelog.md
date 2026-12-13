@@ -21,6 +21,10 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.152.1 - 13 December 2026
+
+`_save_booked_free_hours()` writes `booked_free_hours.json` (`version`, `checkedAt` = the reply's `fetched_at`, `slots` of `code`/`start`/`end`) after the booking step of each Saving Sessions poll, in its own try. `_apply_local_happy_hour_bookings` now keeps Octopus's own answer in `e["listed"]` before forcing `joined`; on a day Octopus lists any booked Happy Hour, the file holds only those. A day it lists none for keeps the plugin's own bookings (feed lag), so a slot cancelled outright stays listed. Display only: the battery's free-import windows are unchanged and still follow the forced flag. A clock-dependent test in `test_review_2026_12_06_notify.py` now accepts midday and midnight. Suite 4363.
+
 ## 5.152.0 (10-Dec-2026)
 
 Competitor review wave 3: a published forward plan and the solar forecast's time of day. Nothing writes a register, and no constant in `flux_strategy` or `battery_manager` changed. One line of `battery_manager` did: `_flux_clip_risk_passed` holds the tracking factor at one or above (below). What changes a decision is the hour each forecast figure is filed under; the evidence is in [Solar forecast, time of day](solar-time-of-day.md).
