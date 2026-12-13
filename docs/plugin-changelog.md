@@ -21,6 +21,10 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.152.2 - 13 December 2026
+
+`_apply_local_happy_hour_bookings` no longer forces `joined` for ever. A plugin code Octopus does not list is dropped if it was listed before (`happy_hour_confirmed_codes`), the reply carries joined events (`history` or any listed) and the hour has not begun, or if Octopus lists a non-plugin slot the same day. An hour under way is never taken back; dropped codes persist in `happy_hour_dropped_codes` until listed again, and `_auto_book_happy_hours` adds nothing on their day. `booked_free_hours.json` is now simply the joined slots. Open: a pure cancellation before Octopus first lists the slot stays booked (indistinguishable from feed lag); `plan_day` does not count an hour already used today against the weekend limit. Audited by Fable 5.2. Suite 4376.
+
 ## v5.152.1 - 13 December 2026
 
 `_save_booked_free_hours()` writes `booked_free_hours.json` (`version`, `checkedAt` = the reply's `fetched_at`, `slots` of `code`/`start`/`end`) after the booking step of each Saving Sessions poll, in its own try. `_apply_local_happy_hour_bookings` now keeps Octopus's own answer in `e["listed"]` before forcing `joined`; on a day Octopus lists any booked Happy Hour, the file holds only those. A day it lists none for keeps the plugin's own bookings (feed lag), so a slot cancelled outright stays listed. Display only: the battery's free-import windows are unchanged and still follow the forced flag. A clock-dependent test in `test_review_2026_12_06_notify.py` now accepts midday and midnight. Suite 4363.

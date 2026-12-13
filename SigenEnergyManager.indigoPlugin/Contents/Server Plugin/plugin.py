@@ -139,8 +139,9 @@
 #              Claude Sonnet 5.5 (5.151.1 - Axle disagreement warning at 0.1 kWh)
 #              Claude Fable 5.2 (5.152.0 - the plan ahead, published; solar forecast hours put right)
 #              Claude Sonnet 5.5 (5.152.1 - the booked free hours saved to a file)
+#              Claude Sonnet 5.5 (5.152.2 - a moved or cancelled free hour is dropped)
 # Date:        13-12-2026 UK
-# Version:     5.152.1
+# Version:     5.152.2
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of
@@ -3241,6 +3242,8 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
         self.store["happy_hour_notes_sent"]     = []     # "kind:day[:codes]" keys, never prose
         self.store["happy_hour_book_refused"]   = []     # slot codes Octopus would not book
         self.store["happy_hour_booked_codes"]   = []     # slot codes THIS plugin booked (5.112.1)
+        self.store["happy_hour_confirmed_codes"] = []    # ... that Octopus has since listed (5.152.2)
+        self.store["happy_hour_dropped_codes"]  = []     # ... and no longer does (5.152.2)
         self.store["happy_hour_used"]           = {}     # {"day", "spans", "kwh"} for the result note
         self.store["happy_hour_book_warned"]    = ""     # warn-once day for "import is off"
         # Pushovers that did not go and cannot be written again (unsent_pushes.py).

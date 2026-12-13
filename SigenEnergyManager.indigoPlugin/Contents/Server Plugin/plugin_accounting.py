@@ -2343,6 +2343,10 @@ class AccountingMixin:
                 list(self.store.get("happy_hour_book_refused") or [])[-200:],
             "happy_hour_booked_codes":
                 list(self.store.get("happy_hour_booked_codes") or [])[-200:],
+            "happy_hour_confirmed_codes":
+                list(self.store.get("happy_hour_confirmed_codes") or [])[-200:],
+            "happy_hour_dropped_codes":
+                list(self.store.get("happy_hour_dropped_codes") or [])[-200:],
             # Pushovers that did not go and cannot be written again (finding 77).
             "unsent_pushes":
                 _unsent_pushes.clean(self.store.get("unsent_pushes")),
@@ -2423,7 +2427,8 @@ class AccountingMixin:
                 self.store["saving_sessions_not_our_region"] = \
                     list(data["saving_sessions_not_our_region"])[-200:]
             for _k in ("happy_hour_notes_sent", "happy_hour_book_refused",
-                       "happy_hour_booked_codes"):
+                       "happy_hour_booked_codes", "happy_hour_confirmed_codes",
+                       "happy_hour_dropped_codes"):
                 if data.get(_k):
                     self.store[_k] = [str(x) for x in list(data[_k])[-200:]]
             if data.get("unsent_pushes"):

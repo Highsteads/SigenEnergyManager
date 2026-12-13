@@ -2,7 +2,7 @@
 
 **Runs a Sigenergy solar battery from Indigo, so the house buys as little from the grid as it can.**
 
-**Version:** 5.152.1 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
+**Version:** 5.152.2 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
 
 **[Read the full guide](https://highsteads.github.io/SigenEnergyManager/)** — setting up, how it decides what the battery does, and what to do when something goes wrong.
 
@@ -54,6 +54,8 @@ My [Dashboards plugin](https://github.com/Highsteads/Dashboards) reads this plug
 The [full guide](https://highsteads.github.io/SigenEnergyManager/) goes through each step, explains every setting, and covers what to do if something does not work.
 
 ## What's new
+
+**5.152.2 (13 December 2026)** - A free hour the plugin booked and you then moved or cancelled in the Octopus app was still treated as booked, so the battery would have charged from the grid in the old hour at the normal price. The plugin now goes by Octopus's own list, and books nothing more on a day you have changed. A slot cancelled outright within the first hour or so after booking can still slip through.
 
 **5.152.1 (13 December 2026)** - The plugin now saves the free hours you have booked, as Octopus lists them, to a file called `booked_free_hours.json` in its data folder, so other scripts can read the true times. A slot you move in the Octopus app is taken from Octopus, not from what the plugin first booked.
 

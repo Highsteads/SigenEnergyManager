@@ -504,8 +504,18 @@ class OctopusEventsMixin:
             house = None
         soc = (self.latest_inverter_data or {}).get("batterySoc")
 
+        # Days on which the owner moved or cancelled a slot: read from the whole
+        # reply, so the day stays theirs after the dropped hour has passed.
+        dropped = {str(x) for x in (self.store.get("happy_hour_dropped_codes") or [])}
+        changed = {e["start_at"].astimezone(tz).date()
+                   for e in data.get("events") or []
+                   if e.get("start_at") and str(e.get("code") or "") in dropped}
         for day in sorted(by_day):
             pairs = by_day[day]
+            if day in changed:
+                self.logger.debug(f"[HappyHour] {day}: changed in the Octopus app, "
+                                  f"left as it is")
+                continue
             start_kwh = None
             if day == today and isinstance(soc, (int, float)):
                 # Decided on the day: the overnight charge has already happened,
@@ -612,23 +622,75 @@ class OctopusEventsMixin:
             self._save_accumulators()
 
     def _apply_local_happy_hour_bookings(self, data):
-        """Mark as booked every Happy Hour slot this plugin booked itself (5.112.1).
+        """Settle which Happy Hour slots this plugin booked still count as booked.
 
         The booking mutation answers with the booked event, so a code in
-        `happy_hour_booked_codes` is a fact the plugin holds on the API's own
-        word — not a guess — and it outranks a feed that has not caught up.
+        `happy_hour_booked_codes` outranks a feed that has not caught up.
+
+        5.152.2: not for ever. A slot the owner moves or cancels must go, or the
+        battery charges through it at the normal price. A plugin slot Octopus
+        does not list is dropped when
+          * Octopus listed it before (`happy_hour_confirmed_codes`), the reply
+            does carry this account's joined events, and the hour has not begun;
+          * or Octopus lists, on the same day, a slot the plugin did not book.
+        An hour under way is never taken back. A dropped slot stays dropped
+        (`happy_hour_dropped_codes`) until Octopus lists it again.
         """
-        # Octopus's own answer, kept before it is overridden: the saved booking
-        # file needs it. setdefault, because the reply is cached between polls.
+        events = [e for e in (data or {}).get("events") or []
+                  if e.get("direction") == SAVING_SESSION_HAPPY_HOUR]
         for e in (data or {}).get("events") or []:
+            # Octopus's own answer, kept before it is overridden. setdefault,
+            # because the reply is cached between polls.
             e.setdefault("listed", bool(e.get("joined")))
         codes = {str(x) for x in (self.store.get("happy_hour_booked_codes") or [])}
         if not codes:
             return
-        for e in (data or {}).get("events") or []:
-            if (e.get("direction") == SAVING_SESSION_HAPPY_HOUR
-                    and str(e.get("code") or "") in codes):
+        before_c = [str(x) for x in (self.store.get("happy_hour_confirmed_codes") or [])]
+        before_d = [str(x) for x in (self.store.get("happy_hour_dropped_codes") or [])]
+        confirmed, dropped = list(before_c), list(before_d)
+        # A reply with no joined event at all says nothing about any one slot.
+        answered = bool(data.get("history")) or any(
+            e.get("listed") for e in data.get("events") or [])
+        tz  = _london_tz()
+        now = datetime.now(timezone.utc)
+
+        def _day(e):
+            start = e.get("start_at")
+            if not start:
+                return None
+            return start.astimezone(tz).date() if tz else start.date()
+
+        owners = {_day(e) for e in events
+                  if e["listed"] and str(e.get("code") or "") not in codes}
+        for e in events:
+            code = str(e.get("code") or "")
+            if code not in codes:
+                continue
+            if e["listed"]:
                 e["joined"] = True
+                if code not in confirmed:
+                    confirmed.append(code)
+                if code in dropped:
+                    dropped.remove(code)
+                continue
+            start = e.get("start_at")
+            if code in dropped:
+                drop = True
+            elif start and start <= now:
+                drop = False
+            elif code in confirmed:
+                drop = answered
+            else:
+                drop = _day(e) in owners
+            e["joined"] = not drop
+            if drop and code not in dropped:
+                dropped.append(code)
+                log(f"[HappyHour] Octopus no longer lists {code}, so it is not treated "
+                    f"as booked and nothing more is booked that day.")
+        if confirmed != before_c or dropped != before_d:
+            self.store["happy_hour_confirmed_codes"] = confirmed[-200:]
+            self.store["happy_hour_dropped_codes"]   = dropped[-200:]
+            self._save_accumulators()
 
     def _save_booked_free_hours(self, data, now_utc):
         """Write the booked Happy Hours to booked_free_hours.json (5.152.1).
@@ -637,21 +699,11 @@ class OctopusEventsMixin:
         says only what was asked for at the time, not a slot moved since.
         """
         cutoff = now_utc - timedelta(days=1)      # today's finished hours stay in
-        tz = _london_tz()
-        booked = [e for e in (data or {}).get("events") or []
-                  if e.get("direction") == SAVING_SESSION_HAPPY_HOUR and e.get("joined")
-                  and e.get("start_at") and e.get("end_at") and e["end_at"] > cutoff]
-        # On a day Octopus lists, only what it lists: a slot moved in the app must
-        # not stay because the plugin first booked it. A day it lists nothing for
-        # keeps the plugin's own bookings, which the feed may not show yet.
-        def _day(e):
-            return e["start_at"].astimezone(tz).date() if tz else e["start_at"].date()
-
-        listed_days = {_day(e) for e in booked if e.get("listed", True)}
         slots = [{"code": str(e.get("code") or ""),
                   "start": e["start_at"].isoformat(), "end": e["end_at"].isoformat()}
-                 for e in booked
-                 if e.get("listed", True) or _day(e) not in listed_days]
+                 for e in (data or {}).get("events") or []
+                 if e.get("direction") == SAVING_SESSION_HAPPY_HOUR and e.get("joined")
+                 and e.get("start_at") and e.get("end_at") and e["end_at"] > cutoff]
         # When the data was fetched, not when this ran: a failed fetch hands back
         # the last good reply, and the reader must be able to see its age.
         fetched = (data or {}).get("fetched_at")
