@@ -21,6 +21,10 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.152.4 - 15 December 2026
+
+`plugin_resilience._check_storm_watch_once`: MeteoAlarm returning no level (None) with the Met Office readable is no longer logged as a disagreement (12 Warnings 10-13 Dec, all `UNREADABLE`). The first such check logs one ordinary line, the next ones say nothing, and the `STORM_MA_WARN_AFTER` (6) th check in a row logs one Warning (counter `storm_ma_unreadable_run`, reset by any readable MeteoAlarm answer). The Met Office level still sets the storm level alone, as before. A real disagreement (both readable, different levels) still warns once per pair. New tests/suite/test_storm_meteoalarm_unreadable.py (6). Suite 4384.
+
 ## v5.152.3 - 15 December 2026
 
 `tick_stages` 1.3: new `SLOW_TICK_WARN_S = 60.0` gates the held-inverter slow-pass warning. `SLOW_TICK_S = 30.0` still counts slow passes for the daily line. A Flux pass that writes and reads back the inverter's settings at one request a second takes 30-50 s by design (158 warnings 7-14 Dec, all the Flux supervisor, no warned pass over 60 s). The warning's wording no longer says nothing was read. Suite 4377.

@@ -479,7 +479,24 @@ class ResilienceMixin:
                 # that the second source had failed.
                 log(f"[Storm] Met Office check unreadable, using MeteoAlarm alone: {mo[1]}",
                     level="WARNING")
-            if mo_level is not None and mo_level != ma_level:
+            if mo_level is not None and ma_level is None:
+                # 5.152.4: MeteoAlarm giving no answer is not a disagreement, and the
+                # Met Office level stands on its own. Say so once, at the ordinary
+                # level, and warn only when it has gone on for STORM_MA_WARN_AFTER
+                # checks in a row, because a feed that stays dead would otherwise
+                # never show (the other source keeps the level known).
+                run = int(self.store.get("storm_ma_unreadable_run") or 0) + 1
+                self.store["storm_ma_unreadable_run"] = run
+                self.store["storm_disagree_logged"] = ""
+                if run == 1:
+                    log(f"[Storm] MeteoAlarm could not be read this time, so the Met Office "
+                        f"level for {mo_region} ({mo_level.upper()}) is used alone: {ma_reason}")
+                elif run == STORM_MA_WARN_AFTER:
+                    log(f"[Storm] MeteoAlarm has not been readable for {run} checks in a row, "
+                        f"so the Met Office level for {mo_region} ({mo_level.upper()}) is "
+                        f"used alone: {ma_reason}", level="WARNING")
+            elif mo_level is not None and mo_level != ma_level:
+                self.store["storm_ma_unreadable_run"] = 0
                 pair = f"{ma_level}/{mo_level}"
                 if self.store.get("storm_disagree_logged") != pair:
                     self.store["storm_disagree_logged"] = pair
@@ -489,6 +506,8 @@ class ResilienceMixin:
                         level="WARNING")
             else:
                 self.store["storm_disagree_logged"] = ""
+                if ma_level is not None:
+                    self.store["storm_ma_unreadable_run"] = 0
 
         new_level, reason = _combine_storm_sources((ma_level, ma_reason), mo)
 

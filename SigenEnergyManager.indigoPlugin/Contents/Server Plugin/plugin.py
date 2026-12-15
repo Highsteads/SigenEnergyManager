@@ -141,8 +141,9 @@
 #              Claude Sonnet 5.5 (5.152.1 - the booked free hours saved to a file)
 #              Claude Sonnet 5.5 (5.152.2 - a moved or cancelled free hour is dropped)
 #              Claude Sonnet 5.5 (5.152.3 - slow-pass warning at 60 s)
+#              Claude Sonnet 5.5 (5.152.4 - MeteoAlarm unreadable is not a disagreement)
 # Date:        15-12-2026 UK
-# Version:     5.152.3
+# Version:     5.152.4
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of
@@ -1318,6 +1319,9 @@ STORM_SOC_AMBER  = 50.0
 # Office warning has expired by then). A failed poll is "unknown", never
 # all-clear — see _check_storm_watch.
 STORM_POLL_FAIL_LIMIT = 12
+# 5.152.4: checks in a row with MeteoAlarm unreadable (and the Met Office readable)
+# before that is a Warning. Until then it is one ordinary line.
+STORM_MA_WARN_AFTER = 6
 
 # Storm export-suppression release point. The storm override holds export off so
 # the battery banks kWh ahead of a possible power cut — but ONLY while it is still

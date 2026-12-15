@@ -2,7 +2,7 @@
 
 **Runs a Sigenergy solar battery from Indigo, so the house buys as little from the grid as it can.**
 
-**Version:** 5.152.3 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
+**Version:** 5.152.4 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
 
 **[Read the full guide](https://highsteads.github.io/SigenEnergyManager/)** — setting up, how it decides what the battery does, and what to do when something goes wrong.
 
@@ -54,6 +54,8 @@ My [Dashboards plugin](https://github.com/Highsteads/Dashboards) reads this plug
 The [full guide](https://highsteads.github.io/SigenEnergyManager/) goes through each step, explains every setting, and covers what to do if something does not work.
 
 ## What's new
+
+**5.152.4 (15 December 2026)** - When the Met Office page could be read but MeteoAlarm could not, the log said the two sources disagreed, which was wrong: one of them had simply not answered. It now says once that MeteoAlarm could not be read and that the Met Office level is used alone. It warns only if MeteoAlarm stays unreadable for six checks in a row. A real disagreement, with both sources answering, still warns as before.
 
 **5.152.3 (15 December 2026)** - A warning that one pass of the plugin had taken more than 30 seconds came up about twenty times a day while it was charging or selling. Setting the inverter and reading each setting back takes that long, so nothing was wrong. It now warns only when a pass takes more than a minute, and the daily summary still counts the slower ones.
 

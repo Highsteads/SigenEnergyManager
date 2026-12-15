@@ -7,6 +7,10 @@ nav_order: 9
 
 The newest version is at the top. A fuller, technical record of the recent versions is in the [developer changelog](plugin-changelog.md).
 
+## 5.152.4 - 15 December 2026
+
+When the Met Office page could be read but MeteoAlarm could not, the log said the two sources disagreed, which was wrong: one of them had simply not answered. It now says once that MeteoAlarm could not be read and that the Met Office level is used alone. It warns only if MeteoAlarm stays unreadable for six checks in a row. A real disagreement, with both sources answering, still warns as before.
+
 ## 5.152.3 - 15 December 2026
 
 A warning that one pass of the plugin had taken more than 30 seconds came up about twenty times a day while it was charging or selling. Setting the inverter and reading each setting back takes that long, so nothing was wrong. It now warns only when a pass takes more than a minute, and the daily summary still counts the slower ones.
