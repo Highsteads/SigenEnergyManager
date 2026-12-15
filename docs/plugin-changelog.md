@@ -21,6 +21,10 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.152.3 - 15 December 2026
+
+`tick_stages` 1.3: new `SLOW_TICK_WARN_S = 60.0` gates the held-inverter slow-pass warning. `SLOW_TICK_S = 30.0` still counts slow passes for the daily line. A Flux pass that writes and reads back the inverter's settings at one request a second takes 30-50 s by design (158 warnings 7-14 Dec, all the Flux supervisor, no warned pass over 60 s). The warning's wording no longer says nothing was read. Suite 4377.
+
 ## v5.152.2 - 13 December 2026
 
 `_apply_local_happy_hour_bookings` no longer forces `joined` for ever. A plugin code Octopus does not list is dropped if it was listed before (`happy_hour_confirmed_codes`), the reply carries joined events (`history` or any listed) and the hour has not begun, or if Octopus lists a non-plugin slot the same day. An hour under way is never taken back; dropped codes persist in `happy_hour_dropped_codes` until listed again, and `_auto_book_happy_hours` adds nothing on their day. `booked_free_hours.json` is now simply the joined slots. Open: a pure cancellation before Octopus first lists the slot stays booked (indistinguishable from feed lag); `plan_day` does not count an hour already used today against the weekend limit. Audited by Fable 5.2. Suite 4376.

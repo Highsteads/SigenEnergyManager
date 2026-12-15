@@ -1039,28 +1039,40 @@ class TestASlowPassWhileTheInverterIsHeld(unittest.TestCase):
         return _said(self.owner.logger.warning)
 
     def test_it_warns_and_names_the_stage_that_took_the_time(self):
-        self.stages.note_stage_time("storm watch", 31.0)
+        self.stages.note_stage_time("storm watch", 61.0)
         self.stages.note_stage_time("battery manager", 0.4)
-        self.stages.note_tick(33.0, 1000.0, "2026-12-06", "the Flux controller")
+        self.stages.note_tick(63.0, 1000.0, "2026-12-06", "the Flux controller")
         warned = self._warned()
         self.assertEqual(len(warned), 1)
-        self.assertIn("33 seconds while the Flux controller held the inverter", warned[0])
-        self.assertIn("the storm watch stage, which took 31 seconds", warned[0])
+        self.assertIn("63 seconds while the Flux controller held the inverter", warned[0])
+        self.assertIn("the storm watch stage, which took 61 seconds", warned[0])
         _is_plain(self, warned[0])
 
     def test_a_slow_pass_with_nothing_holding_the_inverter_is_not_a_warning(self):
         self.stages.note_tick(45.0, 1000.0, "2026-12-06", "")
         self.assertEqual(self._warned(), [])
 
-    def test_a_pass_of_thirty_seconds_or_less_is_not_slow(self):
-        self.stages.note_tick(30.0, 1000.0, "2026-12-06", "an Axle window")
+    def test_a_pass_of_a_minute_or_less_is_not_warned_about(self):
+        self.stages.note_tick(48.6, 1000.0, "2026-12-06", "the Flux controller")
+        self.stages.note_tick(60.0, 2000.0, "2026-12-06", "an Axle window")
         self.assertEqual(self._warned(), [])
+
+    def test_a_pass_of_exactly_thirty_seconds_is_not_counted_for_the_day(self):
+        self.stages.note_tick(30.0, 1000.0, "2026-12-06", "the Flux controller")
+        self.stages.note_tick(1.0, 2000.0, "2026-12-07", "")
+        self.assertIn("None took longer than 30 seconds", _said(self.owner.logger.info)[0])
+
+    def test_a_pass_too_short_to_warn_about_is_still_counted_for_the_day(self):
+        self.stages.note_tick(48.6, 1000.0, "2026-12-06", "the Flux controller")
+        self.stages.note_tick(1.0, 2000.0, "2026-12-07", "")
+        line = _said(self.owner.logger.info)[0]
+        self.assertIn("1 of them took longer than 30 seconds, 1 while", line)
 
     def test_it_warns_at_most_once_in_ten_minutes_and_then_counts_the_rest(self):
         for i in range(4):
-            self.stages.note_tick(40.0, 1000.0 + i * 60, "2026-12-06", "an Axle window")
+            self.stages.note_tick(70.0, 1000.0 + i * 60, "2026-12-06", "an Axle window")
         self.assertEqual(len(self._warned()), 1)
-        self.stages.note_tick(40.0, 1000.0 + 601, "2026-12-06", "an Axle window")
+        self.stages.note_tick(70.0, 1000.0 + 601, "2026-12-06", "an Axle window")
         warned = self._warned()
         self.assertEqual(len(warned), 2)
         self.assertIn("3 more slow passes went unreported", warned[1])
@@ -1068,7 +1080,7 @@ class TestASlowPassWhileTheInverterIsHeld(unittest.TestCase):
     def test_one_stage_time_does_not_leak_into_the_next_pass(self):
         self.stages.note_stage_time("storm watch", 31.0)
         self.stages.note_tick(1.0, 1000.0, "2026-12-06", "")
-        self.stages.note_tick(40.0, 1010.0, "2026-12-06", "the Flux controller")
+        self.stages.note_tick(70.0, 1010.0, "2026-12-06", "the Flux controller")
         self.assertNotIn("storm watch", self._warned()[0])
 
 

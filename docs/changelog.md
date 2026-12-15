@@ -7,6 +7,10 @@ nav_order: 9
 
 The newest version is at the top. A fuller, technical record of the recent versions is in the [developer changelog](plugin-changelog.md).
 
+## 5.152.3 - 15 December 2026
+
+A warning that one pass of the plugin had taken more than 30 seconds came up about twenty times a day while it was charging or selling. Setting the inverter and reading each setting back takes that long, so nothing was wrong. It now warns only when a pass takes more than a minute, and the daily summary still counts the slower ones.
+
 ## 5.152.2 - 13 December 2026
 
 A free hour the plugin booked and you then moved or cancelled in the Octopus app was still treated as booked, so the battery would have charged from the grid in the old hour at the normal price. The plugin now goes by Octopus's own list, and books nothing more on a day you have changed. A slot cancelled outright within the first hour or so after booking can still slip through.

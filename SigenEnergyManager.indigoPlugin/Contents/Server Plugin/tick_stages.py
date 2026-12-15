@@ -4,8 +4,8 @@
 # Description: Runs each stage of the plugin's 10-second tick by itself, so one
 #              stage that raises cannot stop the stages after it. Indigo-free.
 # Author:      CliveS & Claude Fable 5.2
-# Date:        06-12-2026
-# Version:     1.2
+# Date:        15-12-2026
+# Version:     1.3
 #
 # WHY THIS MODULE EXISTS (review 06-12-2026, findings 1, 25, 92, 93 and 136)
 # ---------------------------------------------------------------------------
@@ -52,9 +52,15 @@
 # the length of each pass (note_tick), and two things are said:
 #   * once a day, one line: how many passes, the longest, the figure 95 in every
 #     100 came in under, and the slowest stage;
-#   * a WARNING when one pass takes longer than SLOW_TICK_S while the Flux
+#   * a WARNING when one pass takes longer than SLOW_TICK_WARN_S while the Flux
 #     controller or an Axle window holds the inverter, at most one every
 #     SLOW_TICK_WARN_EVERY_S, naming the stage that took the time.
+#
+# 1.3 (15-12-2026): the warning's limit is 60 s, not the 30 s the daily line
+# counts. Setting and reading back the inverter's settings costs one Modbus
+# request a second, so a Flux pass of 30 to 50 s is the design working: 158
+# warnings from 7 to 14-12-2026, every one the Flux supervisor, no warned pass
+# over 60 s.
 
 import math
 import time
@@ -62,7 +68,8 @@ from datetime import datetime
 
 TRACEBACK_EVERY_S = 600.0   # at most one traceback per stage in this long
 MAX_BACKOFF_S     = 60.0    # a failed stage waits this long, or its own interval if shorter
-SLOW_TICK_S            = 30.0    # a pass longer than this is slow
+SLOW_TICK_S            = 30.0    # a pass longer than this is slow, and counted
+SLOW_TICK_WARN_S       = 60.0    # a held pass longer than this is warned about
 SLOW_TICK_WARN_EVERY_S = 600.0   # at most one slow-pass warning in this long
 MAX_TICK_SAMPLES       = 50000   # a day at a 5 s poll is about 17,000
 LOOP_GUARD_NAME        = "tick"  # the guard around the whole pass: not a stage
@@ -213,6 +220,8 @@ class TickStages:
         if not holding:
             return
         self._slow_held += 1
+        if seconds <= SLOW_TICK_WARN_S:
+            return
         last = self._slow_last_warn
         if last is not None and 0 <= now - last < SLOW_TICK_WARN_EVERY_S:
             self._slow_unreported += 1
@@ -229,8 +238,9 @@ class TickStages:
                      f"{_seconds_words(slowest[1])}.")
         self._owner.logger.warning(
             f"[Tick] One pass of the main loop took {_seconds_words(seconds)} while "
-            f"{holding} held the inverter. Nothing was read from the inverter or "
-            f"decided in that time, where a pass normally takes under ten seconds."
+            f"{holding} held the inverter. No other check on the inverter was "
+            f"made in that time, where even a pass that sets and checks the inverter "
+            f"usually takes under a minute."
             f"{where}{more}")
 
     def _say_day_summary(self):

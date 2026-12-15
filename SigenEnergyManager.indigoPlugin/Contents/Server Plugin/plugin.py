@@ -140,8 +140,9 @@
 #              Claude Fable 5.2 (5.152.0 - the plan ahead, published; solar forecast hours put right)
 #              Claude Sonnet 5.5 (5.152.1 - the booked free hours saved to a file)
 #              Claude Sonnet 5.5 (5.152.2 - a moved or cancelled free hour is dropped)
-# Date:        13-12-2026 UK
-# Version:     5.152.2
+#              Claude Sonnet 5.5 (5.152.3 - slow-pass warning at 60 s)
+# Date:        15-12-2026 UK
+# Version:     5.152.3
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of
