@@ -7,6 +7,10 @@ nav_order: 9
 
 The newest version is at the top. A fuller, technical record of the recent versions is in the [developer changelog](plugin-changelog.md).
 
+## 5.152.5 - 20 December 2026
+
+After the server restarted on 20 December, the plugin's first look at Octopus came before the network was up and failed. It took the blank answer as a tariff it did not recognise, held the battery's overnight charge, sent "Battery import held tonight", and did not look again for half an hour. Now a failed first look is tried again after one minute, then two, four, eight and sixteen, before going back to every half hour, and the battery waits up to five minutes for an answer before it decides anything. If Octopus still cannot be reached after that, the message now says the tariff has not been read yet, and to check the Octopus connection.
+
 ## 5.152.4 - 15 December 2026
 
 When the Met Office page could be read but MeteoAlarm could not, the log said the two sources disagreed, which was wrong: one of them had simply not answered. It now says once that MeteoAlarm could not be read and that the Met Office level is used alone. It warns only if MeteoAlarm stays unreadable for six checks in a row. A real disagreement, with both sources answering, still warns as before.

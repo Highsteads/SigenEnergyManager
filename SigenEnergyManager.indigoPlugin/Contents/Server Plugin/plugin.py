@@ -142,8 +142,9 @@
 #              Claude Sonnet 5.5 (5.152.2 - a moved or cancelled free hour is dropped)
 #              Claude Sonnet 5.5 (5.152.3 - slow-pass warning at 60 s)
 #              Claude Sonnet 5.5 (5.152.4 - MeteoAlarm unreadable is not a disagreement)
-# Date:        15-12-2026 UK
-# Version:     5.152.4
+#              Claude Opus 5.5 (5.152.5 - a failed first Octopus read is retried within minutes)
+# Date:        20-12-2026 UK
+# Version:     5.152.5
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of
@@ -572,6 +573,8 @@ FORWARD_PLAN_FILE         = "forward_plan.json"
 # payload, write the file and write the states; held for nothing slow but those.
 _FORWARD_PLAN_PUBLISH_LOCK = threading.Lock()
 OCTOPUS_RATES_INTERVAL    = 1800  # 30 minutes
+OCTOPUS_RETRY_FIRST_S     = 60    # 5.152.5: after a failed first read, retry in 1 min,
+OCTOPUS_RETRY_MAX_S       = 1800  # doubling each time, never longer than the usual 30
 OCTOPUS_PROFILE_INTERVAL  = 86400 # 24 hours
 COST_SETTLE_INTERVAL      = 21600 # 6 hours - backfill settled whole-house costs into daily_history
 HOUSE_COST_PUBLISH_INTERVAL = 60   # house_energy_*_total variables (5.149.0)
@@ -4293,9 +4296,13 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
         #    paid Axle window. The menu and action refreshes already run this
         #    on Indigo's own thread, so a second thread is nothing new for it.
         with stage("Octopus rates", now, "last_octopus", OCTOPUS_RATES_INTERVAL):
-            if (now - self.store["last_octopus"] >= OCTOPUS_RATES_INTERVAL
+            _retry_at = self.store.get("octopus_retry_at")
+            if ((now - self.store["last_octopus"] >= OCTOPUS_RATES_INTERVAL
+                 or (_retry_at is not None and now >= _retry_at))
                     and self._start_octopus_refresh()):
                 self.store["last_octopus"] = now
+                # octopus_retry_at is the worker's alone: it rewrites it after every
+                # read. A clear here could land after the worker had set the next try.
 
         # 5. Consumption profile (daily)
         with stage("consumption profile", now, "last_profile", OCTOPUS_PROFILE_INTERVAL):

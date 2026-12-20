@@ -708,7 +708,7 @@ class OctopusAPI:
     # Public: Tariff Detection
     # ================================================================
 
-    def get_current_tariff(self, force=False):
+    def get_current_tariff(self, force=False, skip_failure_wait=False):
         """Detect the currently active tariff from the account endpoint.
 
         Returns dict:
@@ -727,12 +727,18 @@ class OctopusAPI:
 
         # Failure debounce: after a recent failed detection serve the last good
         # value (or the UNKNOWN fallback) without re-hitting the network.
-        if not force and now - self._tariff_neg_at < RATES_NEG_CACHE_TTL:
+        if (not force and not skip_failure_wait
+                and now - self._tariff_neg_at < RATES_NEG_CACHE_TTL):
             return self._tariff_cache or {
                 "tariff_key":   TARIFF_UNKNOWN,
                 "tariff_code":  "",
                 "product_code": "",
                 "display_name": "Unknown",
+                # 5.152.5: no usable tariff and nothing good held. Both detectors
+                # return None when Octopus cannot be reached AND when it names a
+                # tariff the plugin cannot classify, so this covers both: the
+                # manager waits for it and the refresh retries soon.
+                "fetch_failed": True,
             }
 
         tariff_info = self._detect_tariff_from_account()
@@ -749,6 +755,11 @@ class OctopusAPI:
                 "tariff_code":  "",
                 "product_code": "",
                 "display_name": "Unknown",
+                # 5.152.5: no usable tariff and nothing good held. Both detectors
+                # return None when Octopus cannot be reached AND when it names a
+                # tariff the plugin cannot classify, so this covers both: the
+                # manager waits for it and the refresh retries soon.
+                "fetch_failed": True,
             }
 
         self._tariff_cache    = tariff_info

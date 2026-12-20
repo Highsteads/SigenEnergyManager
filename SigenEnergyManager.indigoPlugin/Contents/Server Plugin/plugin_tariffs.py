@@ -124,7 +124,7 @@ class TariffsMixin:
             peak_start      = tou.get("peak_start"),
             peak_end        = tou.get("peak_end"),
             peak_rate_p     = tou.get("peak_p"),
-            tariff_fetched  = bool(tariff_info),
+            tariff_fetched  = bool(tariff_info) and not tariff_info.get("fetch_failed"),
         )
 
     # ================================================================
@@ -143,6 +143,24 @@ class TariffsMixin:
         worker.start()
         return True
 
+    def _schedule_octopus_retry(self, failed):
+        """5.152.5: after a failed first read, try again in 1 minute, then 2, 4, 8
+        and 16, before the usual 30. On 20-Dec-2026 the read straight after a
+        reboot ran before the network was up, and the next was 30 minutes away:
+        the tariff stayed unknown and the planner held the grid import. The first
+        two tries fall inside the manager's 5-minute wait (TARIFF_WAIT_S). Only
+        the refresh writes these keys, after every read, so a due retry is always
+        replaced by the next one or cleared."""
+        with self._state_lock:
+            if failed:
+                tries = min(int(self.store.get("octopus_retry_n") or 0), 5)
+                delay = min(OCTOPUS_RETRY_FIRST_S * (2 ** tries), OCTOPUS_RETRY_MAX_S)
+                self.store["octopus_retry_n"]  = tries + 1
+                self.store["octopus_retry_at"] = time.time() + delay
+            else:
+                self.store["octopus_retry_n"]  = 0
+                self.store["octopus_retry_at"] = None
+
     def _octopus_refresh_worker(self):
         try:
             self._refresh_octopus_rates()
@@ -154,8 +172,21 @@ class TariffsMixin:
         if not self.octopus:
             return
 
+        _scheduled = False
         try:
-            tariff_info   = self.octopus.get_current_tariff(force=force)
+            # A retry skips the client's 2-minute failure wait, or it would read the
+            # failure back from that cache and never reach Octopus.
+            _retry = bool(self.store.get("octopus_retry_n"))
+            tariff_info   = self.octopus.get_current_tariff(force=force, skip_failure_wait=_retry)
+            self._schedule_octopus_retry(bool((tariff_info or {}).get("fetch_failed")))
+            _scheduled = True
+            # A failed read never replaces a good tariff already held (5.152.5): a
+            # Configure save builds a new client with an empty cache, and one failed
+            # read after it would otherwise start the manager's wait again.
+            _prev_ti = (self.latest_rates_data or {}).get("tariff_info") or {}
+            if ((tariff_info or {}).get("fetch_failed") and _prev_ti
+                    and not _prev_ti.get("fetch_failed")):
+                tariff_info = _prev_ti
             monitored     = self.octopus.get_all_monitored_rates(force=force)
 
             # Keep today's Agile slots while on Tracker for the log-only
@@ -230,6 +261,10 @@ class TariffsMixin:
 
         except Exception as e:
             log(f"[Octopus] Rate refresh error: {e}", level="ERROR")
+            if not _scheduled:
+                # The tariff read itself raised: count it as a failed read, so a due
+                # retry is pushed on rather than left due for every tick.
+                self._schedule_octopus_retry(True)
 
     def _write_tariff_schedule_variables(self, tariff_info, monitored):
         """Write the rate + slot-JSON Indigo variables consumed by the openmeteo

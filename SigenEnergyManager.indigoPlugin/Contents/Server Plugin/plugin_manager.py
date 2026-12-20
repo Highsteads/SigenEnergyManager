@@ -259,7 +259,12 @@ class ManagerMixin:
         the Octopus read was three seconds away (24-Oct-2026, 10:11:03; the tariff
         arrived as Flux at 10:11:13).
         """
-        if (self.latest_rates_data or {}).get("tariff_info"):
+        _ti = (self.latest_rates_data or {}).get("tariff_info")
+        # A failed first read is no tariff either (5.152.5): on 20-Dec-2026 the read
+        # straight after a reboot failed before the network was up, and the planner
+        # took the "Unknown" it returned as a tariff and sent "Battery import held
+        # tonight". It now waits for the retries, one and three minutes later.
+        if _ti and not _ti.get("fetch_failed"):
             self.store["tariff_wait_since"] = None
             return False
         waited_since = self.store.get("tariff_wait_since")
