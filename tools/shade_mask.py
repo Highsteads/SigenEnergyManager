@@ -1,0 +1,542 @@
+#! /usr/bin/env python
+# -*- coding: utf-8 -*-
+# Filename:    shade_mask.py
+# Description: Build the shade grid the solar forecast uses (shade_mask.json) from
+#              the inverter's per-string history, and test a grid against the
+#              archive of day-ahead forecasts before it is shipped.
+# Author:      CliveS & Claude Fable 5.2
+# Date:        21-12-2026 18:45
+# Version:     1.1
+#
+# A developer's tool. It needs numpy and pandas, which the plugin does not, and
+# it is never loaded by the plugin. It reads; it writes only the files named on
+# its command line.
+#
+#   rank      list the clearest days in the history, to choose --clear-days from
+#   build     measure the grid and write it
+#   fetch     save the archive of day-ahead forecasts (Open-Meteo, one call an array)
+#   backtest  score the forecast with and without a grid against what was generated
+#
+# Typical run, from the repo root, with the framework Python that has pandas:
+#   PY=/Library/Frameworks/Python.framework/Versions/3.13/bin/python3
+#   $PY tools/shade_mask.py rank  --db <indigo_history.sqlite> --device <id> --lat <lat> --lon <lon>
+#   $PY tools/shade_mask.py build --db ... --device ... --lat ... --lon ... --export-cap-w 4000 \
+#         --clear-days 2026-08-24,2026-09-13,... --out /scratch/shade_mask.json
+#   $PY tools/shade_mask.py build ... --parity odd  --out /scratch/mask_odd.json
+#   $PY tools/shade_mask.py build ... --parity even --out /scratch/mask_even.json
+#   $PY tools/shade_mask.py fetch --lat ... --lon ... --start 2026-06-25 --end 2026-12-20 \
+#         --out /scratch/archive.json
+#   $PY tools/shade_mask.py backtest --archive /scratch/archive.json \
+#         --history <copy of daily_history.json> --lat ... --lon ... \
+#         --mask /scratch/shade_mask.json --odd /scratch/mask_odd.json --even /scratch/mask_even.json
+# Judge a grid on the odd/even split as well as the whole record (a grid built
+# from odd days, scored on even days, and the reverse): that is the check that it
+# has measured the house and not the weather. A grid that is not the first one
+# ships with solar_shade.SHADE_MASK_VERSION raised by one. docs/solar-shade.md
+# has what the first grid scored, and why the day's total is not the whole test.
+#
+# THE DATABASE. --db is SQL Logger's SQLite file. It is opened read-only and read
+# in id ranges with a pause between them, because one long read of that file
+# stalls the server. Its timestamps are UTC (checked against sunrise and sunset,
+# August to November 2026). The latitude and longitude are never written to the
+# grid or printed.
+#
+# HOW A CELL IS MEASURED. On a minute when the sun is out, a string's power per
+# kWp, less the diffuse light, over what a clear-sky beam would give it at that
+# angle, is the share of the beam that got through. "The sun is out" means the
+# day is one of --clear-days, or some string that faces the sun (cosine of the
+# angle over 0.4) is plainly lit that minute. A string seen at a glancing angle
+# cannot vouch for the sun: its share is a small number over a small number, and
+# bright cloud passes for sunshine. A cell is the median over its minutes, and
+# needs 8 of them from 2 different days.
+#
+# MINUTES THE INVERTER HELD THE PANELS BACK ARE LEFT OUT. At the export limit
+# (--export-cap-w), or on a full battery that has stopped charging, the inverter
+# turns solar away, every string drops together, and to this sum that looks
+# exactly like shade. It happens on the clearest days at the highest sun, which
+# is where a grid has least other evidence. Version 1.0 of this tool did not
+# leave them out and measured "half the beam blocked" at midday in August and
+# September; that grid was never shipped. The rule is the plugin's own
+# (_pv_unclipped), a little stricter (85% of the limit, and three minutes either
+# side of a held minute).
+#
+# ONE MORE CHECK ON THE HIGH SUN. Where two arrays that face more than 60 degrees
+# apart both read a patch of sky at 34 degrees or higher as shaded, the cell is
+# left out of both. A shadow that tall falling on two different roof faces at
+# once is far less likely than a held-back minute or thin cloud that the rules
+# above missed, and a wrong cell at the top of a column is carried upward for
+# the whole summer.
+# Each array's lit cells are then scaled to 1.0, and anything within 15% of lit
+# is called lit, so the grid describes shade and leaves the size of the forecast
+# to the plugin's own scaling.
+
+import argparse
+import json
+import os
+import sqlite3
+import sys
+import time
+import urllib.parse
+import urllib.request
+from datetime import datetime
+
+import numpy as np
+import pandas as pd
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(os.path.dirname(HERE), "SigenEnergyManager.indigoPlugin",
+                                "Contents", "Server Plugin"))
+
+import solar_shade                                   # noqa: E402
+from forecast_blend import (                         # noqa: E402
+    BLEND_MODELS, CAL_FACTOR_MAX, CAL_FACTOR_MIN, CAL_WINDOW_DAYS, MIN_BLEND_MODELS,
+    MIN_CAL_DAYS,
+)
+from openmeteo_forecast import ARRAYS, INVERTER_CAP_KW, PERFORMANCE_RATIO  # noqa: E402
+
+# Which inverter string feeds which array. The plugin's pvStringLabels pref says
+# "West, East, South, Garage" for strings 1 to 4; the Garage string is the
+# array the forecast calls NorthEast.
+STRINGS = {"West": "pv1", "East": "pv2", "South": "pv3", "NorthEast": "pv4"}
+
+AZ_STEP, EL_STEP = 5, 2
+MIN_CELL_MINUTES, MIN_CELL_DAYS = 8, 2
+LIT_MIN_COS = 0.4             # a string must face the sun this squarely to vouch for it
+HELD_EXPORT_SHARE = 0.85      # of the export limit: at or above this the inverter may be turning solar away
+HELD_FULL_SOC, HELD_FULL_CHARGE_W = 99.0, 100.0   # a full battery that has stopped charging
+HELD_MARGIN_MIN = 3           # minutes either side of a held minute that go with it
+# Two arrays that face more than COMMON_APART_DEG apart, both losing a good part
+# of the beam from the same patch of high sky, is the inverter or thin cloud and
+# not a shadow. Such a cell is left out of both grids (it becomes sky not seen).
+COMMON_MIN_EL, COMMON_LOW, COMMON_APART_DEG = 34, 0.7, 60
+LIT_SHARE = 0.85              # a cell this near to fully lit is called lit
+SOLAR_CONSTANT = 1353.0
+ARCHIVE_URL = "https://previous-runs-api.open-meteo.com/v1/forecast"
+ARCHIVE_FIELDS = ("global_tilted_irradiance", "direct_normal_irradiance", "diffuse_radiation")
+
+
+# ============================================================
+# Reading the history
+# ============================================================
+
+def read_strings(db_path, device_id):
+    """Per-string watts by minute (UTC index), read-only, in id ranges, with the
+    battery level, battery power and grid power beside them (soc, batt, grid)."""
+    table = f"device_history_{int(device_id)}"
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+    try:
+        lo = con.execute(f"SELECT id FROM {table} ORDER BY id ASC LIMIT 1").fetchone()[0]
+        hi = con.execute(f"SELECT id FROM {table} ORDER BY id DESC LIMIT 1").fetchone()[0]
+        rows, state, at = [], [], lo
+        while at <= hi:
+            got = con.execute(
+                f"SELECT ts, pv1watts, pv2watts, pv3watts, pv4watts, batterysoc, "
+                f"batterypowerwatts, gridpowerwatts FROM {table} "
+                f"WHERE id >= ? AND id < ?", (at, at + 100000)).fetchall()
+            rows += [r[:5] for r in got if any(v is not None for v in r[1:5])]
+            state += [(r[0],) + r[5:] for r in got if any(v is not None for v in r[5:])]
+            at += 100000
+            time.sleep(0.05)
+    finally:
+        con.close()
+    d = pd.DataFrame(rows, columns=["ts", "pv1", "pv2", "pv3", "pv4"])
+    d["ts"] = pd.to_datetime(d["ts"])
+    d = d.set_index("ts").sort_index().astype(float)
+    d = d[~d.index.duplicated(keep="last")]
+    d = d.resample("1min").last().ffill(limit=5).dropna()
+    # SQL Logger writes a state only when it changes, so the last value stands.
+    st = pd.DataFrame(state, columns=["ts", "soc", "batt", "grid"])
+    st["ts"] = pd.to_datetime(st["ts"])
+    st = st.set_index("ts").sort_index().astype(float)
+    st = st[~st.index.duplicated(keep="last")].resample("1min").last().ffill()
+    return d.join(st, how="left")
+
+
+def held_back(d, export_cap_w):
+    """True for each minute the inverter may have been turning solar away, with
+    the minutes either side. Needs the soc, batt and grid columns."""
+    export = (-d.grid).clip(lower=0)
+    held = (d.soc >= HELD_FULL_SOC) & (d.batt <= HELD_FULL_CHARGE_W)
+    if export_cap_w and export_cap_w > 0:
+        held |= export >= HELD_EXPORT_SHARE * export_cap_w
+    every = pd.date_range(d.index.min(), d.index.max(), freq="1min")
+    wide = (held.reindex(every, fill_value=False)
+            .rolling(2 * HELD_MARGIN_MIN + 1, center=True, min_periods=1).max().astype(bool))
+    return wide.reindex(d.index)
+
+
+def with_sun(d, lat, lon):
+    """Add the sun's height and bearing to each minute, and keep the daylight."""
+    pos = [solar_shade.sun_position(ts.to_pydatetime(), lat, lon) for ts in d.index]
+    d = d.copy()
+    d["el"] = [p[0] for p in pos]
+    d["az"] = [p[1] for p in pos]
+    return d[d.el > 0.5]
+
+
+def clear_sky(el):
+    """(beam square-on to the sun, diffuse on the flat) for a clear sky, W/m2."""
+    s = np.sin(np.radians(el))
+    air_mass = 1.0 / (s + 0.50572 * (el + 6.07995) ** -1.6364)
+    dni = SOLAR_CONSTANT * 0.7 ** (air_mass ** 0.678)
+    dhi = ((0.271 * SOLAR_CONSTANT - 0.294 * dni) * s).clip(lower=0)
+    return dni, dhi
+
+
+def cos_series(d, cfg):
+    faces = solar_shade.panel_bearing(cfg["azimuth"])
+    zen, tilt = np.radians(90 - d.el.values), np.radians(cfg["tilt"])
+    cos = (np.cos(zen) * np.cos(tilt)
+           + np.sin(zen) * np.sin(tilt) * np.cos(np.radians(d.az.values - faces)))
+    return pd.Series(np.clip(cos, 0, None), index=d.index)
+
+
+def drop_glitch_days(d):
+    """Leave out any day a string read more than its panels can give."""
+    cap = {cfg["name"]: cfg["kwp"] * 1000 * 1.22 for cfg in ARRAYS}
+    bad = np.zeros(len(d), bool)
+    for name, col in STRINGS.items():
+        bad |= (d[col] > cap[name]).values
+    return d[~np.isin(d.index.date, np.unique(d.index.date[bad]))]
+
+
+# ============================================================
+# rank
+# ============================================================
+
+def cmd_rank(args):
+    d = with_sun(read_strings(args.db, args.device), args.lat, args.lon)
+    dni, _ = clear_sky(d.el)
+    total = sum(d[col] for col in STRINGS.values())
+    model = sum(dni * cos_series(d, cfg) * cfg["kwp"] for cfg in ARRAYS)
+    rows = []
+    for day in np.unique(d.index.date):
+        pick = (d.index.date == day) & (d.el.values > 8)
+        if pick.sum() < 120:
+            continue
+        t = total[pick]
+        ratio = t.sum() / model[pick].sum()
+        jitter = (t.diff().abs() / t.clip(lower=200)).median()
+        rows.append((day, round(ratio, 2), round(jitter, 3), round(ratio / (jitter + 0.01), 1)))
+    out = pd.DataFrame(rows, columns=["day", "output/clear-sky", "jitter", "score"])
+    print("Clearest days first. A clear day is smooth (low jitter) with a high ratio;")
+    print("a smooth day with a low ratio and even strings is bright cloud, not clear sky.")
+    print(out.sort_values("score", ascending=False).head(args.top).to_string(index=False))
+
+
+# ============================================================
+# build
+# ============================================================
+
+def measure(d, clear_days, parity=None):
+    """{array name: {bearing bin: {height bin: share of the beam}}} from minute data."""
+    d = drop_glitch_days(d)
+    if parity == "odd":
+        d = d[d.index.dayofyear % 2 == 1]
+    elif parity == "even":
+        d = d[d.index.dayofyear % 2 == 0]
+    dni, dhi = clear_sky(d.el)
+    names = [cfg["name"] for cfg in ARRAYS]
+    cfgs = {cfg["name"]: cfg for cfg in ARRAYS}
+    per_kwp = {n: d[STRINGS[n]] / cfgs[n]["kwp"] for n in names}
+    cos = {n: cos_series(d, cfgs[n]) for n in names}
+    dif = {n: dhi * (1 + np.cos(np.radians(cfgs[n]["tilt"]))) / 2 for n in names}
+    plane = {n: dni * cos[n] + dif[n] for n in names}
+
+    # What a fully lit string gives per W/m2, from high sun.
+    south_ok = (d.el > 25) & (cos["South"] > 0.4)
+    k_default = float((per_kwp["South"] / plane["South"])[south_ok].quantile(0.90))
+    k = {}
+    for n in names:
+        ok = (d.el > 25) & (cos[n] > 0.3)
+        k[n] = float((per_kwp[n] / plane[n])[ok].quantile(0.90)) if ok.sum() > 500 else k_default
+
+    # The darkest string of the four is near enough the diffuse light alone,
+    # capped at a clear sky's diffuse so a lit string is never mistaken for it.
+    darkest = pd.concat([per_kwp[n] / k[n] for n in names], axis=1).min(axis=1)
+    share = {}
+    for n in names:
+        diffuse = np.minimum(darkest, dif[n])
+        share[n] = (((per_kwp[n] / k[n] - diffuse) / (dni * cos[n]))
+                    .where(cos[n] > 0.10).clip(lower=0, upper=1.15))
+    lit = (pd.concat([share[n].where(cos[n] > LIT_MIN_COS) for n in names], axis=1)
+           .max(axis=1) >= 0.75)
+    sun_out = lit | np.isin(d.index.date, list(clear_days))
+
+    grids = {}
+    for n in names:
+        x = pd.DataFrame({"t": share[n], "az": d.az, "el": d.el, "day": d.index.date})
+        x = x[sun_out & share[n].notna()]
+        x["a"] = (x.az // AZ_STEP * AZ_STEP).astype(int)
+        x["e"] = (x.el // EL_STEP * EL_STEP).astype(int)
+        g = x.groupby(["a", "e"]).agg(med=("t", "median"), n=("t", "count"),
+                                      days=("day", "nunique"))
+        g = g[(g.n >= MIN_CELL_MINUTES) & (g.days >= MIN_CELL_DAYS)]
+        cells = {(int(a), int(e)): min(1.0, float(v)) for (a, e), v in g["med"].items()}
+        lit_cells = [v for v in cells.values() if v >= 0.7]
+        scale = float(np.median(lit_cells)) if lit_cells else 1.0
+        grid = {}
+        for (a, e), v in sorted(cells.items()):
+            v = min(1.0, v / scale)
+            grid.setdefault(str(a), {})[str(e)] = 1.0 if v >= LIT_SHARE else round(v, 2)
+        grids[n] = grid
+    return drop_common_mode(grids, cfgs), d
+
+
+def drop_common_mode(grids, cfgs):
+    """Take out the cells that two differently facing arrays both read as shaded
+    at high sun. Returns the grids; columns left empty are removed."""
+    doomed = set()
+    names = list(grids)
+    for i, a in enumerate(names):
+        for b in names[i + 1:]:
+            apart = abs(solar_shade.panel_bearing(cfgs[a]["azimuth"])
+                        - solar_shade.panel_bearing(cfgs[b]["azimuth"])) % 360
+            if min(apart, 360 - apart) < COMMON_APART_DEG:
+                continue
+            for az, col in grids[a].items():
+                for el, value in col.items():
+                    other = grids[b].get(az, {}).get(el)
+                    if (int(el) >= COMMON_MIN_EL and other is not None
+                            and value < COMMON_LOW and other < COMMON_LOW):
+                        doomed.update({(a, az, el), (b, az, el)})
+    for name, az, el in doomed:
+        del grids[name][az][el]
+        if not grids[name][az]:
+            del grids[name][az]
+    return grids
+
+
+def show(grids, name):
+    grid = grids[name]
+    bearings = sorted(int(a) for a in grid)
+    if not bearings:
+        return
+    top = max(int(e) for col in grid.values() for e in col)
+    print(f"\n{name}: tenths of the beam that gets through, by sun bearing (across) "
+          f"and height (down). A dot is sky not seen.")
+    print("  ht " + "".join(f"{a:>4}" for a in range(bearings[0], bearings[-1] + 1, AZ_STEP)))
+    for e in range(top, -1, -EL_STEP):
+        cells = (grid.get(str(a), {}).get(str(e)) for a in range(bearings[0], bearings[-1] + 1,
+                                                                AZ_STEP))
+        print(f"{e:>4} " + "".join("   ." if v is None else f"{int(round(v * 10)):>4}"
+                                   for v in cells))
+
+
+def cmd_build(args):
+    clear_days = {datetime.strptime(x, "%Y-%m-%d").date()
+                  for x in (args.clear_days or "").split(",") if x}
+    d = with_sun(read_strings(args.db, args.device), args.lat, args.lon)
+    held = held_back(d, args.export_cap_w)
+    print(f"{int(held.sum())} of {len(d)} daylight minutes left out: the inverter was at its "
+          f"export limit or the battery was full ({held.mean():.0%})")
+    grids, used = measure(d[~held], clear_days, args.parity)
+    out = {
+        "version":   solar_shade.SHADE_MASK_VERSION,
+        "built":     datetime.now().strftime("%Y-%m-%d"),
+        "data_from": str(used.index.min().date()),
+        "data_to":   str(used.index.max().date()),
+        "clear_days": sorted(str(x) for x in clear_days),
+        "az_step":   AZ_STEP,
+        "el_step":   EL_STEP,
+        "arrays":    {cfg["name"]: {"tilt": cfg["tilt"], "azimuth": cfg["azimuth"],
+                                    "cells": grids[cfg["name"]]} for cfg in ARRAYS},
+    }
+    solar_shade.ShadeMask(out)                       # refuse to write what cannot be read
+    with open(args.out, "w", encoding="utf-8") as fh:
+        fh.write("{\n")
+        head = {k: v for k, v in out.items() if k != "arrays"}
+        fh.write("".join(f" {json.dumps(k)}: {json.dumps(v)},\n" for k, v in head.items()))
+        fh.write(' "arrays": {\n')
+        parts = []
+        for name, entry in out["arrays"].items():
+            rows = ",\n".join(f"    {json.dumps(a)}: {json.dumps(col, separators=(',', ':'))}"
+                              for a, col in entry["cells"].items())
+            parts.append(f'  {json.dumps(name)}: {{"tilt": {json.dumps(entry["tilt"])}, '
+                         f'"azimuth": {json.dumps(entry["azimuth"])}, "cells": {{\n{rows}\n  }}}}')
+        fh.write(",\n".join(parts) + "\n }\n}\n")
+    for cfg in ARRAYS:
+        cells = [v for col in grids[cfg["name"]].values() for v in col.values()]
+        print(f"{cfg['name']}: {len(cells)} cells, {sum(1 for v in cells if v < 1)} shaded")
+        if args.show:
+            show(grids, cfg["name"])
+    print(f"written {args.out} from {out['data_from']} to {out['data_to']}"
+          + (f" ({args.parity} days only)" if args.parity else ""))
+
+
+# ============================================================
+# fetch
+# ============================================================
+
+def cmd_fetch(args):
+    out = {}
+    fields = ",".join(f"{f}_previous_day1" for f in ARCHIVE_FIELDS)
+    for cfg in ARRAYS:
+        params = {"latitude": args.lat, "longitude": args.lon, "hourly": fields,
+                  "tilt": cfg["tilt"], "azimuth": cfg["azimuth"], "timezone": "Europe/London",
+                  "start_date": args.start, "end_date": args.end,
+                  "models": ",".join(BLEND_MODELS)}
+        with urllib.request.urlopen(ARCHIVE_URL + "?" + urllib.parse.urlencode(params),
+                                    timeout=60) as reply:
+            data = json.load(reply)
+        out[cfg["name"]] = data["hourly"]
+        out["_offset"] = data.get("utc_offset_seconds")
+        print(f"{cfg['name']}: {len(data['hourly']['time'])} hours")
+        time.sleep(1)
+    with open(args.out, "w", encoding="utf-8") as fh:
+        json.dump(out, fh)
+
+
+# ============================================================
+# backtest
+# ============================================================
+
+def model_hours(archive, mask, lat, lon):
+    """{model: Series of kWh by the UTC start of each hour} for the whole house."""
+    offset = pd.Timedelta(seconds=int(archive.get("_offset") or 0))
+    ends = pd.to_datetime(archive[ARRAYS[0]["name"]]["time"]) - offset     # hour END, UTC
+    out = {}
+    for model in BLEND_MODELS:
+        total = np.zeros(len(ends))
+        gap = np.zeros(len(ends), bool)
+        for cfg in ARRAYS:
+            series = archive[cfg["name"]]
+            col = lambda field: series[f"{field}_previous_day1_{model}"]          # noqa: E731
+            gti, dni, dhi = (col(f) for f in ARCHIVE_FIELDS)
+            scale = cfg["kwp"] * PERFORMANCE_RATIO * cfg["shade"]
+            for i, end in enumerate(ends):
+                value = gti[i]
+                if value is None:
+                    gap[i] = True
+                    continue
+                value = min(max(float(value), 0.0), solar_shade.IRRADIANCE_MAX_WM2)
+                if mask is not None and value > 0:
+                    blocked = mask.blocked(cfg, end.to_pydatetime(), lat, lon)
+                    value = solar_shade.shaded_irradiance(value, dni[i], dhi[i], blocked,
+                                                          cfg["tilt"])
+                total[i] += value / 1000.0 * scale
+        total = np.minimum(total, INVERTER_CAP_KW)
+        total[gap] = np.nan
+        out[model] = pd.Series(total, index=ends - pd.Timedelta(hours=1))
+    return out
+
+
+def day_totals(hours):
+    return pd.DataFrame({m: s.groupby(s.index.date).sum(min_count=23)
+                         for m, s in hours.items()})
+
+
+def blended(daily, actual):
+    """The day-ahead figure the plugin would have given: each model scaled on the
+    45 days before, the scaled models averaged. Earlier days only, as it runs."""
+    days = [d for d in daily.index if d in actual]
+    out = {}
+    for i, day in enumerate(days):
+        figures = []
+        for model in BLEND_MODELS:
+            past = [p for p in days[:i] if daily.at[p, model] > 0][-CAL_WINDOW_DAYS:]
+            if len(past) < MIN_CAL_DAYS or np.isnan(daily.at[day, model]):
+                continue
+            factor = sum(actual[p] for p in past) / sum(daily.at[p, model] for p in past)
+            figures.append(daily.at[day, model] * min(CAL_FACTOR_MAX, max(CAL_FACTOR_MIN, factor)))
+        if len(figures) >= MIN_BLEND_MODELS:
+            out[day] = float(np.mean(figures))
+    return pd.Series(out)
+
+
+def report(label, forecast, actual, start, parity=None):
+    x = pd.DataFrame({"forecast": forecast, "actual": pd.Series(actual)}).dropna()
+    x = x[x.index >= start]
+    if parity:
+        want = 1 if parity == "odd" else 0
+        x = x[[pd.Timestamp(d).dayofyear % 2 == want for d in x.index]]
+    err = x.forecast - x.actual
+    month = pd.Series([d.strftime("%m") for d in x.index], index=x.index)
+    by_month = err.abs().groupby(month).mean().round(2).to_dict()
+    print(f"{label:<34} days {len(x):>3}  mean error {err.abs().mean():.2f} kWh  "
+          f"bias {err.mean():+.2f}  by month {by_month}")
+
+
+def cmd_backtest(args):
+    with open(args.archive, encoding="utf-8") as fh:
+        archive = json.load(fh)
+    with open(args.history, encoding="utf-8") as fh:
+        actual = {datetime.strptime(r["date"], "%Y-%m-%d").date(): r["pv_kwh"]
+                  for r in json.load(fh) if r.get("pv_kwh")}
+    start = datetime.strptime(args.start, "%Y-%m-%d").date()
+
+    def load(path):
+        mask, why = solar_shade.load_mask(path)
+        if mask is None:
+            sys.exit(f"{path}: {why}")
+        return mask
+
+    now = blended(day_totals(model_hours(archive, None, args.lat, args.lon)), actual)
+    report("as now, no grid", now, actual, start)
+    with_grid = blended(day_totals(model_hours(archive, load(args.mask), args.lat, args.lon)),
+                        actual)
+    report("with the grid", with_grid, actual, start)
+    for built_on, scored_on, path in (("odd", "even", args.odd), ("even", "odd", args.even)):
+        if not path:
+            continue
+        split = blended(day_totals(model_hours(archive, load(path), args.lat, args.lon)), actual)
+        report(f"as now, {scored_on} days", now, actual, start, scored_on)
+        report(f"grid from {built_on} days, {scored_on} days", split, actual, start, scored_on)
+
+
+# ============================================================
+# Entry point
+# ============================================================
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    def site(p):
+        p.add_argument("--lat", type=float, required=True)
+        p.add_argument("--lon", type=float, required=True)
+
+    def history(p):
+        p.add_argument("--db", required=True, help="SQL Logger's SQLite file (opened read-only)")
+        p.add_argument("--device", type=int, required=True, help="the inverter device's id")
+
+    p = sub.add_parser("rank")
+    history(p)
+    site(p)
+    p.add_argument("--top", type=int, default=30)
+    p.set_defaults(run=cmd_rank)
+
+    p = sub.add_parser("build")
+    history(p)
+    site(p)
+    p.add_argument("--clear-days", default="", help="comma-separated YYYY-MM-DD")
+    p.add_argument("--export-cap-w", type=float, required=True,
+                   help="the export limit in watts (0 if there is none)")
+    p.add_argument("--parity", choices=("odd", "even"))
+    p.add_argument("--show", action="store_true")
+    p.add_argument("--out", required=True)
+    p.set_defaults(run=cmd_build)
+
+    p = sub.add_parser("fetch")
+    site(p)
+    p.add_argument("--start", required=True)
+    p.add_argument("--end", required=True)
+    p.add_argument("--out", required=True)
+    p.set_defaults(run=cmd_fetch)
+
+    p = sub.add_parser("backtest")
+    site(p)
+    p.add_argument("--archive", required=True)
+    p.add_argument("--history", required=True, help="a copy of daily_history.json")
+    p.add_argument("--mask", required=True)
+    p.add_argument("--odd")
+    p.add_argument("--even")
+    p.add_argument("--start", default="2026-08-14")
+    p.set_defaults(run=cmd_backtest)
+
+    args = parser.parse_args()
+    args.run(args)
+
+
+if __name__ == "__main__":
+    main()

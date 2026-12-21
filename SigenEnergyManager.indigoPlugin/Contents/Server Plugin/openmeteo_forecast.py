@@ -9,7 +9,15 @@
 # Author:      CliveS & Claude Opus 4.8; v1.9, v1.10, v1.11, v1.12 Claude Opus 5.5
 # Date:        05-09-2026 14:00; v1.9 22-09-2026; v1.10 02-10-2026; v1.11 30-10-2026;
 #              v1.12 01-11-2026
-# Version:     1.14 (10-12-2026, Claude Fable 5.2: each hourly figure is filed under
+# Version:     1.15 (21-12-2026, Claude Fable 5.2: the forecast knows what shades
+#              each array. solar_shade.py holds a grid per array, measured from
+#              the inverter's own per-string output, of how much direct sun gets
+#              through from each patch of sky; the blocked share of the beam comes
+#              off each hour's irradiance before it becomes kWh, for the default
+#              model and for every blend model. Records and caches made with the
+#              grid are marked, and only records on the scale in use set a
+#              scale, so shaded and open-sky figures are never mixed.)
+# Previous:    1.14 (10-12-2026, Claude Fable 5.2: each hourly figure is filed under
 #              the hour it is FOR. Open-Meteo labels a radiation figure with the
 #              END of its hour, and gives a whole reply the UTC offset in force
 #              when it was asked; the buckets were keyed by the label, one hour
@@ -126,6 +134,7 @@ from forecast_blend import (
     blend_day, calibration_factors, complete_day_totals, day_ahead_summary, merge_records,
 )
 from london_time import london_localise, london_now
+import solar_shade as _solar_shade
 import solar_shape as _solar_shape
 from solar_shape import apply_factors, hour_factors, hour_start_key, tracking_days
 
@@ -198,6 +207,12 @@ SEED_DAYS            = 60         # days of archived forecasts fetched to start 
 SEED_RETRY_S         = 3600       # a failed seed is tried again after this
 DAY_AHEAD_HOUR       = 18         # the first fetch from this hour is tomorrow's graded figure
 
+# v1.15: what a fetch asks Open-Meteo for. The direct and diffuse figures are
+# only needed, and only asked for, while a shade grid is in use.
+FIELD_GTI = "global_tilted_irradiance"
+FIELD_DNI = "direct_normal_irradiance"
+FIELD_DHI = "diffuse_radiation"
+
 # v1.14: marks a forecast whose buckets are keyed by the START of the hour each
 # figure is for (solar_shape.hour_start_key). Its absence marks the old keys.
 HOUR_KEYS_START      = "start"
@@ -255,8 +270,12 @@ class OpenMeteoForecast:
     so the battery optimiser script receives up-to-date Open-Meteo data.
     """
 
+    # v1.15: an open sky until __init__ is handed a shade grid that fits.
+    _shade     = None
+    _shade_tag = 0
+
     def __init__(self, data_dir, logger=None, latitude=None, longitude=None, arrays=None,
-                 optimiser_file=None, blend_models=()):
+                 optimiser_file=None, blend_models=(), shade_mask=None):
         """Initialise the Open-Meteo forecast client.
 
         Args:
@@ -280,6 +299,9 @@ class OpenMeteoForecast:
                        Empty = the bias bands alone. The plugin passes BLEND_MODELS;
                        the default stays empty so a test that mocks _fetch_array
                        cannot reach the network through the extra fetch.
+            shade_mask: a solar_shade.ShadeMask (v1.15), or None for an open sky.
+                       The plugin passes the grid bundled beside this module. It
+                       is used only if it fits every array's tilt and azimuth.
         """
         self.optimiser_file = optimiser_file or OPTIMISER_FORECAST_FILE
         if latitude is None or longitude is None:
@@ -294,6 +316,25 @@ class OpenMeteoForecast:
         self.longitude = float(longitude)
         self.arrays    = ARRAYS if arrays is None else list(arrays)
 
+        # The shade grid (v1.15). _shade_tag marks every record and cache made
+        # with it: 0 is the open-sky scale.
+        self._shade     = None
+        self._shade_tag = 0
+        if shade_mask is not None and _solar_shade.APPLY_SHADE_MASK:
+            problems = shade_mask.problems(self.arrays)
+            if problems:
+                # Not a fault: the grid in the bundle is one house's, and any
+                # other set of arrays lands here by design.
+                self.logger.info(
+                    "[OpenMeteo] The shade grid is not being used, because "
+                    + "; ".join(problems) + ". The forecast assumes an open sky.")
+            else:
+                self._shade     = shade_mask
+                self._shade_tag = int(shade_mask.version)
+                self.logger.info(
+                    f"[OpenMeteo] Shade grid in use for {len(self.arrays)} arrays "
+                    f"(measured {shade_mask.data_from} to {shade_mask.data_to})")
+
         # In-memory cache: last successfully combined forecast dict
         self._cached_forecast = None
         self._cached_time     = 0.0
@@ -307,6 +348,7 @@ class OpenMeteoForecast:
         # review 02-10-2026: one baseline PER DATE, not a single slot — see
         # BASELINE_DAYS_KEPT.
         self._morning_baselines = {}   # {"YYYY-MM-DD": forecast kWh}
+        self._baseline_shade    = {}   # {"YYYY-MM-DD": shade tag the baseline was made on}
         self._correction_factor    = 1.0  # overall kWh-weighted scalar (display only)
         self._correction_bands     = [(c, 1.0) for c in BIAS_BAND_CENTRES_KWH]
 
@@ -441,8 +483,10 @@ class OpenMeteoForecast:
         today_str = self._now_local().strftime("%Y-%m-%d")
         if today_str not in self._morning_baselines:
             self._morning_baselines[today_str] = float(combined.get("todayKwh", 0.0) or 0.0)
+            self._baseline_shade[today_str]    = self._tag_of(combined, "shadeMask")
             for old in sorted(self._morning_baselines)[:-BASELINE_DAYS_KEPT]:
                 del self._morning_baselines[old]
+                self._baseline_shade.pop(old, None)
             self._save_morning_baseline()
             self.logger.debug(
                 f"[OpenMeteo] Morning baseline captured for {today_str}: "
@@ -498,8 +542,12 @@ class OpenMeteoForecast:
     def _save_morning_baseline(self):
         """Persist the baselines so a restart doesn't drop a day's record."""
         try:
-            self._atomic_write_json(self._morning_baseline_path(),
-                                    {"baselines": dict(self._morning_baselines)})
+            saved = {"baselines": dict(self._morning_baselines)}
+            shade = {d: t for d, t in self._baseline_shade.items()
+                     if t and d in self._morning_baselines}
+            if shade:                       # v1.15: absent means every one is open-sky
+                saved["shade"] = shade
+            self._atomic_write_json(self._morning_baseline_path(), saved)
         except Exception as e:
             self.logger.debug(f"[OpenMeteo] Baseline save failed: {e}")
 
@@ -523,6 +571,8 @@ class OpenMeteoForecast:
             for old in sorted(baselines)[:-BASELINE_DAYS_KEPT]:
                 del baselines[old]
             self._morning_baselines = baselines
+            shade = data.get("shade") if isinstance(data.get("shade"), dict) else {}
+            self._baseline_shade = {d: self._tag_of(shade, d) for d in baselines}
         except FileNotFoundError:
             pass
         except Exception as e:
@@ -568,6 +618,10 @@ class OpenMeteoForecast:
             "actual_kwh":   round(actual_pv_kwh, 2),
             "factor":       round(actual_pv_kwh / morning_kwh, 4),
         }
+        # v1.15: the scale the forecast was on. Left off an open-sky record, so
+        # the file reads as it always has until a grid is in use.
+        if self._baseline_shade.get(date_str):
+            record["shade"] = self._baseline_shade[date_str]
 
         records = self._load_accuracy_records()
         records.append(record)
@@ -587,6 +641,7 @@ class OpenMeteoForecast:
         # Consumed — only this date's baseline; today's (if already captured)
         # stays for its own midnight. A second call for the same day now skips.
         self._morning_baselines.pop(date_str, None)
+        self._baseline_shade.pop(date_str, None)
         self._save_morning_baseline()
 
     def repair_zero_actuals(self, lookup):
@@ -662,8 +717,11 @@ class OpenMeteoForecast:
         records = self._load_accuracy_records()
         self._correction_factor = self._compute_correction_factor(records)
         self._correction_bands  = self._compute_correction_bands(records)
+        # v1.15: only records made on the scale in use count (see _on_this_scale).
+        usable = len(self._on_this_scale(records))
+        of_all = "" if usable == len(records) else f" of {len(records)}"
         self.logger.info(
-            f"[OpenMeteo] Loaded bias correction from {len(records)} records: "
+            f"[OpenMeteo] Loaded bias correction from {usable}{of_all} records: "
             f"overall {self._correction_factor:.3f}"
         )
         self._log_bands("Loaded")
@@ -712,6 +770,77 @@ class OpenMeteoForecast:
             "over_count":  over,
             "under_count": under,
         }
+
+    # ================================================================
+    # Shade (v1.15) - the sums are in solar_shade.py
+    # ================================================================
+
+    @staticmethod
+    def _tag_of(holder, key="shade"):
+        """The shade tag a record, cache or forecast carries; 0 when it has none."""
+        try:
+            return int((holder or {}).get(key) or 0)
+        except (TypeError, ValueError, AttributeError):
+            return 0
+
+    def _on_this_scale(self, records):
+        """The records made on the scale the forecast is on now.
+
+        A day's forecast made with the shade grid is smaller than the same day's
+        made without, so a scale worked out from one must never be applied to the
+        other. Turning the grid on or off simply changes which records count.
+        """
+        return [r for r in (records or []) if self._tag_of(r) == self._shade_tag]
+
+    def _hourly_fields(self, suffix=""):
+        """The `hourly` request value: the direct and diffuse figures only with a grid."""
+        fields = (FIELD_GTI, FIELD_DNI, FIELD_DHI) if self._shade else (FIELD_GTI,)
+        return ",".join(f + suffix for f in fields)
+
+    def _reply_clock(self, reply):
+        """The UTC offset of a reply's hour labels, as a timedelta, or None.
+
+        The reply's own statement first; failing that the offset its hours are
+        keyed on (solar_shape.reply_offset).
+        """
+        stated = reply.get("utc_offset_seconds") if isinstance(reply, dict) else None
+        if stated is not None and not isinstance(stated, bool):
+            try:
+                return timedelta(seconds=int(stated))
+            except (TypeError, ValueError, OverflowError):
+                pass
+        return _solar_shape.reply_offset(time.time())
+
+    def _shaded(self, array_cfg, times, gti, dni, dhi, clock):
+        """One array's GTI series with the shaded share of the beam taken off.
+
+        Same length as `gti`, None kept as None. Without a grid the series comes
+        back untouched. With one, a failure here is raised, not swallowed: every
+        caller already treats a raised fetch as a failed fetch, and a series
+        quietly left unshaded would be a forecast on two scales.
+        """
+        if not self._shade:
+            return list(gti)
+        if clock is None:
+            raise ValueError("no clock offset for the reply, so the sun cannot be placed")
+        out = []
+        for i, value in enumerate(gti):
+            if value is None:
+                out.append(None)
+                continue
+            # The same reading of the label as the hour keys use. A label that
+            # cannot be read has no key either, so its hour is dropped downstream.
+            end = _solar_shade.hour_end_utc(_solar_shape._parse_label(times[i]), clock)
+            if end is None:
+                out.append(value)
+                continue
+            blocked = self._shade.blocked(array_cfg, end, self.latitude, self.longitude)
+            out.append(_solar_shade.shaded_irradiance(
+                value,
+                dni[i] if i < len(dni) else None,
+                dhi[i] if i < len(dhi) else None,
+                blocked, array_cfg["tilt"]))
+        return out
 
     # ================================================================
     # API Calls — 4 separate requests, one per array
@@ -907,6 +1036,8 @@ class OpenMeteoForecast:
             # v1.14: the buckets are keyed by the START of the hour each figure is
             # for. A cache without this was written on the old keys, an hour late.
             "hourKeys":             HOUR_KEYS_START,
+            # v1.15: the shade grid these figures were made with; 0 is an open sky.
+            "shadeMask":            self._shade_tag,
             "shapeFactors":         {str(h): f for h, f in sorted(shape.items())},
             "shapeDays":            shape_days,
             "shapeApplied":         shape_applied,
@@ -986,10 +1117,12 @@ class OpenMeteoForecast:
             if hourly is None:
                 self._note_blend(False, "a model fetch failed")
                 return None
-            factors = calibration_factors(self._model_records, self.blend_models)
+            factors = calibration_factors(self._on_this_scale(self._model_records),
+                                          self.blend_models)
             if len(factors) < len(self.blend_models):
                 self._seed_model_records()
-                factors = calibration_factors(self._model_records, self.blend_models)
+                factors = calibration_factors(self._on_this_scale(self._model_records),
+                                              self.blend_models)
             today    = blend_day(hourly, today_str, factors)
             tomorrow = blend_day(hourly, tomorrow_str, factors)
             if not today and not tomorrow:
@@ -1117,6 +1250,8 @@ class OpenMeteoForecast:
         # each of its labels is for. The fallback's own time until a download lands.
         self._last_model_data_at = None
         cached   = self._load_json_dict(path)
+        if cached and self._tag_of(cached) != self._shade_tag:
+            cached = None                # made on the other scale (v1.15)
         if cached:
             age   = time.time() - float(cached.get("cached_time", 0))
             data  = cached.get("data") or {}
@@ -1135,7 +1270,7 @@ class OpenMeteoForecast:
         params = {
             "latitude":      self.latitude,
             "longitude":     self.longitude,
-            "hourly":        "global_tilted_irradiance",
+            "hourly":        self._hourly_fields(),
             "tilt":          array_cfg["tilt"],
             "azimuth":       array_cfg["azimuth"],
             "timezone":      "Europe/London",
@@ -1156,20 +1291,26 @@ class OpenMeteoForecast:
             self.logger.warning(f"[OpenMeteo] {array_cfg['name']} models: {e}")
             return fallback
 
-        data = {"time": hourly.get("time", [])}
+        data  = {"time": hourly.get("time", [])}
+        clock = self._reply_clock(reply)
         for model in self.blend_models:
-            series = hourly.get(f"global_tilted_irradiance_{model}", [])
+            series = hourly.get(f"{FIELD_GTI}_{model}", [])
             if len(series) != len(data["time"]):
                 self.logger.warning(
                     f"[OpenMeteo] {array_cfg['name']}: {model} missing from the reply")
                 return fallback
-            data[model] = series
+            data[model] = self._shaded(
+                array_cfg, data["time"], series,
+                hourly.get(f"{FIELD_DNI}_{model}") or [],
+                hourly.get(f"{FIELD_DHI}_{model}") or [], clock)
         if not data["time"]:
             return fallback
         self._last_model_data_at = time.time()
         try:
-            self._atomic_write_json(path, {"cached_time": self._last_model_data_at,
-                                           "data": data})
+            cache = {"cached_time": self._last_model_data_at, "data": data}
+            if self._shade_tag:
+                cache["shade"] = self._shade_tag
+            self._atomic_write_json(path, cache)
         except Exception as e:                              # noqa: BLE001
             self.logger.debug(f"[OpenMeteo] Cannot write model cache: {e}")
         return data
@@ -1204,19 +1345,38 @@ class OpenMeteoForecast:
         for day in sorted(actuals):
             models = complete_day_totals(hourly, day)
             if models:
-                rows.append({"date": day, "actual_kwh": actuals[day], "source": "seed",
-                             "models": {m: round(k, 2) for m, k in models.items()}})
+                row = {"date": day, "actual_kwh": actuals[day], "source": "seed",
+                       "models": {m: round(k, 2) for m, k in models.items()}}
+                if self._shade_tag:
+                    row["shade"] = self._shade_tag
+                rows.append(row)
+        # v1.15: a live record made on the other scale keeps its place, its
+        # actual and its headline, and takes the archive's model figures on this
+        # scale. Left alone it would block the seeded row for its day (a live
+        # record outranks a seed) and then be left out of the scaling, so the
+        # models would wait weeks for a scale after the grid changed.
+        fresh = {r["date"]: r for r in rows}
+        for i, held in enumerate(self._model_records):
+            row = fresh.get(str(held.get("date")))
+            if (row and held.get("source") == "live"
+                    and self._tag_of(held) != self._shade_tag):
+                moved = dict(held, models=row["models"])
+                moved.pop("shade", None)
+                if self._shade_tag:
+                    moved["shade"] = self._shade_tag
+                self._model_records[i] = moved
         self._model_records = merge_records(self._model_records, rows)
         self._save_model_records()
         self.logger.info(f"[OpenMeteo] Blend seeded from {len(rows)} archived days")
 
     def _fetch_model_history(self, array_cfg, start, end):
         """Day-ahead forecasts as issued, for one array between two dates."""
-        variable = "global_tilted_irradiance_previous_day1"
+        suffix   = "_previous_day1"
+        variable = FIELD_GTI + suffix
         params = {
             "latitude":   self.latitude,
             "longitude":  self.longitude,
-            "hourly":     variable,
+            "hourly":     self._hourly_fields(suffix),
             "tilt":       array_cfg["tilt"],
             "azimuth":    array_cfg["azimuth"],
             "timezone":   "Europe/London",
@@ -1236,9 +1396,13 @@ class OpenMeteoForecast:
         except Exception as e:                              # noqa: BLE001
             self.logger.warning(f"[OpenMeteo] Blend seed: {e}")
             return None
-        data = {"time": hourly.get("time", [])}
+        data  = {"time": hourly.get("time", [])}
+        clock = self._reply_clock(reply)
         for model in self.blend_models:
-            data[model] = hourly.get(f"{variable}_{model}", [])
+            data[model] = self._shaded(
+                array_cfg, data["time"], hourly.get(f"{variable}_{model}", []),
+                hourly.get(f"{FIELD_DNI}{suffix}_{model}") or [],
+                hourly.get(f"{FIELD_DHI}{suffix}_{model}") or [], clock)
         return data
 
     def _capture_day_ahead(self, combined):
@@ -1260,6 +1424,8 @@ class OpenMeteoForecast:
             "headline_kwh": round(raw * factor, 2),
             "models":       (combined.get("modelDayKwh") or {}).get(tomorrow, {}),
         }
+        if self._tag_of(combined, "shadeMask"):
+            self._day_ahead[tomorrow]["shade"] = self._tag_of(combined, "shadeMask")
         for old in sorted(self._day_ahead)[:-BASELINE_DAYS_KEPT]:
             del self._day_ahead[old]
         self._save_day_ahead()
@@ -1270,13 +1436,16 @@ class OpenMeteoForecast:
         if held is None or float(actual_pv_kwh or 0.0) <= 0.0:
             return
         self._save_day_ahead()
-        self._model_records = merge_records(self._model_records, [{
+        row = {
             "date":         date_str,
             "actual_kwh":   round(float(actual_pv_kwh), 2),
             "headline_kwh": held.get("headline_kwh"),
             "models":       held.get("models") or {},
             "source":       "live",
-        }])
+        }
+        if self._tag_of(held):
+            row["shade"] = self._tag_of(held)       # the scale the models were on
+        self._model_records = merge_records(self._model_records, [row])
         self._save_model_records()
         self.logger.info(
             f"[OpenMeteo] Day-ahead: forecast={float(held.get('headline_kwh') or 0):.1f} kWh, "
@@ -1304,6 +1473,8 @@ class OpenMeteoForecast:
         self._last_array_data_at  = None    # v1.12: when the data returned was fetched
         self._last_array_fallback = False   # v1.12: True when it is the failure fallback
         cached = self._load_array_cache(array_cfg["name"])
+        if cached and self._tag_of(cached) != self._shade_tag:
+            cached = None                # made on the other scale (v1.15)
         if cached:
             age  = time.time() - cached.get("cached_time", 0)
             data = cached.get("data", [])
@@ -1345,7 +1516,7 @@ class OpenMeteoForecast:
         params = {
             "latitude":   self.latitude,
             "longitude":  self.longitude,
-            "hourly":     "global_tilted_irradiance",
+            "hourly":     self._hourly_fields(),
             "tilt":       array_cfg["tilt"],
             "azimuth":    array_cfg["azimuth"],
             "timezone":   "Europe/London",
@@ -1424,7 +1595,7 @@ class OpenMeteoForecast:
             self._check_reply_offset(data)
             hourly = data.get("hourly", {})
             times  = hourly.get("time", [])
-            gti    = hourly.get("global_tilted_irradiance", [])
+            gti    = hourly.get(FIELD_GTI, [])
 
             if not times or not gti or len(times) != len(gti):
                 self.logger.error(
@@ -1432,6 +1603,11 @@ class OpenMeteoForecast:
                     f"{len(times)} times, {len(gti)} GTI values"
                 )
                 return self._served_fallback(fallback_data, fallback_at)
+
+            # v1.15: the shaded share of the direct beam comes off first.
+            gti = self._shaded(array_cfg, times, gti,
+                               hourly.get(FIELD_DNI) or [], hourly.get(FIELD_DHI) or [],
+                               self._reply_clock(data))
 
             result  = []
             clamped = 0
@@ -1593,6 +1769,7 @@ class OpenMeteoForecast:
         over-forecast days (ratio < 1). For May 2026 the old formula produced
         1.163 while the kWh-weighted true factor was 1.150.
         """
+        records = self._on_this_scale(records)
         if not records:
             return 1.0
 
@@ -1652,6 +1829,7 @@ class OpenMeteoForecast:
         Returns a list in ascending centre order so `_apply_band_correction`
         can linearly interpolate.
         """
+        records = self._on_this_scale(records)
         window = records[-60:] if records else []
         valid_all = [
             r for r in window
@@ -1919,7 +2097,10 @@ class OpenMeteoForecast:
     def _save_array_cache(self, array_name, data):
         path = self._array_cache_path(array_name)
         try:
-            self._atomic_write_json(path, {"cached_time": time.time(), "data": data})
+            cache = {"cached_time": time.time(), "data": data}
+            if self._shade_tag:
+                cache["shade"] = self._shade_tag
+            self._atomic_write_json(path, cache)
         except Exception as e:
             self.logger.warning(f"[OpenMeteo] Cannot write array cache {array_name}: {e}")
 
@@ -1960,6 +2141,14 @@ class OpenMeteoForecast:
                 self.logger.info(
                     "[OpenMeteo] Disk cache is on the old hour keys - skipping "
                     "pre-warm; first fetch will refresh.")
+                return
+
+            # v1.15: a cache made on the other scale (with a shade grid when there
+            # is none now, or the reverse) is not served either.
+            if self._tag_of(data, "shadeMask") != self._shade_tag:
+                self.logger.info(
+                    "[OpenMeteo] Disk cache was made on the other shade scale - "
+                    "skipping pre-warm; first fetch will refresh.")
                 return
 
             # Day-shift guard: a cache written just before midnight has its "today"

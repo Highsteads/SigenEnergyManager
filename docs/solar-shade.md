@@ -1,0 +1,131 @@
+---
+title: Solar forecast, shade
+parent: Technical notes
+nav_order: 5
+---
+
+# What shades the arrays, and how the forecast knows
+
+Written 21 December 2026 for version 5.153.0. This is the working note behind the shade grid: a measured map, for each array, of how much direct sun gets through from each patch of sky. The forecast now takes the shaded part of the sun off each hour before it turns the hour into kWh.
+
+In short: the grid puts the day's solar in the right hours in every month tested, and it gets the clear winter day nearer. It does not make the day's total better across the whole record, and in September it made it a little worse. The figures for all of that are below.
+
+## What was wrong
+
+Open-Meteo's figure for the light on a tilted panel assumes an open sky. The plugin allowed for shade with one number per array, taken from the installer's survey and applied to every hour of every day. Shade does not work like that. It depends on where the sun is, and it only matters when the sun is out: on a dull day there is no beam to block.
+
+At my house in mid-December the South array is in shade before about 10am, again from about 1:30pm, and partly at midday. On a clear day it got about 59% of the direct sun it could have had on 12 November, 47% on 21 November and 37% on 3 December. The forecast knew none of that, so it read high on clear winter days, and all year it put too much of the day's sun in the early morning.
+
+## How it was measured
+
+The inverter reports the power of each of its four strings, and SQL Logger has kept them since 13 August 2026. One string feeds one array. On a minute when the sun is out, a string's power, less the diffuse light, set against what a clear-sky beam would give at that angle, is the share of the beam that got through. `tools/shade_mask.py build` does this for every minute of the record and files each answer under where the sun was: 5 degrees of bearing by 2 degrees of height. A cell is the median of its minutes and needs eight of them from two different days. Each array's lit cells are then scaled to 1.0, so the grid describes shade and leaves the size of the forecast to the plugin's own scaling.
+
+Two rules decide which minutes count.
+
+**The sun must be vouched for by a string that faces it.** "The sun is out" means the day is one of ten clear days picked by eye from `tools/shade_mask.py rank`, or that some string facing the sun (cosine of the angle over 0.4) is plainly lit that minute. A string seen at a glancing angle cannot vouch: its share is a small number over a small number, and bright cloud passes for sunshine.
+
+**Minutes the inverter held the panels back are left out.** At the export limit, or on a full battery that has stopped charging, the inverter turns solar away. Every string drops together, and to this sum that looks exactly like shade. It happens on the clearest days at the highest sun, which is where a grid has least other evidence: 16% of the daylight minutes in the record, a quarter of September's and almost none of December's. A grid built without this rule "measured" half the beam blocked at midday in August and September on the South and West arrays alike. Two arrays on different roofs losing the same share at the same moment is the inverter, not a chimney. That grid scored better against the record than the one that ships, for the wrong reason, and was thrown away. The rule used is the plugin's own (`_pv_unclipped`), a little stricter: 85% of the export limit, and three minutes either side of a held minute. As a last check, where two arrays facing more than 60 degrees apart both read a patch of sky at 34 degrees or higher as shaded, that cell is left out of both: one such cell was left after the two rules, due south at 40 degrees, and at the top of its column it would have been carried upward for the whole summer.
+
+A cell is measured, not surveyed, so it also takes up anything else that makes an array give less than its stated tilt and bearing say it should, such as a roof that does not face quite where the quotation says. That is why a grid is only good for the tilt and bearing it was built with, and the plugin will not use it for any other.
+
+## The sum
+
+For one array and one hour:
+
+    blocked = mean over the hour of  max(cos(angle to the sun), 0) x (1 - share that gets through)
+    shaded  = max(GTI - DNI x blocked,  min(GTI, DHI x (1 + cos(tilt)) / 2))
+
+GTI is the light on the tilted array, DNI the direct beam measured square-on to the sun, DHI the diffuse light on a flat surface. The plugin now asks Open-Meteo for all three. `DNI x blocked` is the part of the beam that never arrives. The floor is the diffuse light on the tilted array: shade takes the beam and leaves the sky's glow. With no beam, nothing changes.
+
+The sun's place is worked out at six moments in each hour, from the same reading of the hour labels that [the time-of-day note](solar-time-of-day.md) settled. The sums are in `solar_shade.py`, which is plain arithmetic with no Indigo and no network in it.
+
+## Sky the grid has not seen
+
+The grid was built from 13 August to 21 December, so it has never seen the sun higher than about 44 degrees or further round than the autumn sunrise and sunset. For a patch it has not seen:
+
+- a bearing with no cells at all is open sky;
+- above the highest cell of a bearing, the highest cell's answer is used;
+- below the lowest, the lowest cell's;
+- in a gap, the nearest cell's.
+
+What that means through the year, as the share of a clear day's direct beam on each array that the grid takes away:
+
+| | South | West | East | Garage (north-east) |
+|---|---|---|---|---|
+| 21 December | 36% | 50% | 62% | 93% |
+| 21 February, 22 October | 19 to 20% | 16 to 17% | 28 to 30% | 46% |
+| 21 March, 22 September | 26% | 9 to 10% | 15% | 38% |
+| 21 June | 26% | 5% | 0% | 30% |
+
+The first three rows come from sky the grid has seen. The June row is not: all of it comes from carrying the highest cell upward, mostly the south-east shade on the South array and the low morning shade on the garage array. It is in keeping with the measured rows either side, and it is a guess. From the end of April the sun climbs past anything the grid has seen (its first day, 13 August, has the sun where 29 April does), so the grid should be built again at the end of May and once more after midsummer. Ship a rebuilt grid with `solar_shade.SHADE_MASK_VERSION` raised by one: that marks every record made with the old grid as being on another scale, and the plugin learns its scaling again from the archive.
+
+## The tests
+
+All of these used Open-Meteo's archive of day-ahead forecasts for the four arrays and the three models the plugin blends, against what the panels made, with each model scaled on the 45 days before as the plugin does. Nothing wrote to the inverter or the live server. `tools/shade_mask.py backtest` repeats tests 2 and 3 with the code that ships.
+
+**1. The hours, 127 days from 14 August to 20 December 2026.** This is the direct test of a shade map: is the sun in the forecast at the hours it is on the panels? With each day's forecast scaled to what was made, the energy put in the wrong hour, kWh a day:
+
+| | All | Aug | Sep | Oct | Nov | Dec |
+|---|---|---|---|---|---|---|
+| As the plugin ran | 2.32 | 4.26 | 3.97 | 2.13 | 0.80 | 0.46 |
+| With the grid | 2.01 | 4.13 | 3.44 | 1.63 | 0.64 | 0.44 |
+
+Better in every month, and on 80 of the 127 days. The share of the day's solar that had arrived by a given hour (GMT):
+
+| | Sep by 9am | Sep by 11am | Oct by 10am | Oct by 11am | Nov by 10am | Nov by 11am |
+|---|---|---|---|---|---|---|
+| What the panels gave | 14% | 37% | 21% | 35% | 15% | 33% |
+| As the plugin ran | 19% | 43% | 25% | 40% | 17% | 36% |
+| With the grid | 15% | 38% | 21% | 35% | 15% | 33% |
+
+That matters to the tracking factor, which compares the solar so far with the forecast so far and scales the rest of the day. [The time-of-day note](solar-time-of-day.md) records that the shaded mornings made it read low and took about 2 kWh off "solar still to come" on autumn mornings. On the days the inverter was not holding the panels back, the mean factor at 10am GMT went from 0.75 to 0.87 in October and from 0.96 to 1.07 in November; at 9am in November from 0.74 to 0.92. December's mornings are too small to say much: 1.09 became 1.25 at 10am, on a few tenths of a kWh. The daytime manager's own decisions have not been replayed with the grid, and that replay is still owed before mid-February 2027.
+
+**2. The day's total, 129 days from 14 August to 20 December 2026.** Mean error of the day-ahead figure, kWh a day:
+
+| | All | Aug | Sep | Oct | Nov | Dec |
+|---|---|---|---|---|---|---|
+| As the plugin ran | 2.55 | 4.81 | 3.96 | 1.77 | 1.57 | 1.07 |
+| With the grid | 2.56 | 4.63 | 4.41 | 1.81 | 1.40 | 0.83 |
+| With the grid, sky above it called clear | 2.79 | 5.13 | 5.05 | 1.86 | 1.40 | 0.83 |
+
+Level overall. Better in November and December, where the shade is deepest: over those 50 days the error fell from 1.37 to 1.18 kWh and the grid was nearer on 32 of them. On the 22 of those days forecast at 6 kWh or more, which are the clear ones, the forecast had been 1.5 kWh too high on average and is now 1.1 too high. Some of those days, as forecast then, with the grid, and as made: 12 November 14.7, 13.1, 11.7; 16 November 13.7, 11.9, 11.0; 21 November 10.7, 9.5, 8.3; 2 December 7.6, 6.7, 5.8; 3 December 7.0, 6.1, 5.1.
+
+Worse in September, by 0.45 kWh a day on days that made about 30. The cause is not the shade, which the hours test shows is real in September too. The forecast was already too low on September's sunniest days, by about 5 kWh on the sunniest third of them, and too high on its dullest, with or without the grid. A shade map lowers sunny days and leaves dull days alone, and the plugin's scaling then lifts both, so it widens a gap that was there. Scaling the models only on days the inverter was not holding back was tried as a cure and made things worse (September 4.29 to 5.10), so held-back days are not the cause either. The honest reading is that the day-ahead models and one scale for all weathers do not fit a sunny autumn day, and that is a separate piece of work.
+
+**3. Has it measured the house, or the weather?** A grid built from the odd days of the year and scored on the even days, and the reverse:
+
+| | As the plugin ran | With the other half's grid |
+|---|---|---|
+| Even days, all | 2.38 | 2.53 |
+| Even days, November and December | 1.42 and 0.99 | 1.30 and 0.78 |
+| Odd days, all | 2.71 | 2.70 |
+| Odd days, November and December | 1.71 and 1.15 | 1.73 and 1.11 |
+
+A grid from half the days is thinner than the one that ships, so this is a harder test than the grid will meet. It says the winter gain in the day's total is real and smaller than table 2 suggests: clear on one half, level on the other.
+
+## Keeping the two scales apart
+
+A day's forecast made with the grid is smaller than the same day's made without. The plugin scales each model on its own record of forecast against actual, so a scale learnt on one must never be applied to the other. Everything made with a grid carries its mark:
+
+- each record in `openmeteo_model_records.json` and `openmeteo_accuracy_records.json` (`"shade": 1`), the morning baseline and the evening's day-ahead figure that become those records, the three caches, and the forecast itself (`shadeMask`);
+- only records on the scale in use set a model's scale or a bias band (`_on_this_scale`), and a cache on the other scale is not served;
+- on the first forecast after the grid arrives, no model has a record on the new scale, so the plugin fetches the last 60 days from the archive, shades them, and starts each scale from that. A day already graded keeps its place and its actual, and takes the archive's figures on the new scale. The same happens in reverse if the grid is switched off.
+
+The bias bands, which stand in when the blend cannot run, start again at 1.0 on the new scale and fill as days are graded. In winter they were at 1.0 anyway: a band needs days forecast at 10 kWh or more.
+
+The table of hourly factors under **Show Solar Time-of-Day Table** is learnt from the last 28 days of the hourly record, so for four weeks after the grid arrives it is learnt from a mixture. It is shown and not applied, so nothing acts on it.
+
+## Switching it off, and other houses
+
+`solar_shade.APPLY_SHADE_MASK = False` puts the forecast back on the open-sky scale at the next restart, and the records made without the grid are used again.
+
+The grid in the bundle is my house's. If the arrays in the settings do not have the tilt and bearing it was measured at, the plugin says once that it is not using it and forecasts for an open sky, exactly as before 5.153.0. `tools/shade_mask.py` will build a grid for any Sigenergy inverter whose string powers SQL Logger has kept; it needs the arrays in `openmeteo_forecast.ARRAYS` and the string order at the top of the tool set to match, and the export limit on its command line.
+
+## The limits of this evidence
+
+- The archive holds day-ahead forecasts. The plugin plans from forecasts fetched the same day, which are a little better, so the sizes above are a guide and not a promise.
+- 129 days is one autumn. The grid has not been tested on a spring or a summer, and from the end of April to mid-August the sun is higher than anything it has seen.
+- The spring sun retraces the autumn's path, so February to April should behave as October back to August did: better hours, and a day's total that is level or a little worse on sunny days.
+- The clear-sky model used to measure the cells is a simple one. Its errors go into the cells, and the plugin's scaling then takes out what is the same every day.
+- Trees were in leaf for the first half of the record and bare for the second, and one grid covers both.
+- The Ecowitt station's own solar sensor is shaded in winter too (20 to 90 W/m2 at clear middays in November), so it cannot stand in as a check.

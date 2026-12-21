@@ -333,8 +333,14 @@ class TestAConfigureSaveKeepsTheBiasCorrection(unittest.TestCase):
         import os
         import openmeteo_forecast as om
         d = _tmpdirs.mkdtemp()
+        import solar_shade
         recs = [{"date": f"2026-09-{i:02d}", "month": "2026-09", "forecast_kwh": 30.0,
                  "actual_kwh": 24.0, "factor": 0.8} for i in range(1, 21)]
+        # 5.153.0: the plugin builds the forecast with the bundled shade grid, and
+        # only records made on that scale set the bands (test_solar_shade.py).
+        if solar_shade.APPLY_SHADE_MASK:
+            for rec in recs:
+                rec["shade"] = solar_shade.SHADE_MASK_VERSION
         with open(os.path.join(d, "openmeteo_accuracy_records.json"), "w",
                   encoding="utf-8") as fh:
             json.dump(recs, fh)

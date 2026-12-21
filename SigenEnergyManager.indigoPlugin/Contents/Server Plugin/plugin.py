@@ -143,8 +143,9 @@
 #              Claude Sonnet 5.5 (5.152.3 - slow-pass warning at 60 s)
 #              Claude Sonnet 5.5 (5.152.4 - MeteoAlarm unreadable is not a disagreement)
 #              Claude Opus 5.5 (5.152.5 - a failed first Octopus read is retried within minutes)
-# Date:        20-12-2026 UK
-# Version:     5.152.5
+#              Claude Fable 5.2 (5.153.0 - the solar forecast knows what shades each array)
+# Date:        21-12-2026 UK
+# Version:     5.153.0
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of
@@ -337,6 +338,7 @@ from daily_energy import (DailyEnergy,
                           KEYS as ENERGY_KEYS)  # noqa: F401  (used by the methods in plugin_accounting.py)
 from openmeteo_forecast import OpenMeteoForecast
 from forecast_blend import BLEND_MODELS
+from solar_shade import load_mask as load_shade_mask
 from octopus_api      import (OctopusAPI,
                               TARIFF_TRACKER, TARIFF_FLEXIBLE,  # noqa: F401  (used by the methods in plugin_tariffs.py)
                               TARIFF_AGILE,  # noqa: F401  (used by the methods in plugin_tariffs.py)
@@ -5198,6 +5200,13 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
             )
             self.forecast = None
         else:
+            # What shades each array, measured from this house's own string
+            # output (solar_shade.py). A missing or unreadable grid is not a
+            # fault to stop on: the forecast runs as it did before 5.153.0.
+            shade_mask, shade_why = load_shade_mask()
+            if shade_mask is None:
+                log(f"[OpenMeteo] No shade grid: {shade_why}. The solar forecast "
+                    f"assumes an open sky.", level="WARNING")
             self.forecast = OpenMeteoForecast(
                 data_dir=self.data_dir,
                 logger=self.logger,
@@ -5205,6 +5214,7 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
                 longitude=site_lon,
                 arrays=arrays_override,
                 blend_models=BLEND_MODELS,
+                shade_mask=shade_mask,
             )
             # The bias correction belongs to the object, so it is loaded wherever
             # the object is built (review 02-10-2026). Only startup() loaded it, so

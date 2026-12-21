@@ -53,6 +53,8 @@ No forecast is exact, so each night the plugin compares the day's forecast with 
 
 During the day it also watches how the solar is doing against the forecast so far, which the **Battery Manager** shows as **Solar vs Forecast Today**, and scales the rest of the day's forecast to match, within limits, so a dull morning or a bright one changes the plan for the afternoon.
 
+From 5.153.0 the forecast also knows what shades each array. A weather forecast assumes an open sky; a house has chimneys, trees and neighbours in it, and in winter, when the sun is low, they can take half the direct sun off an array on a clear day. The plugin carries a map for each array of how much sun gets through from each part of the sky, measured from the inverter's own record of what each string made, and takes the shaded part off each hour's forecast. A dull day loses almost nothing, because there is no direct sun to block. The map that comes with the plugin is my house's: if your arrays are not the ones it was measured for, the plugin says once that it is leaving it out and forecasts for an open sky. [The technical note](solar-shade.md) has the method and the figures.
+
 The plugin also learns which hours of the day give more or less than the forecast at your house, from the last four weeks of your own generation — a shaded early morning, say, or panels that do better than expected around noon. **Show Solar Time-of-Day Table** in the plugin's menu shows what it has learnt. It does not change the forecast with it: when this was tested against past days it made the forecast's hours a little better and the charging and selling no better, so for now it is there to look at. [The technical note](solar-time-of-day.md) has the figures.
 
 ## The plan ahead
