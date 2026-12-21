@@ -871,7 +871,7 @@ class TestThePluginPublishesIt(unittest.TestCase):
     def test_the_tick_has_a_stage_for_it(self):
         import _plugin_source
         src = _plugin_source.plugin_source()
-        self.assertIn('with stage("plan ahead", now, "last_forward_plan", FORWARD_PLAN_INTERVAL):', src)
+        self.assertIn('with stage("plan ahead", now, "last_forward_plan", self._forward_plan_wait):', src)
         self.assertEqual(plugin.FORWARD_PLAN_INTERVAL, 300)
 
 

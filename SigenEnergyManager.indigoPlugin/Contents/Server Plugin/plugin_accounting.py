@@ -2287,6 +2287,9 @@ class AccountingMixin:
             "storm_alerted_level":       self.store.get("storm_alerted_level", "none"),
             "storm_level":               self.store.get("storm_level", "none"),
             "storm_feed_lost_owed":      str(self.store.get("storm_feed_lost_owed") or ""),
+            # 5.153.1: when the peak sale last stopped as too small. Kept so a
+            # restart inside the peak still asks for 1 kWh before selling again.
+            "flux_sale_paused_at":       self._flux_sale_pause_text(),
             # Review 06-12-2026 (finding 9): the half-hourly record's anchors. They
             # lived in memory only, so every restart seeded them afresh and the
             # energy since the last row, plus the downtime, never reached
@@ -2420,6 +2423,7 @@ class AccountingMixin:
                 self.store["storm_level"] = data.get("storm_level")
             if isinstance(data.get("storm_feed_lost_owed"), str):
                 self.store["storm_feed_lost_owed"] = data["storm_feed_lost_owed"]
+            self._flux_restore_sale_pause(data.get("flux_sale_paused_at"))
             if data.get("saving_sessions_notified"):
                 self.store["saving_sessions_notified"] = list(data["saving_sessions_notified"])[-200:]
             if data.get("saving_sessions_join_refused"):

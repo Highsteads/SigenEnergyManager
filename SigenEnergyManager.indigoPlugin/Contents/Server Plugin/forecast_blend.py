@@ -22,6 +22,12 @@
 # DMI and Meteo-France did not help.
 #
 # Not measured: a winter. The rolling window is what follows the season.
+#
+# 21-12-2026, nothing changed: other ways of scaling were tried on 129 day-ahead
+# days with the shade grid in (two scales by brightness, beam and diffuse
+# scales, an offset and a slope, 30, 60 and 90-day windows) and none was adopted.
+# What each gave, and why not, is in docs/solar-shade.md under "Bright days and
+# dull days". Read that before trying one again.
 
 BLEND_MODELS     = ("ukmo_seamless", "ecmwf_ifs025", "ecmwf_aifs025_single")
 CAL_WINDOW_DAYS  = 45     # days of a model's record that set its scale

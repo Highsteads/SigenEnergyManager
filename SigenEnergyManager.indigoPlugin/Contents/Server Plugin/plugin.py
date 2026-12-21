@@ -143,9 +143,11 @@
 #              Claude Sonnet 5.5 (5.152.3 - slow-pass warning at 60 s)
 #              Claude Sonnet 5.5 (5.152.4 - MeteoAlarm unreadable is not a disagreement)
 #              Claude Opus 5.5 (5.152.5 - a failed first Octopus read is retried within minutes)
-#              Claude Fable 5.2 (5.153.0 - the solar forecast knows what shades each array)
+#              Claude Fable 5.2 (5.153.0 - the solar forecast knows what shades each array);
+#              Claude Fable 5.2 (5.153.1 - a restart inside the peak keeps the stopped-sale
+#              rule, and the plan ahead is ready within half a minute)
 # Date:        21-12-2026 UK
-# Version:     5.153.0
+# Version:     5.153.1
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of
@@ -568,6 +570,7 @@ MODBUS_POLL_INTERVAL      = 10
 MANAGER_EVAL_INTERVAL     = 60    # evaluation cadence — independent of poll cadence
 FORECAST_FETCH_INTERVAL   = 1800  # 30 minutes (Open-Meteo: 10,000 calls/day free)
 FORWARD_PLAN_INTERVAL     = 300   # the plan ahead is worked out again this often
+FORWARD_PLAN_RETRY        = 30    # and this often while there is no fresh plan to show
 FORWARD_PLAN_HOURS        = 24    # how far ahead it looks
 FORWARD_PLAN_KEEP_S       = 1800  # a plan is kept this long when a new one cannot be made
 FORWARD_PLAN_FILE         = "forward_plan.json"
@@ -3349,10 +3352,12 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
         self.store["handback_floors_owed"] = False
 
         # --- Octopus Flux supervisor (draft) ---------------------------------
-        # NONE of this is persisted. The durable claim on the hardware belongs to
-        # flux_execution's journal, which is the one record that survives a
-        # restart; a second copy of ownership in the accumulators file could only
-        # ever disagree with it. Everything here is this process's own view.
+        # None of this is persisted, with one exception. The durable claim on the
+        # hardware belongs to flux_execution's journal, which is the one record
+        # that survives a restart; a second copy of ownership in the accumulators
+        # file could only ever disagree with it. Everything here is this process's
+        # own view. The exception (5.153.1) is flux_sale_paused_at: it claims
+        # nothing, and without it a restart inside the peak sold again at 0.5 kWh.
         self.flux_executor            = None
         self.store["flux_decision"]      = None   # last FluxDecision object
         self.store["flux_sale_paused_at"] = None  # 5.150.6: peak sale last stopped as too small
@@ -4286,9 +4291,12 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
 
         # 3b. The plan ahead (5.152.0). Reads what the supervisor reads and
         # commands nothing. Stamped before the call, so a plan that cannot be
-        # made is tried again after the interval and not on every tick.
-        with stage("plan ahead", now, "last_forward_plan", FORWARD_PLAN_INTERVAL):
-            if now - self.store.get("last_forward_plan", 0.0) >= FORWARD_PLAN_INTERVAL:
+        # made is tried again after a wait and not on every tick. 5.153.1: the
+        # wait is FORWARD_PLAN_RETRY while no fresh plan is on show. The stage is
+        # given the same wait, so a pass that RAISES is backed off by it too: with
+        # 300 there and 30 here, a raising pass came round again on every tick.
+        with stage("plan ahead", now, "last_forward_plan", self._forward_plan_wait):
+            if now - self.store.get("last_forward_plan", 0.0) >= self._forward_plan_wait():
                 self.store["last_forward_plan"] = now
                 self._forward_plan_refresh()
 

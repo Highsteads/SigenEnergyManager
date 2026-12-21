@@ -1374,7 +1374,7 @@ class FluxMixin:
         # 5.150.6: remember a sale that stopped for being too small, so it restarts in
         # the same peak only at MIN_RESTART_KWH (the 04-12-2026 flip-flop).
         if getattr(decision, "sale_tail", False):
-            self.store["flux_sale_paused_at"] = decision.decision_at
+            self._flux_set_sale_pause(decision.decision_at)
         self.store["flux_status"]   = _flux_strategy.describe(decision)
         self._flux_log_decision(decision)
 
@@ -1427,7 +1427,7 @@ class FluxMixin:
             # Cleared only once the inverter has the sale: a plan still waiting
             # out a stand-down, or not acknowledged, has restarted nothing.
             if decision.mode == _flux_strategy.MODE_EXPORT:
-                self.store["flux_sale_paused_at"] = None
+                self._flux_set_sale_pause(None)
         else:
             self.store["flux_applied_key"] = None
             if result == "pending":
@@ -1435,6 +1435,73 @@ class FluxMixin:
             else:
                 self.store["flux_pending_since"] = 0.0
                 self._flux_note_refused(ex, decision, result)
+
+    # ------------------------------------------------------------------
+    # The stopped-sale stamp, kept across a restart (5.153.1)
+    # ------------------------------------------------------------------
+    # 21-12-2026: the plugin was restarted at 18:34, inside the peak, with the
+    # sale stopped since 17:26 and 0.5 to 0.8 kWh spare. The stamp lived in
+    # memory only, so the new process took 0.5 kWh for the first sale of the
+    # peak and sold for 36 seconds before stopping again. It is not a claim on
+    # the inverter (that stays with flux_execution's journal): it is a fact
+    # about this peak, and the planner itself ignores one from another peak or
+    # from the future, so an old one in the file can do nothing.
+
+    @staticmethod
+    def _flux_sale_pause_day(stamp):
+        """The London day a stopped-sale stamp belongs to, or None for no stamp.
+
+        Asked of the value itself, not with isinstance: the tests put their own
+        clock class in place of `datetime`, and a real time is not one of those.
+        """
+        try:
+            if stamp is None or stamp.tzinfo is None:
+                return None
+            tz = _london_tz()
+            return stamp.astimezone(tz if tz is not None else timezone.utc).date()
+        except (AttributeError, TypeError, ValueError, OverflowError):
+            return None
+
+    def _flux_set_sale_pause(self, stamp):
+        """Keep when the peak sale stopped as too small; None once it runs again.
+
+        Saved at once when a stop begins, ends, or moves to another day. While a
+        sale stays stopped the stamp moves on every pass, and those moves ride
+        the ordinary five-minute save: any time in the same peak says the same
+        thing to the planner.
+        """
+        before = self.store.get("flux_sale_paused_at")
+        self.store["flux_sale_paused_at"] = stamp
+        if self._flux_sale_pause_day(before) != self._flux_sale_pause_day(stamp):
+            # The stamp is in the store first, so the file gets the new one. A
+            # save that fails must not fault this pass, which is about to act on
+            # the inverter: the five-minute save tries again.
+            try:
+                self._save_accumulators()
+            except Exception as exc:                    # noqa: BLE001
+                self.logger.warning(
+                    f"[Flux] The stopped-sale time could not be saved at once ({exc!r}). "
+                    f"The next five-minute save carries it. A restart before then "
+                    f"would let the peak sale start again at the smaller size.")
+
+    def _flux_sale_pause_text(self):
+        """The stamp as text for accumulators.json, or None."""
+        stamp = self.store.get("flux_sale_paused_at")
+        if self._flux_sale_pause_day(stamp) is None:
+            return None
+        return stamp.astimezone(timezone.utc).isoformat()
+
+    def _flux_restore_sale_pause(self, text):
+        """Put back a stamp read from accumulators.json. Anything that is not a
+        time with its zone is left out: the planner then sees no stopped sale,
+        which is what it saw before this was kept."""
+        try:
+            stamp = datetime.fromisoformat(text) if isinstance(text, str) else None
+        except ValueError:
+            stamp = None
+        if self._flux_sale_pause_day(stamp) is None:
+            return
+        self.store["flux_sale_paused_at"] = stamp
 
     def _flux_hold_through_missed_reading(self):
         """Count a missed inverter reading; True while the running plan rides it out.
@@ -1618,6 +1685,20 @@ class FluxMixin:
         if not self._flux_enabled():
             return "the Flux strategy has not been commissioned"
         return ""
+
+    def _forward_plan_wait(self):
+        """Seconds until the plan ahead is worked out again (5.153.1).
+
+        The full interval while a fresh plan is on show. FORWARD_PLAN_RETRY
+        while there is none, or an older one is being held over: 21-12-2026,
+        the first pass after a restart ran eleven seconds before the prices
+        were read, and "No plan" then stood for the whole five minutes.
+        """
+        held = getattr(self, "_forward_plan_payload", None)
+        if (isinstance(held, dict) and held.get("available")
+                and not held.get("heldBecause")):
+            return FORWARD_PLAN_INTERVAL
+        return FORWARD_PLAN_RETRY
 
     def _forward_plan_refresh(self):
         """Work the plan out again and publish it. Self-locking; never commands."""

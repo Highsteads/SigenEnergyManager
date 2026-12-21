@@ -5,8 +5,13 @@
 #              the inverter's per-string history, and test a grid against the
 #              archive of day-ahead forecasts before it is shipped.
 # Author:      CliveS & Claude Fable 5.2
-# Date:        21-12-2026 17:51
-# Version:     1.2
+# Date:        21-12-2026 20:40
+# Version:     1.3
+#
+# 1.3: the backtest scales each model with the plugin's own function
+# (forecast_blend.calibration_factor), so it tests what runs, and report() gives
+# the lean by how bright the FORECAST put the day. 5.153.0's notes took the
+# sunniest days by what they made, and those are short of any forecast.
 #
 # A developer's tool. It needs numpy and pandas, which the plugin does not, and
 # it is never loaded by the plugin. It reads; it writes only the files named on
@@ -89,8 +94,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(HERE), "SigenEnergyManager.indig
 
 import solar_shade                                   # noqa: E402
 from forecast_blend import (                         # noqa: E402
-    BLEND_MODELS, CAL_FACTOR_MAX, CAL_FACTOR_MIN, CAL_WINDOW_DAYS, MIN_BLEND_MODELS,
-    MIN_CAL_DAYS,
+    BLEND_MODELS, MIN_BLEND_MODELS, calibration_factor,
 )
 from openmeteo_forecast import ARRAYS, INVERTER_CAP_KW, PERFORMANCE_RATIO  # noqa: E402
 
@@ -471,21 +475,29 @@ def day_totals(hours):
 
 
 def blended(daily, actual):
-    """The day-ahead figure the plugin would have given: each model scaled on the
-    45 days before, the scaled models averaged. Earlier days only, as it runs."""
+    """The day-ahead figure the plugin would have given: each model scaled on its
+    own record of the days before, the scaled models averaged. Earlier days only,
+    as it runs, and through the plugin's own function."""
     days = [d for d in daily.index if d in actual]
+    rows = [{"date": str(d), "actual_kwh": actual[d],
+             "models": {m: float(daily.at[d, m]) for m in BLEND_MODELS
+                        if not np.isnan(daily.at[d, m])}} for d in days]
     out = {}
     for i, day in enumerate(days):
         figures = []
         for model in BLEND_MODELS:
-            past = [p for p in days[:i] if daily.at[p, model] > 0][-CAL_WINDOW_DAYS:]
-            if len(past) < MIN_CAL_DAYS or np.isnan(daily.at[day, model]):
+            kwh = daily.at[day, model]
+            if np.isnan(kwh):
                 continue
-            factor = sum(actual[p] for p in past) / sum(daily.at[p, model] for p in past)
-            figures.append(daily.at[day, model] * min(CAL_FACTOR_MAX, max(CAL_FACTOR_MIN, factor)))
+            factor = calibration_factor(rows[:i], model)
+            if factor is not None:
+                figures.append(kwh * factor)
         if len(figures) >= MIN_BLEND_MODELS:
             out[day] = float(np.mean(figures))
     return pd.Series(out)
+
+
+BRIGHT_DAY_KWH = 17.0      # a day the forecast puts at this or more counts as bright
 
 
 def report(label, forecast, actual, start, parity=None):
@@ -499,6 +511,14 @@ def report(label, forecast, actual, start, parity=None):
     by_month = err.abs().groupby(month).mean().round(2).to_dict()
     print(f"{label:<34} days {len(x):>3}  mean error {err.abs().mean():.2f} kWh  "
           f"bias {err.mean():+.2f}  by month {by_month}")
+    # The lean by how bright the FORECAST put the day. Never by how the day
+    # turned out: the sunniest days by outcome are short of any forecast.
+    for name, part in (("put at 17 kWh or more", x[x.forecast >= BRIGHT_DAY_KWH]),
+                       ("put at 5 to 17 kWh", x[(x.forecast >= 5) & (x.forecast < BRIGHT_DAY_KWH)])):
+        if len(part):
+            e = part.forecast - part.actual
+            print(f"{'':<34}   {name}: days {len(part):>3}  mean error {e.abs().mean():.2f}  "
+                  f"bias {e.mean():+.2f}")
 
 
 def cmd_backtest(args):
