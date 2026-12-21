@@ -48,6 +48,8 @@ How the plugin reaches the inverter over your network.
 
 If the line cannot be read, the plugin uses the built-in arrays and writes an error to the Event Log.
 
+The `shade` figure is one number for the whole year. From 5.153.0 the plugin also carries a measured map of what shades each of the built-in arrays hour by hour ([how the forecast is made](daily-plan.md) has the paragraph). That map is only used when an array's `tilt` and `azimuth` are the ones it was measured for, so with arrays of your own in this box the plugin says once in the Event Log that it is leaving the map out, and your `shade` figures do the work as before.
+
 ## OCTOPUS ENERGY
 
 Needed for the plugin to know your tariff and prices, and for the costs. You can keep them in the shared secrets file instead — see [below](#keeping-your-details-in-one-file).
