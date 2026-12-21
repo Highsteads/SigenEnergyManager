@@ -336,7 +336,7 @@ from daily_energy import (DailyEnergy,
                           local_midnight_epoch,  # noqa: F401  (used by the methods in plugin_accounting.py)
                           MAX_PLAUSIBLE_DAILY_KWH,  # noqa: F401  (used by the methods in plugin_accounting.py)
                           KEYS as ENERGY_KEYS)  # noqa: F401  (used by the methods in plugin_accounting.py)
-from openmeteo_forecast import OpenMeteoForecast
+from openmeteo_forecast import OpenMeteoForecast, open_sky_today_kwh  # noqa: F401  (the second is used by the mixins)
 from forecast_blend import BLEND_MODELS
 from solar_shade import load_mask as load_shade_mask
 from octopus_api      import (OctopusAPI,

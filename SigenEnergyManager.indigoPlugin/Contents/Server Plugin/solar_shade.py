@@ -7,7 +7,7 @@
 #              of sky. The forecast takes the blocked share of the direct beam off
 #              each hour's irradiance before it is turned into kWh.
 # Author:      CliveS & Claude Fable 5.2
-# Date:        21-12-2026 18:30
+# Date:        21-12-2026 17:51
 # Version:     1.0
 #
 # Why this exists
@@ -45,18 +45,20 @@
 # Carrying the top cell upward keeps a shadow that is still there at the top of
 # what was seen (the South array's south-east shade at 36 degrees of sun), and
 # on the day-ahead archive it beat calling everything above the grid clear (a
-# mean daily error of 2.56 kWh against 2.79, 14 August to 20 December 2026). It
+# mean daily error of 2.57 kWh against 2.77, 14 August to 20 December 2026). It
 # is still a guess: from the end of April to mid-August the sun is higher than
 # anything the first grid saw. Rebuild the grid at the end of May and again
-# after midsummer.
+# after midsummer. The builder itself writes cells that fade to open sky above
+# a column seen only near the horizon (top cell under 20 degrees), so a hedge
+# on the skyline is not carried up into a June evening.
 #
 # What it is good for, measured (docs/solar-shade.md has the tables)
 # -------------------------------------------------------------------
 # It puts the day's solar in the right hours: energy forecast in the wrong hour
 # fell from 2.32 to 2.01 kWh a day over 127 days, better in every month. It
-# brings the clear winter day nearer (November and December: 1.37 to 1.18 kWh
+# brings the clear winter day nearer (November and December: 1.37 to 1.15 kWh
 # mean error). It does not improve the day's total over the whole record (2.55
-# against 2.56), and September was worse (3.96 to 4.41), because the forecast was
+# against 2.57), and September was worse (3.96 to 4.43), because the forecast was
 # already too low on sunny autumn days and a shade map lowers sunny days.
 #
 # The sum
@@ -329,8 +331,11 @@ def load_mask(path=None):
             return ShadeMask(json.load(handle)), None
     except FileNotFoundError:
         return None, "the grid file is missing"
-    except (OSError, ValueError, TypeError, AttributeError) as exc:
-        return None, f"the grid file cannot be read ({exc})"
+    except Exception as exc:              # noqa: BLE001
+        # Anything at all: a damaged file (a number too long for a float, an
+        # "Infinity" step, brackets nested past the parser's depth) must cost the
+        # shade and not the plugin's start.
+        return None, f"the grid file cannot be read ({type(exc).__name__}: {str(exc)[:120]})"
 
 
 def hour_end_utc(label_naive, utc_offset):

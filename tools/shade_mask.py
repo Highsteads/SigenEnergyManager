@@ -5,8 +5,8 @@
 #              the inverter's per-string history, and test a grid against the
 #              archive of day-ahead forecasts before it is shipped.
 # Author:      CliveS & Claude Fable 5.2
-# Date:        21-12-2026 18:45
-# Version:     1.1
+# Date:        21-12-2026 17:51
+# Version:     1.2
 #
 # A developer's tool. It needs numpy and pandas, which the plugin does not, and
 # it is never loaded by the plugin. It reads; it writes only the files named on
@@ -109,6 +109,9 @@ HELD_MARGIN_MIN = 3           # minutes either side of a held minute that go wit
 # of the beam from the same patch of high sky, is the inverter or thin cloud and
 # not a shadow. Such a cell is left out of both grids (it becomes sky not seen).
 COMMON_MIN_EL, COMMON_LOW, COMMON_APART_DEG = 34, 0.7, 60
+VOUCH_FOR_SELF = True         # see measure()
+THIN_TOP_EL = 20              # a column whose highest measured cell is below this is "thin"
+THIN_FADE_DEG = 10            # and its shade fades to open sky over this many degrees above it
 LIT_SHARE = 0.85              # a cell this near to fully lit is called lit
 SOLAR_CONSTANT = 1353.0
 ARCHIVE_URL = "https://previous-runs-api.open-meteo.com/v1/forecast"
@@ -259,12 +262,22 @@ def measure(d, clear_days, parity=None):
         diffuse = np.minimum(darkest, dif[n])
         share[n] = (((per_kwp[n] / k[n] - diffuse) / (dni * cos[n]))
                     .where(cos[n] > 0.10).clip(lower=0, upper=1.15))
-    lit = (pd.concat([share[n].where(cos[n] > LIT_MIN_COS) for n in names], axis=1)
-           .max(axis=1) >= 0.75)
-    sun_out = lit | np.isin(d.index.date, list(clear_days))
+    # "The sun is out": the day is a listed clear one, or a string that faces
+    # the sun squarely reads lit. With VOUCH_FOR_SELF an array's own string
+    # counts as that witness. In principle that leans its partly shaded cells
+    # towards lit, because it is then sampled in the minutes it was lit. It was
+    # measured on 21-12-2026 over 13-Aug to 21-Dec: with the array's own word
+    # left out, the cells both grids hold moved by 0.005 (South) and 0.009
+    # (East) on average, 160 cells lost their only witness (East 86, West 40),
+    # and the backtest's hour error went from 2.01 to 2.04 kWh a day. So the
+    # lean is too small to see and the lost cells are not; it stays on.
+    listed = np.isin(d.index.date, list(clear_days))
+    vouch = {n: share[n].where(cos[n] > LIT_MIN_COS) for n in names}
 
     grids = {}
     for n in names:
+        by = [vouch[m] for m in names if VOUCH_FOR_SELF or m != n]
+        sun_out = (pd.concat(by, axis=1).max(axis=1) >= 0.75) | listed
         x = pd.DataFrame({"t": share[n], "az": d.az, "el": d.el, "day": d.index.date})
         x = x[sun_out & share[n].notna()]
         x["a"] = (x.az // AZ_STEP * AZ_STEP).astype(int)
@@ -280,7 +293,7 @@ def measure(d, clear_days, parity=None):
             v = min(1.0, v / scale)
             grid.setdefault(str(a), {})[str(e)] = 1.0 if v >= LIT_SHARE else round(v, 2)
         grids[n] = grid
-    return drop_common_mode(grids, cfgs), d
+    return fade_thin_columns(drop_common_mode(grids, cfgs)), d
 
 
 def drop_common_mode(grids, cfgs):
@@ -304,6 +317,37 @@ def drop_common_mode(grids, cfgs):
         del grids[name][az][el]
         if not grids[name][az]:
             del grids[name][az]
+    return grids
+
+
+def fade_thin_columns(grids):
+    """Stop a column that was only ever seen near the horizon shading the sky
+    far above it.
+
+    solar_shade carries a column's highest cell upward, which is right for a
+    column measured to a good height: whatever shades the sun at 40 degrees is
+    most likely tall. It is wrong for a column at the edge of the bearings seen
+    so far, where the sun was only ever caught setting or rising: the West
+    array's column at bearing 280 topped out at 4 degrees with 0.16 of the beam
+    getting through, and carried up it would have taken five sixths of the
+    beam off every June evening, on the word of a hedge on the skyline. So a
+    column whose top cell is below THIN_TOP_EL and shaded gets cells written
+    above it that rise to open sky over THIN_FADE_DEG, which is the same answer
+    an unseen bearing gets. Columns measured higher are left to carry up: on
+    21-12-2026 a grid learnt from October on and judged on August and September
+    put the hours better with a fade (4.46 to 4.15 kWh a day in August) and the
+    day totals worse (4.66 to 5.00), so there is no case to change those.
+    """
+    steps = max(1, int(round(THIN_FADE_DEG / EL_STEP)))
+    for grid in grids.values():
+        for col in grid.values():
+            top = max(int(e) for e in col)
+            share = col[str(top)]
+            if top >= THIN_TOP_EL or share >= 1.0:
+                continue
+            for k in range(1, steps + 1):
+                col[str(top + EL_STEP * k)] = (
+                    1.0 if k == steps else round(share + (1.0 - share) * k / steps, 2))
     return grids
 
 
@@ -489,7 +533,7 @@ def cmd_backtest(args):
 # ============================================================
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="Build, check and back-test the solar shade grid (see docs/solar-shade.md).")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     def site(p):

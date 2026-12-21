@@ -137,6 +137,32 @@ class TestMaskFile(unittest.TestCase):
     def test_a_good_file_loads(self):
         self.assertEqual(ss.ShadeMask(self._data()).transmission("Only", 181, 10.5), 0.5)
 
+    def test_a_damaged_file_costs_the_shade_and_never_the_start(self):
+        # A number too long for a float raises OverflowError, an "Infinity" step
+        # raises it too, and brackets nested too deep raise RecursionError. None
+        # of them is a ValueError, and the plugin loads the grid unguarded.
+        folder = _tmpdirs.mkdtemp()
+        cases = {
+            "long.json":  '{"version": %d, "az_step": 5, "el_step": 2, "arrays": {"Only": '
+                          '{"tilt": 30, "azimuth": 0, "cells": {"180": {"10": 1%s}}}}}'
+                          % (ss.SHADE_MASK_VERSION, "0" * 400),
+            "inf.json":   '{"version": %d, "az_step": Infinity, "el_step": 2, "arrays": {}}'
+                          % ss.SHADE_MASK_VERSION,
+            "deep.json":  "[" * 100000,
+            "list.json":  "[1, 2, 3]",
+            "text.json":  "not json at all",
+        }
+        for name, text in cases.items():
+            path = os.path.join(folder, name)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            mask, why = ss.load_mask(path)
+            self.assertIsNone(mask, name)
+            self.assertIn("cannot be read", why, name)
+            self.assertLess(len(why), 250, name)
+        self.assertEqual(ss.load_mask(os.path.join(folder, "absent.json")),
+                         (None, "the grid file is missing"))
+
     def test_another_version_is_refused(self):
         with self.assertRaises(ValueError):
             ss.ShadeMask(self._data(version=ss.SHADE_MASK_VERSION + 1))
@@ -387,6 +413,39 @@ class TestBundledGrid(unittest.TestCase):
                 self.assertEqual(self.mask.transmission(name, bearing, 58), 1.0,
                                  (name, bearing))
 
+    def test_a_column_seen_only_near_the_horizon_does_not_shade_the_sky_above(self):
+        # The builder fades a thin column to open sky (tools/shade_mask.py,
+        # fade_thin_columns). Before it did, the West array's column at bearing
+        # 280 stopped at 4 degrees with a sixth of the beam through, and that
+        # was carried up into every June evening.
+        thin = 0
+        for name, held in self.mask.arrays.items():
+            for bearing, (heights, cells) in held["grid"].items():
+                if heights[-1] < 20:
+                    self.assertEqual(cells[heights[-1]], 1.0, (name, bearing))
+                # A faded column ends in the open cell the builder wrote for it.
+                if 20 <= heights[-1] < 30 and cells[heights[-1]] == 1.0:
+                    thin += any(v < 1.0 for v in cells.values())
+        self.assertGreater(thin, 0)                    # the rule had something to do
+        self.assertLess(self.mask.transmission("West", 282, 5), 0.5)     # the skyline itself
+        for height in (16, 20, 30, 50):
+            self.assertEqual(self.mask.transmission("West", 282, height), 1.0, height)
+
+    # A rebuilt grid is a new scale: records made on the old one must stop
+    # counting, and they do only if SHADE_MASK_VERSION moves with the file.
+    # Rebuild the grid, raise the version, then put the new digest here.
+    GRID_FOR_VERSION = {1: "693df94895e0dc44393113b37b7c6ace7f7d54d36b8c2e4f4df1a48d711d575b"}
+
+    def test_a_rebuilt_grid_cannot_keep_the_old_version_number(self):
+        import hashlib
+        path = os.path.join(os.path.dirname(os.path.abspath(ss.__file__)), ss.MASK_FILE)
+        with open(path, "rb") as fh:
+            digest = hashlib.sha256(fh.read()).hexdigest()
+        self.assertEqual(self.GRID_FOR_VERSION.get(ss.SHADE_MASK_VERSION), digest,
+                         "shade_mask.json has changed: raise SHADE_MASK_VERSION in "
+                         "solar_shade.py and record the new digest against it here")
+        self.assertEqual(self.mask.version, ss.SHADE_MASK_VERSION)
+
     def test_the_file_holds_no_coordinates(self):
         path = os.path.join(os.path.dirname(os.path.abspath(ss.__file__)), ss.MASK_FILE)
         with open(path, encoding="utf-8") as fh:
@@ -544,6 +603,39 @@ class TestWithAGrid(_Base):
         self.assertLess(got["todayKwh"], 0.2 * self.OPEN_DAY)
         self.assertEqual(got["shadeMask"], ss.SHADE_MASK_VERSION)
 
+    def test_the_open_sky_day_is_kept_beside_the_shaded_one(self):
+        # The bank-first threshold was measured on open-sky kWh (5.153.0).
+        got = self.make(mask=_mask(DARK)).fetch_forecast(force=True)
+        self.assertAlmostEqual(got["todayKwh"], self.FLOOR_DAY, places=1)
+        self.assertAlmostEqual(got["openSkyTodayKwh"], self.OPEN_DAY, places=1)
+        self.assertAlmostEqual(omf.open_sky_today_kwh(got), self.OPEN_DAY, places=1)
+
+    def test_the_open_sky_day_survives_the_cache(self):
+        self.make(mask=_mask(DARK)).fetch_forecast(force=True)
+        calls = len(self.stub.calls)
+        again = self.make(mask=_mask(DARK))
+        got = again._fetch_all_arrays()
+        self.assertEqual(len(self.stub.calls), calls)          # served from the disk cache
+        self.assertAlmostEqual(got["todayKwh"], self.FLOOR_DAY, places=1)
+        self.assertAlmostEqual(got["openSkyTodayKwh"], self.OPEN_DAY, places=1)
+
+    def test_without_a_grid_the_two_are_the_same_figure(self):
+        got = self.make().fetch_forecast(force=True)
+        self.assertEqual(got["openSkyTodayKwh"], got["todayKwh"])
+        self.assertEqual(len(self._read("openmeteo_cache_Only.json")["data"][0]), 2)
+
+    def test_reading_the_open_sky_day(self):
+        read = omf.open_sky_today_kwh
+        self.assertEqual(read({"todayKwh": 30.0, "openSkyTodayKwh": 34.5}), 34.5)
+        self.assertEqual(read({"todayKwh": 30.0}), 30.0)        # made before 5.153.0
+        self.assertEqual(read({"todayKwh": 30.0, "openSkyTodayKwh": None}), 30.0)
+        self.assertEqual(read({"todayKwh": 30.0, "openSkyTodayKwh": "soon"}), 30.0)
+        self.assertEqual(read({"todayKwh": 30.0, "openSkyTodayKwh": True}), 30.0)
+        self.assertEqual(read({"todayKwh": 0.0, "openSkyTodayKwh": 0.0}), 0.0)
+        self.assertEqual(read({"correctedTodayKwh": 40.0}), 0.0)   # never the corrected one
+        self.assertEqual(read({}), 0.0)
+        self.assertEqual(read(None), 0.0)
+
     def test_a_dull_day_is_left_alone(self):
         self.stub.values[omf.FIELD_DNI] = 0.0
         got = self.make(mask=_mask(DARK)).fetch_forecast(force=True)
@@ -600,10 +692,115 @@ class TestWithAGrid(_Base):
         self.assertIsNone(got[0])
         self.assertEqual(got[1], 0.0)
 
-    def test_a_reply_with_no_beam_figures_is_left_unshaded_hour_by_hour(self):
+    def test_a_reply_without_the_beam_series_is_refused_not_passed_as_shaded(self):
+        # It used to come back untouched and be stored with the shaded mark.
         f = self.make(mask=_mask(DARK))
-        self.assertEqual(f._shaded(ARRAY[0], ["2026-07-01T12:00"], [400.0], [], [],
-                                   timedelta(0)), [400.0])
+        label = ["2026-07-01T12:00"]
+        for dni, dhi in (([], []), ([600.0], []), ([], [50.0]), ([600.0, 600.0], [50.0])):
+            with self.assertRaises(ValueError):
+                f._shaded(ARRAY[0], label, [400.0], dni, dhi, timedelta(0))
+        # Without a grid nothing is asked of those series at all.
+        self.assertEqual(self.make()._shaded(ARRAY[0], label, [400.0], [], [], timedelta(0)),
+                         [400.0])
+
+    def test_a_sunny_hour_with_no_beam_or_diffuse_figure_becomes_a_gap(self):
+        f = self.make(mask=_mask(DARK))
+        times = ["2026-07-01T11:00", "2026-07-01T12:00", "2026-07-01T13:00",
+                 "2026-07-01T14:00", "2026-07-01T15:00", "2026-07-01T02:00"]
+        got = f._shaded(ARRAY[0], times, [400.0] * 5 + [0.0],
+                        [None, 600.0, float("nan"), "x", 600.0, None],
+                        [50.0, None, 50.0, 50.0, 50.0, None], timedelta(0))
+        self.assertEqual(got[:4], [None, None, None, None])
+        self.assertIsNotNone(got[4])
+        self.assertLess(got[4], 100.0)          # shaded, as its figures allow
+        self.assertEqual(got[5], 0.0)           # darkness needs no beam figure
+
+    def _one_field_short(self, field, with_models):
+        """Make the stub leave one field out of every reply of one kind."""
+        real = self.stub.get
+
+        def get(url, params=None, timeout=None):
+            reply = real(url, params=params, timeout=timeout)
+            if ("models" in (params or {})) == with_models:
+                for key in [k for k in reply._body["hourly"] if k.startswith(field)]:
+                    del reply._body["hourly"][key]
+            return reply
+        self.stub.get = get
+
+    def test_a_default_reply_without_the_beam_is_a_failed_fetch(self):
+        self._one_field_short(omf.FIELD_DNI, with_models=False)
+        got = self.make(mask=_mask(DARK)).fetch_forecast(force=True)
+        self.assertNotEqual(got["forecastStatus"], "OK")
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "openmeteo_cache_Only.json")))
+
+    def test_an_archive_reply_without_the_beam_seeds_nothing(self):
+        # The seed is where the models' scales come from. Shaded rows and
+        # unshaded ones under one mark would set them wrong for 45 days.
+        real = self.stub.get
+
+        def get(url, params=None, timeout=None):
+            reply = real(url, params=params, timeout=timeout)
+            if url == omf.PREVIOUS_RUNS_URL:
+                for key in [k for k in reply._body["hourly"] if k.startswith(omf.FIELD_DNI)]:
+                    del reply._body["hourly"][key]
+            return reply
+        self.stub.get = get
+        self._write("openmeteo_accuracy_records.json", [
+            {"date": (datetime(2026, 10, 1) + timedelta(days=i)).strftime("%Y-%m-%d"),
+             "actual_kwh": 2.0, "forecast_kwh": 8.0} for i in range(20)])
+        f = self.make(mask=_mask(DARK), models=MODELS)
+        self.assertIsNone(f._fetch_model_history(ARRAY[0], "2026-10-01", "2026-10-20"))
+        got = f.fetch_forecast(force=True)
+        self.assertEqual(f._model_records, [])
+        self.assertEqual(got["blendModels"], [])
+        self.assertEqual(got["forecastStatus"], "OK")
+
+    def test_a_model_reply_without_the_diffuse_light_costs_the_blend_only(self):
+        self._one_field_short(omf.FIELD_DHI, with_models=True)
+        f = self.make(mask=_mask(DARK), models=MODELS)
+        got = f.fetch_forecast(force=True)
+        self.assertEqual(got["forecastStatus"], "OK")
+        self.assertEqual(got["blendModels"], [])
+        self.assertAlmostEqual(got["todayKwh"], self.FLOOR_DAY, places=1)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "openmeteo_models_Only.json")))
+        self.assertEqual(f._model_records, [])
+
+    # --- every fetcher places the sun by the reply's own clock ------------
+    # On 30 October the sun is due south at about 11:44 UTC. A figure labelled
+    # 13:00 on a UTC clock is for 12:00 to 13:00, sun in the west, unshaded by
+    # the MORNING grid. The same label on a clock an hour ahead is for 11:00 to
+    # 12:00, sun mostly in the east, shaded. Each fetcher is asked both ways.
+
+    def _noon_figure(self, fetch):
+        out = []
+        for offset in (0, 3600):
+            self.dir  = _tmpdirs.mkdtemp()
+            self.stub = omf.requests = _Requests(offset=offset)
+            out.append(fetch(self.make(mask=_mask(MORNING), models=MODELS)))
+        return out
+
+    def test_the_default_fetch_places_the_sun_by_the_replys_clock(self):
+        def fetch(f):
+            return dict((t, v) for t, v, *_ in f._fetch_array(ARRAY[0]))[f"{DAY_1}T13:00"]
+        utc, ahead = self._noon_figure(fetch)
+        self.assertEqual(utc, 400.0)
+        self.assertLess(ahead, 100.0)
+
+    def test_the_model_fetch_places_the_sun_by_the_replys_clock(self):
+        def fetch(f):
+            data = f._fetch_model_array(ARRAY[0])
+            return data[UK][data["time"].index(f"{DAY_1}T13:00")]
+        utc, ahead = self._noon_figure(fetch)
+        self.assertEqual(utc, 400.0)
+        self.assertLess(ahead, 100.0)
+
+    def test_the_archive_fetch_places_the_sun_by_the_replys_clock(self):
+        def fetch(f):
+            data = f._fetch_model_history(ARRAY[0], "2026-10-20", "2026-10-29")
+            return data[UK][data["time"].index("2026-10-29T13:00")]
+        utc, ahead = self._noon_figure(fetch)
+        self.assertEqual(utc, 400.0)
+        self.assertLess(ahead, 100.0)
 
     def test_no_clock_is_a_failed_fetch_not_an_unshaded_one(self):
         self.stub.offset = None
@@ -767,6 +964,40 @@ class TestRecordsKeepToTheirScale(_Base):
         self.assertEqual(f._model_records[-1]["shade"], ss.SHADE_MASK_VERSION)
         self.assertEqual(f._model_records[-1]["source"], "live")
 
+    def test_an_evening_figure_for_a_day_to_come_is_taken_again_on_this_scale(self):
+        # The version before the grid captures tomorrow on the open-sky scale at
+        # 6pm. Kept, that day would be graded open-sky and never count.
+        self._write("openmeteo_day_ahead.json",
+                    {"2026-10-31": {"headline_kwh": 5.0, "models": {UK: 6.0}},
+                     "2026-10-30": {"headline_kwh": 4.0, "models": {UK: 5.0}}})
+        evening = datetime(2026, 10, 30, 19, 0)
+        f = self.make(mask=_mask(DARK), models=MODELS, now=evening)
+        f.fetch_forecast(force=True)
+        self.assertEqual(f._day_ahead["2026-10-30"]["headline_kwh"], 4.0)   # today's stands
+        self.assertEqual(f._day_ahead["2026-10-31"]["shade"], ss.SHADE_MASK_VERSION)
+        self.assertAlmostEqual(f._day_ahead["2026-10-31"]["models"][UK], self.FLOOR_DAY, places=1)
+
+    def test_an_evening_figure_on_this_scale_is_kept(self):
+        tag = ss.SHADE_MASK_VERSION
+        self._write("openmeteo_day_ahead.json",
+                    {"2026-10-31": {"headline_kwh": 5.0, "models": {UK: 6.0}, "shade": tag}})
+        evening = datetime(2026, 10, 30, 19, 0)
+        f = self.make(mask=_mask(DARK), models=MODELS, now=evening)
+        f.fetch_forecast(force=True)
+        self.assertEqual(f._day_ahead["2026-10-31"]["headline_kwh"], 5.0)
+        open_sky = {"2026-10-31": {"headline_kwh": 5.0, "models": {UK: 6.0}}}
+        self._write("openmeteo_day_ahead.json", open_sky)
+        g = self.make(models=MODELS, now=evening)
+        g.fetch_forecast(force=True)
+        self.assertEqual(g._day_ahead, open_sky)
+        # And a figure made with a grid is taken again once the grid has gone.
+        self._write("openmeteo_day_ahead.json",
+                    {"2026-10-31": {"headline_kwh": 5.0, "models": {UK: 6.0}, "shade": tag}})
+        h = self.make(models=MODELS, now=evening)
+        h.fetch_forecast(force=True)
+        self.assertNotIn("shade", h._day_ahead["2026-10-31"])
+        self.assertNotEqual(h._day_ahead["2026-10-31"]["headline_kwh"], 5.0)
+
     def test_an_evening_figure_made_before_the_grid_is_graded_as_open_sky(self):
         self._write("openmeteo_day_ahead.json",
                     {"2026-10-30": {"headline_kwh": 5.0, "models": {UK: 6.0}}})
@@ -794,6 +1025,68 @@ class TestBiasBandsKeepToTheirScale(_Base):
         f.load_correction_factor()
         self.assertEqual(f._correction_factor, 1.0)
         self.assertEqual([b for _c, b in f._correction_bands], [1.0] * 5)
+
+    # --- until three shaded days are graded, the models' scales stand in ---
+
+    def _seeded(self, mask, models=MODELS):
+        self._write("openmeteo_accuracy_records.json", [
+            {"date": (datetime(2026, 10, 1) + timedelta(days=i)).strftime("%Y-%m-%d"),
+             "actual_kwh": 2.0, "forecast_kwh": 8.0} for i in range(20)])
+        f = self.make(mask=mask, models=models)
+        f.load_correction_factor()
+        return f
+
+    def test_a_new_grid_starts_the_fallback_at_the_models_own_scale(self):
+        f = self._seeded(_mask(DARK))
+        self.assertEqual(f._correction_factor, 1.0)            # nothing known yet
+        got = f.fetch_forecast(force=True)                     # the seed runs
+        scale = 2.0 / self.FLOOR_DAY                           # made / shaded forecast
+        self.assertAlmostEqual(f._correction_factor, scale, places=2)
+        self.assertEqual([b for _c, b in f._correction_bands], [f._correction_factor] * 5)
+        self.assertAlmostEqual(got["biasFactor"], scale, places=2)
+        # A restart finds the seeded records and starts from the same place.
+        again = self.make(mask=_mask(DARK), models=MODELS)
+        again.load_correction_factor()
+        self.assertAlmostEqual(again._correction_factor, scale, places=2)
+
+    def test_the_stand_in_is_clamped_like_any_factor(self):
+        f = self._seeded(_mask(DARK))
+        f._model_records = [dict(date=f"2026-10-{d:02d}", actual_kwh=90.0, source="seed",
+                                 shade=ss.SHADE_MASK_VERSION,
+                                 models={m: 10.0 for m in MODELS}) for d in range(1, 21)]
+        self.assertEqual(f._stand_in_factor(), omf.BIAS_CORRECTION_MAX)
+
+    def test_no_stand_in_without_a_grid_or_without_enough_models(self):
+        f = self._seeded(None)
+        f.fetch_forecast(force=True)
+        self.assertEqual(f._stand_in_factor(), 1.0)
+        one = self._seeded(_mask(DARK), models=MODELS[:1])
+        one.fetch_forecast(force=True)
+        self.assertEqual(one._stand_in_factor(), 1.0)
+        self.assertEqual(one._correction_factor, 1.0)
+
+    def test_a_winter_of_small_days_still_has_the_stand_in(self):
+        # The real case: days are being graded on the new scale, and none of
+        # them was forecast at 10 kWh or more, so none can set a factor.
+        f = self._seeded(_mask(DARK))
+        f.fetch_forecast(force=True)
+        scale = 2.0 / self.FLOOR_DAY
+        small = [dict(row, forecast_kwh=4.0, actual_kwh=3.0)
+                 for row in self._records(tag=ss.SHADE_MASK_VERSION, days=12)]
+        two_big = self._records(tag=ss.SHADE_MASK_VERSION, factor=0.9, days=2)
+        for rows in (small, two_big):
+            self._write("openmeteo_accuracy_records.json", rows)
+            f.load_correction_factor()
+            self.assertAlmostEqual(f._correction_factor, scale, places=2)
+            self.assertEqual([b for _c, b in f._correction_bands], [f._correction_factor] * 5)
+
+    def test_three_graded_days_on_this_scale_take_over_from_the_stand_in(self):
+        f = self._seeded(_mask(DARK))
+        f.fetch_forecast(force=True)
+        self._write("openmeteo_accuracy_records.json",
+                    self._records(tag=ss.SHADE_MASK_VERSION, factor=0.9, days=3))
+        f.load_correction_factor()
+        self.assertAlmostEqual(f._correction_factor, 0.9, places=3)
 
     def test_they_still_set_the_bands_for_an_open_sky(self):
         self._write("openmeteo_accuracy_records.json", self._records())

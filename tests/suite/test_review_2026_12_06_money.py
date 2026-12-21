@@ -1934,6 +1934,19 @@ class TestFinding126APartialForecastIsNotTheDaysForecast(unittest.TestCase):
         self._fetch(p, self._fc(30.5, status="OK", ok=3))
         self.assertNotIn(self.TODAY, p.store.get("forecast_kwh_by_date") or {})
 
+    def test_the_day_is_kept_and_recorded_on_the_open_sky_figure(self):
+        # 5.153.0: with the shade grid todayKwh is the shaded raw total. The
+        # bank-first threshold and the history were measured on open-sky kWh.
+        p = self._plugin()
+        fc = dict(self._fc(36.0), openSkyTodayKwh=41.5)
+        self._fetch(p, fc)
+        self.assertEqual(p.store["forecast_kwh_by_date"][self.TODAY], 41.5)
+        self.assertEqual(p._forecast_kwh_for(self.TODAY), 41.5)      # live, whole, today's
+        p.latest_forecast_data = dict(fc, forecastDate="2026-07-13")
+        self.assertEqual(p._forecast_kwh_for(self.TODAY), 41.5)      # the one kept
+        p.store["forecast_kwh_by_date"] = {}
+        self.assertEqual(p._forecast_kwh_for(self.TODAY), 41.5)      # the last resort
+
     def test_a_whole_fetch_later_in_the_day_is_kept(self):
         p = self._plugin()
         self._fetch(p, self._fc(30.5, status="Partial 3/4", ok=3))

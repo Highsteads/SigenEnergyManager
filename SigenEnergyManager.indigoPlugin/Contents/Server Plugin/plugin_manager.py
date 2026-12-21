@@ -821,8 +821,10 @@ class ManagerMixin:
             # calibrated against the raw model total, and the bias band factor
             # reaches ~1.2 around 30 kWh, so feeding the corrected figure to a
             # raw-calibrated gate would move it by a fifth without anyone noticing.
-            raw_today_kwh               = _as_float(
-                self.latest_forecast_data.get("todayKwh"), 0.0),
+            # 5.153.0: the OPEN-SKY raw figure. With the shade grid todayKwh is
+            # the shaded raw total, about a tenth lower from spring to autumn,
+            # and the threshold was measured on open-sky kWh.
+            raw_today_kwh               = open_sky_today_kwh(self.latest_forecast_data),
             bank_first_small_latched    = bool(
                 self.store.get("bank_first_small_latched", False)),
             solar_overflow_bank_first_max_kwh = _as_float(

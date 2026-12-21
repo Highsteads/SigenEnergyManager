@@ -131,7 +131,8 @@ except ImportError:
 # without that mapping would have broken the once-a-year path. The mapping now
 # lives in `london_localise(prefer_dst=)` and is pinned by tests.
 from forecast_blend import (
-    blend_day, calibration_factors, complete_day_totals, day_ahead_summary, merge_records,
+    MIN_BLEND_MODELS, blend_day, calibration_factors, complete_day_totals,
+    day_ahead_summary, merge_records,
 )
 from london_time import london_localise, london_now
 import solar_shade as _solar_shade
@@ -244,6 +245,27 @@ OPTIMISER_FORECAST_FILE = (
     "/Library/Application Support/Perceptive Automation/"
     "Python Scripts/openmeteo_forecast.json"
 )
+
+
+def open_sky_today_kwh(forecast):
+    """Today's raw forecast with nothing in the sun's way, from a forecast dict.
+
+    v1.15. The bank-first threshold (battery_manager.SOLAR_OVERFLOW_BANK_FIRST_MAX_KWH)
+    and the day's forecast kept in daily_history.json were measured on open-sky
+    raw kWh. With a shade grid `todayKwh` is the shaded raw figure, about a tenth
+    lower from spring to autumn, so those readers come through here and stay on
+    the scale they were calibrated on. A forecast made before v1.15 has no
+    open-sky figure and none is needed: its `todayKwh` is one.
+    """
+    forecast = forecast or {}
+    for key in ("openSkyTodayKwh", "todayKwh"):
+        try:
+            value = forecast.get(key)
+            if value is not None and not isinstance(value, bool):
+                return float(value)
+        except (TypeError, ValueError):
+            continue
+    return 0.0
 
 
 class OpenMeteoForecast:
@@ -811,21 +833,39 @@ class OpenMeteoForecast:
                 pass
         return _solar_shape.reply_offset(time.time())
 
+    @staticmethod
+    def _is_a_figure(value):
+        """True for a finite number (never a bool, None, text, NaN or infinity)."""
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return False
+        return value == value and abs(value) != float("inf")
+
     def _shaded(self, array_cfg, times, gti, dni, dhi, clock):
         """One array's GTI series with the shaded share of the beam taken off.
 
         Same length as `gti`, None kept as None. Without a grid the series comes
         back untouched. With one, a failure here is raised, not swallowed: every
-        caller already treats a raised fetch as a failed fetch, and a series
-        quietly left unshaded would be a forecast on two scales.
+        caller treats a raised fetch as a failed fetch, and a series quietly left
+        unshaded would be a forecast on two scales, carrying the shaded mark.
+        So a reply without the beam or the diffuse series, or with one of the
+        wrong length, is refused whole, and a sunny hour whose beam or diffuse
+        figure is missing becomes a gap (None), as a missing GTI figure is.
         """
         if not self._shade:
             return list(gti)
         if clock is None:
             raise ValueError("no clock offset for the reply, so the sun cannot be placed")
+        if len(dni) != len(gti) or len(dhi) != len(gti):
+            raise ValueError(
+                f"the reply has {len(gti)} hours of light on the array but {len(dni)} of "
+                f"direct beam and {len(dhi)} of diffuse light, so it cannot be shaded")
         out = []
         for i, value in enumerate(gti):
             if value is None:
+                out.append(None)
+                continue
+            if float(value) > 0.0 and not (self._is_a_figure(dni[i])
+                                           and self._is_a_figure(dhi[i])):
                 out.append(None)
                 continue
             # The same reading of the label as the hour keys use. A label that
@@ -836,10 +876,7 @@ class OpenMeteoForecast:
                 continue
             blocked = self._shade.blocked(array_cfg, end, self.latitude, self.longitude)
             out.append(_solar_shade.shaded_irradiance(
-                value,
-                dni[i] if i < len(dni) else None,
-                dhi[i] if i < len(dhi) else None,
-                blocked, array_cfg["tilt"]))
+                value, dni[i], dhi[i], blocked, array_cfg["tilt"]))
         return out
 
     # ================================================================
@@ -865,6 +902,7 @@ class OpenMeteoForecast:
         # Accumulate combined kWh per local-time hour key before inverter cap
         # key format: "YYYY-MM-DD HH:00:00"
         hourly_raw  = {}
+        hourly_open = {}   # v1.15: the same hours with nothing in the sun's way
         hour_arrays = {}   # v1.13: how many arrays supplied each hour
         arrays_ok   = 0
         # v1.12: the generation time of the OLDEST array used, and how many came
@@ -895,12 +933,16 @@ class OpenMeteoForecast:
             # label is in the one offset the reply was stamped with when it was
             # fetched. hour_start_key() gives the hour the figure is for.
             labels_at = data_at or time.time()
-            for time_str, gti_wm2 in gti_data:
+            for row in gti_data:
+                time_str, gti_wm2 = row[0], row[1]
                 key = hour_start_key(time_str, labels_at)
                 if key is None:
                     continue
                 kwh = (gti_wm2 / 1000.0) * factor
                 hourly_raw[key] = hourly_raw.get(key, 0.0) + kwh
+                # A row made with a shade grid carries the open-sky figure third.
+                open_wm2 = row[2] if len(row) > 2 else gti_wm2
+                hourly_open[key] = hourly_open.get(key, 0.0) + (open_wm2 / 1000.0) * factor
                 hour_arrays[key] = hour_arrays.get(key, 0) + 1
 
         if arrays_ok == 0:
@@ -925,6 +967,7 @@ class OpenMeteoForecast:
         hourly_ahead    = {}
         ahead_totals    = {}
         today_total     = 0.0
+        open_today      = 0.0
         tomorrow_total  = 0.0
         dawn_times      = {}
 
@@ -945,6 +988,8 @@ class OpenMeteoForecast:
             if slot_date == today:
                 hourly_today[key] = wh_int
                 today_total      += capped_kwh
+                open_today       += min(max(hourly_open.get(key, raw_kwh), 0.0),
+                                        INVERTER_CAP_KW)
             elif slot_date == tomorrow:
                 hourly_tomorrow[key] = wh_int
                 tomorrow_total      += capped_kwh
@@ -1023,6 +1068,9 @@ class OpenMeteoForecast:
             # already carries a day-shift guard for the same hazard.
             "forecastDate":         self._now_local().strftime("%Y-%m-%d"),
             "todayKwh":             round(today_total, 1),
+            # v1.15: today with nothing in the sun's way. The same as todayKwh
+            # without a shade grid. Read through open_sky_today_kwh().
+            "openSkyTodayKwh":      round(open_today, 1),
             "tomorrowKwh":          round(tomorrow_total, 1),
             "remainingTodayKwh":    round(remaining_today_kwh, 1),
             "currentHourWatts":     hourly_today.get(cur_key, 0),
@@ -1299,10 +1347,15 @@ class OpenMeteoForecast:
                 self.logger.warning(
                     f"[OpenMeteo] {array_cfg['name']}: {model} missing from the reply")
                 return fallback
-            data[model] = self._shaded(
-                array_cfg, data["time"], series,
-                hourly.get(f"{FIELD_DNI}_{model}") or [],
-                hourly.get(f"{FIELD_DHI}_{model}") or [], clock)
+            try:
+                data[model] = self._shaded(
+                    array_cfg, data["time"], series,
+                    hourly.get(f"{FIELD_DNI}_{model}") or [],
+                    hourly.get(f"{FIELD_DHI}_{model}") or [], clock)
+            except Exception as e:                          # noqa: BLE001
+                self.logger.warning(
+                    f"[OpenMeteo] {array_cfg['name']}: {model} could not be shaded ({e})")
+                return fallback
         if not data["time"]:
             return fallback
         self._last_model_data_at = time.time()
@@ -1368,6 +1421,11 @@ class OpenMeteoForecast:
         self._model_records = merge_records(self._model_records, rows)
         self._save_model_records()
         self.logger.info(f"[OpenMeteo] Blend seeded from {len(rows)} archived days")
+        if self._shade_tag:
+            # The models now have scales, so the fallback factors have something
+            # to stand on (see _stand_in_factor).
+            self._refresh_fallback_factors()
+            self._log_bands("Blend-seeded")
 
     def _fetch_model_history(self, array_cfg, start, end):
         """Day-ahead forecasts as issued, for one array between two dates."""
@@ -1399,10 +1457,15 @@ class OpenMeteoForecast:
         data  = {"time": hourly.get("time", [])}
         clock = self._reply_clock(reply)
         for model in self.blend_models:
-            data[model] = self._shaded(
-                array_cfg, data["time"], hourly.get(f"{variable}_{model}", []),
-                hourly.get(f"{FIELD_DNI}{suffix}_{model}") or [],
-                hourly.get(f"{FIELD_DHI}{suffix}_{model}") or [], clock)
+            try:
+                data[model] = self._shaded(
+                    array_cfg, data["time"], hourly.get(f"{variable}_{model}", []),
+                    hourly.get(f"{FIELD_DNI}{suffix}_{model}") or [],
+                    hourly.get(f"{FIELD_DHI}{suffix}_{model}") or [], clock)
+            except Exception as e:                          # noqa: BLE001
+                self.logger.warning(
+                    f"[OpenMeteo] Blend seed: {model} could not be shaded ({e})")
+                return None
         return data
 
     def _capture_day_ahead(self, combined):
@@ -1416,7 +1479,15 @@ class OpenMeteoForecast:
             return
         now = self._now_local()
         tomorrow = (now.date() + timedelta(days=1)).strftime("%Y-%m-%d")
-        if now.hour < DAY_AHEAD_HOUR or tomorrow in self._day_ahead:
+        # v1.15: a figure already held for tomorrow stands only if it was made on
+        # the scale this one would be. The evening the shade grid arrives, the
+        # version before it has already captured tomorrow on the open-sky scale;
+        # kept, that day would be graded as an open-sky record and never count
+        # towards the new scales, because a day is captured only once.
+        held = self._day_ahead.get(tomorrow)
+        if now.hour < DAY_AHEAD_HOUR or (
+                held is not None
+                and self._tag_of(held) == self._tag_of(combined, "shadeMask")):
             return
         raw = float(combined.get("tomorrowKwh", 0.0) or 0.0)
         factor = self._day_factor(combined, "blendFactorTomorrow", raw)
@@ -1604,7 +1675,10 @@ class OpenMeteoForecast:
                 )
                 return self._served_fallback(fallback_data, fallback_at)
 
-            # v1.15: the shaded share of the direct beam comes off first.
+            # v1.15: the shaded share of the direct beam comes off first. The
+            # open-sky figure is kept beside it (a third item in each row), for
+            # the one reader whose threshold was measured on open-sky kWh.
+            gti_open = gti
             gti = self._shaded(array_cfg, times, gti,
                                hourly.get(FIELD_DNI) or [], hourly.get(FIELD_DHI) or [],
                                self._reply_clock(data))
@@ -1626,7 +1700,11 @@ class OpenMeteoForecast:
                 cv = min(max(0.0, v), GTI_MAX_WM2)
                 if cv != v:
                     clamped += 1
-                result.append((times[i], cv))
+                if self._shade:
+                    result.append((times[i], cv,
+                                   min(max(0.0, float(gti_open[i])), GTI_MAX_WM2)))
+                else:
+                    result.append((times[i], cv))
             if clamped:
                 self.logger.debug(
                     f"[OpenMeteo] {array_cfg['name']}: clamped {clamped} "
@@ -1771,7 +1849,7 @@ class OpenMeteoForecast:
         """
         records = self._on_this_scale(records)
         if not records:
-            return 1.0
+            return self._stand_in_factor()
 
         current_month = london_now().strftime("%Y-%m")         # London's month, not the host's
 
@@ -1792,9 +1870,40 @@ class OpenMeteoForecast:
         ]
 
         if len(valid) < 3:
-            return 1.0
+            return self._stand_in_factor()
 
         return self._clamped_sum_ratio(valid)
+
+    def _stand_in_factor(self):
+        """What the fallback factors are when the accuracy records cannot say.
+
+        1.0, as always, on the open-sky scale. With a shade grid (v1.15) the
+        accuracy records made before it are on the other scale and do not count,
+        so for weeks there would be nothing: every band 1.0, and raw x 1.0 read
+        as a corrected figure by the days after tomorrow and whenever the blend
+        cannot run. The models' own scales are known from the first fetch (the
+        archive seed), so their mean stands in until three graded days say
+        better. Clamped like any other factor.
+        """
+        if not self._shade_tag or not self.blend_models:
+            return 1.0
+        try:
+            factors = calibration_factors(self._on_this_scale(self._model_records),
+                                          self.blend_models)
+        except Exception:                                   # noqa: BLE001
+            return 1.0
+        if len(factors) < MIN_BLEND_MODELS:
+            return 1.0
+        mean = sum(factors.values()) / len(factors)
+        # The models' scales arrive clamped to the same bounds, so this clamp
+        # changes nothing today. It is here so that stays true if theirs move.
+        return round(max(BIAS_CORRECTION_MIN, min(BIAS_CORRECTION_MAX, mean)), 4)
+
+    def _refresh_fallback_factors(self):
+        """Work the overall factor and the bands out again from the saved records."""
+        records = self._load_accuracy_records()
+        self._correction_factor = self._compute_correction_factor(records)
+        self._correction_bands  = self._compute_correction_bands(records)
 
     @staticmethod
     def _clamped_sum_ratio(records):
@@ -1838,7 +1947,7 @@ class OpenMeteoForecast:
         ]
         global_factor = (
             self._clamped_sum_ratio(valid_all) if len(valid_all) >= MIN_BAND_SAMPLES
-            else 1.0
+            else self._stand_in_factor()
         )
 
         bands = []

@@ -1088,7 +1088,9 @@ class AccountingMixin:
         return result
 
     def _forecast_kwh_for(self, date_str):
-        """The raw PV forecast total for one local day (5.142.0).
+        """The raw PV forecast total for one local day (5.142.0), on the open-sky
+        scale (5.153.0: see openmeteo_forecast.open_sky_today_kwh), which is the
+        scale the bank-first threshold and the kept history are on.
 
         The live forecast when it is for that day and whole, else the last whole
         one seen for it (see _refresh_forecast), else the live figure as before.
@@ -1099,11 +1101,11 @@ class AccountingMixin:
         try:
             if (str(fc.get("forecastDate") or "") == date_str
                     and self._forecast_is_whole(fc)):
-                return float(fc.get("todayKwh", 0.0) or 0.0)
+                return open_sky_today_kwh(fc)
             kept = (self.store.get("forecast_kwh_by_date") or {}).get(date_str)
             if kept is not None:
                 return float(kept)
-            return float(fc.get("todayKwh", 0.0) or 0.0)
+            return open_sky_today_kwh(fc)
         except (TypeError, ValueError):
             return 0.0
 

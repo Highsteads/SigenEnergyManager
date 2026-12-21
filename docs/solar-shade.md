@@ -22,7 +22,7 @@ The inverter reports the power of each of its four strings, and SQL Logger has k
 
 Two rules decide which minutes count.
 
-**The sun must be vouched for by a string that faces it.** "The sun is out" means the day is one of ten clear days picked by eye from `tools/shade_mask.py rank`, or that some string facing the sun (cosine of the angle over 0.4) is plainly lit that minute. A string seen at a glancing angle cannot vouch: its share is a small number over a small number, and bright cloud passes for sunshine.
+**The sun must be vouched for by a string that faces it.** "The sun is out" means the day is one of twelve clear days picked by eye from `tools/shade_mask.py rank`, or that some string facing the sun (cosine of the angle over 0.4) is plainly lit that minute. A string seen at a glancing angle cannot vouch: its share is a small number over a small number, and bright cloud passes for sunshine. An array's own string counts as a witness. In principle that leans its partly shaded cells towards lit, so it was measured: with the array's own word left out, the cells both grids hold moved by 0.005 on the South array and 0.009 on the East, and 160 cells lost their only witness. The lean is too small to see and the lost cells are not, so it stays.
 
 **Minutes the inverter held the panels back are left out.** At the export limit, or on a full battery that has stopped charging, the inverter turns solar away. Every string drops together, and to this sum that looks exactly like shade. It happens on the clearest days at the highest sun, which is where a grid has least other evidence: 16% of the daylight minutes in the record, a quarter of September's and almost none of December's. A grid built without this rule "measured" half the beam blocked at midday in August and September on the South and West arrays alike. Two arrays on different roofs losing the same share at the same moment is the inverter, not a chimney. That grid scored better against the record than the one that ships, for the wrong reason, and was thrown away. The rule used is the plugin's own (`_pv_unclipped`), a little stricter: 85% of the export limit, and three minutes either side of a held minute. As a last check, where two arrays facing more than 60 degrees apart both read a patch of sky at 34 degrees or higher as shaded, that cell is left out of both: one such cell was left after the two rules, due south at 40 degrees, and at the top of its column it would have been carried upward for the whole summer.
 
@@ -48,16 +48,22 @@ The grid was built from 13 August to 21 December, so it has never seen the sun h
 - below the lowest, the lowest cell's;
 - in a gap, the nearest cell's.
 
+One exception is written into the grid by the builder. A bearing at the edge of what the autumn showed, where the sun was only ever caught rising or setting, has cells near the horizon and nothing above. The West array's column at bearing 280 stopped at 4 degrees with a sixth of the beam getting through, and carried upward it would have taken five sixths of the beam off every June evening on the word of whatever stands on the skyline. So where a column's highest cell is below 20 degrees and shaded, the builder writes cells above it that rise to open sky over the next 10 degrees. Six columns have it: two on the West array, three on the garage array and one on the South.
+
+Carrying the highest cell up was tested for the columns that go higher. A grid learnt only from October onward, which tops out at 30 degrees, was judged on August and September, when the sun is above it. Carried up, the hours were worse than with no grid in August (4.46 kWh a day in the wrong hour against 4.26) and better in September (3.72 against 3.97). Faded to open sky over 20 degrees they were better in both (4.15 and 3.48), but the day's total was worse (August 5.00 against 4.66, September 4.83 against 4.47). With the evidence split, the rule stays as it was, and the rebuilds below are what will settle it.
+
+December's lowest sun is mostly not measured. The record has one clear day after 21 November, so along the sun's path on 21 December only about one step in seven on the South array falls in a cell that was measured. The rest take the answer of the cell above or beside them, which is the right way round for a shadow (what blocks the sun at 13 degrees blocks it at 11) and still a fill. A clear day or two around the turn of the year, and a rebuild, would replace it.
+
 What that means through the year, as the share of a clear day's direct beam on each array that the grid takes away:
 
 | | South | West | East | Garage (north-east) |
 |---|---|---|---|---|
-| 21 December | 36% | 50% | 62% | 93% |
-| 21 February, 22 October | 19 to 20% | 16 to 17% | 28 to 30% | 46% |
-| 21 March, 22 September | 26% | 9 to 10% | 15% | 38% |
-| 21 June | 26% | 5% | 0% | 30% |
+| 21 December | 42% | 51% | 64% | 93% |
+| 21 February, 22 October | 19 to 20% | 16 to 17% | 29 to 30% | 46% |
+| 21 March, 22 September | 26% | 9 to 10% | 15% | 37 to 38% |
+| 21 June | 25% | 1% | 0% | 16% |
 
-The first three rows come from sky the grid has seen. The June row is not: all of it comes from carrying the highest cell upward, mostly the south-east shade on the South array and the low morning shade on the garage array. It is in keeping with the measured rows either side, and it is a guess. From the end of April the sun climbs past anything the grid has seen (its first day, 13 August, has the sun where 29 April does), so the grid should be built again at the end of May and once more after midsummer. Ship a rebuilt grid with `solar_shade.SHADE_MASK_VERSION` raised by one: that marks every record made with the old grid as being on another scale, and the plugin learns its scaling again from the archive.
+The first three rows come from sky the grid has seen. The June row is not: all of it comes from carrying the highest cell upward, mostly the south-east shade on the South array and the morning shade on the garage array. It is in keeping with the measured rows either side, and it is a guess. From the end of April the sun climbs past anything the grid has seen (its first day, 13 August, has the sun where 29 April does), so the grid should be built again at the end of May and once more after midsummer. Ship a rebuilt grid with `solar_shade.SHADE_MASK_VERSION` raised by one: that marks every record made with the old grid as being on another scale, and the plugin learns its scaling again from the archive.
 
 ## The tests
 
@@ -68,7 +74,7 @@ All of these used Open-Meteo's archive of day-ahead forecasts for the four array
 | | All | Aug | Sep | Oct | Nov | Dec |
 |---|---|---|---|---|---|---|
 | As the plugin ran | 2.32 | 4.26 | 3.97 | 2.13 | 0.80 | 0.46 |
-| With the grid | 2.01 | 4.13 | 3.44 | 1.63 | 0.64 | 0.44 |
+| With the grid | 2.01 | 4.12 | 3.44 | 1.63 | 0.64 | 0.44 |
 
 Better in every month, and on 80 of the 127 days. The share of the day's solar that had arrived by a given hour (GMT):
 
@@ -78,30 +84,30 @@ Better in every month, and on 80 of the 127 days. The share of the day's solar t
 | As the plugin ran | 19% | 43% | 25% | 40% | 17% | 36% |
 | With the grid | 15% | 38% | 21% | 35% | 15% | 33% |
 
-That matters to the tracking factor, which compares the solar so far with the forecast so far and scales the rest of the day. [The time-of-day note](solar-time-of-day.md) records that the shaded mornings made it read low and took about 2 kWh off "solar still to come" on autumn mornings. On the days the inverter was not holding the panels back, the mean factor at 10am GMT went from 0.75 to 0.87 in October and from 0.96 to 1.07 in November; at 9am in November from 0.74 to 0.92. December's mornings are too small to say much: 1.09 became 1.25 at 10am, on a few tenths of a kWh. The daytime manager's own decisions have not been replayed with the grid, and that replay is still owed before mid-February 2027.
+That matters to the tracking factor, which compares the solar so far with the forecast so far and scales the rest of the day. [The time-of-day note](solar-time-of-day.md) records that the shaded mornings made it read low and took about 2 kWh off "solar still to come" on autumn mornings. On the days the inverter was not holding the panels back, the mean factor at 10am GMT went from 0.75 to 0.87 in October and from 0.96 to 1.08 in November; at 9am in November from 0.74 to 0.92. December's mornings are too small to say much: 1.09 became 1.27 at 10am, on a few tenths of a kWh. The daytime manager's own decisions have not been replayed with the grid, and that replay is still owed before mid-February 2027.
 
 **2. The day's total, 129 days from 14 August to 20 December 2026.** Mean error of the day-ahead figure, kWh a day:
 
 | | All | Aug | Sep | Oct | Nov | Dec |
 |---|---|---|---|---|---|---|
 | As the plugin ran | 2.55 | 4.81 | 3.96 | 1.77 | 1.57 | 1.07 |
-| With the grid | 2.56 | 4.63 | 4.41 | 1.81 | 1.40 | 0.83 |
-| With the grid, sky above it called clear | 2.79 | 5.13 | 5.05 | 1.86 | 1.40 | 0.83 |
+| With the grid | 2.57 | 4.72 | 4.43 | 1.81 | 1.39 | 0.79 |
+| With the grid, sky above it called clear | 2.77 | 5.08 | 5.01 | 1.86 | 1.39 | 0.79 |
 
-Level overall. Better in November and December, where the shade is deepest: over those 50 days the error fell from 1.37 to 1.18 kWh and the grid was nearer on 32 of them. On the 22 of those days forecast at 6 kWh or more, which are the clear ones, the forecast had been 1.5 kWh too high on average and is now 1.1 too high. Some of those days, as forecast then, with the grid, and as made: 12 November 14.7, 13.1, 11.7; 16 November 13.7, 11.9, 11.0; 21 November 10.7, 9.5, 8.3; 2 December 7.6, 6.7, 5.8; 3 December 7.0, 6.1, 5.1.
+Level overall. Better in November and December, where the shade is deepest: over those 50 days the error fell from 1.37 to 1.15 kWh and the grid was nearer on 34 of them. On the 22 of those days forecast at 6 kWh or more, which are the clear ones, the forecast had been 1.5 kWh too high on average and is now 1.1 too high. Some of those days, as forecast then, with the grid, and as made: 12 November 14.7, 13.1, 11.7; 16 November 13.7, 11.9, 11.1; 21 November 10.7, 9.3, 8.3; 2 December 7.6, 6.5, 5.8; 3 December 7.0, 6.0, 5.1.
 
-Worse in September, by 0.45 kWh a day on days that made about 30. The cause is not the shade, which the hours test shows is real in September too. The forecast was already too low on September's sunniest days, by about 5 kWh on the sunniest third of them, and too high on its dullest, with or without the grid. A shade map lowers sunny days and leaves dull days alone, and the plugin's scaling then lifts both, so it widens a gap that was there. Scaling the models only on days the inverter was not holding back was tried as a cure and made things worse (September 4.29 to 5.10), so held-back days are not the cause either. The honest reading is that the day-ahead models and one scale for all weathers do not fit a sunny autumn day, and that is a separate piece of work.
+Worse in September, by 0.47 kWh a day on days that made about 29. The cause is not the shade, which the hours test shows is real in September too. The forecast was already too low on September's sunniest days, by about 5 kWh on the sunniest third of them, and too high on its dullest, with or without the grid. A shade map lowers sunny days and leaves dull days alone, and the plugin's scaling then lifts both, so it widens a gap that was there. Scaling the models only on days the inverter was not holding back was tried as a cure and made things worse (September 4.29 to 5.10), so held-back days are not the cause either. The honest reading is that the day-ahead models and one scale for all weathers do not fit a sunny autumn day, and that is a separate piece of work.
 
 **3. Has it measured the house, or the weather?** A grid built from the odd days of the year and scored on the even days, and the reverse:
 
 | | As the plugin ran | With the other half's grid |
 |---|---|---|
-| Even days, all | 2.38 | 2.53 |
-| Even days, November and December | 1.42 and 0.99 | 1.30 and 0.78 |
-| Odd days, all | 2.71 | 2.70 |
-| Odd days, November and December | 1.71 and 1.15 | 1.73 and 1.11 |
+| Even days, all | 2.38 | 2.50 |
+| Even days, November and December | 1.42 and 0.99 | 1.27 and 0.77 |
+| Odd days, all | 2.71 | 2.69 |
+| Odd days, November and December | 1.71 and 1.15 | 1.62 and 1.03 |
 
-A grid from half the days is thinner than the one that ships, so this is a harder test than the grid will meet. It says the winter gain in the day's total is real and smaller than table 2 suggests: clear on one half, level on the other.
+A grid from half the days is thinner than the one that ships, so this is a harder test than the grid will meet. It says the winter gain in the day's total is real on both halves and smaller than table 2 suggests, and that over the whole record the total is level at best.
 
 ## Keeping the two scales apart
 
@@ -111,13 +117,21 @@ A day's forecast made with the grid is smaller than the same day's made without.
 - only records on the scale in use set a model's scale or a bias band (`_on_this_scale`), and a cache on the other scale is not served;
 - on the first forecast after the grid arrives, no model has a record on the new scale, so the plugin fetches the last 60 days from the archive, shades them, and starts each scale from that. A day already graded keeps its place and its actual, and takes the archive's figures on the new scale. The same happens in reverse if the grid is switched off.
 
-The bias bands, which stand in when the blend cannot run, start again at 1.0 on the new scale and fill as days are graded. In winter they were at 1.0 anyway: a band needs days forecast at 10 kWh or more.
+The bias bands stand in when the blend cannot run, and the overall factor scales the days after tomorrow. Neither has a record on the new scale at first, and in winter they would wait weeks for one, because a day counts only if it was forecast at 10 kWh or more. Left at 1.0 they would hand on the shaded figure as if it needed no scaling, which reads low. So until three days on the new scale have been graded, they take the mean of the models' own scales, which the archive gives from the first fetch.
+
+Two things outside the forecast were measured on open-sky kWh and stay on it. The bank-first threshold (40 kWh, `SOLAR_OVERFLOW_BANK_FIRST_MAX_KWH`) asks whether today's raw forecast is big enough to fill the export limit, and the day's forecast kept in `daily_history.json` is the figure that was classified. The forecast now carries today's open-sky total beside the shaded one (`openSkyTodayKwh`), and both read that. In March the two differ by about a fifth.
+
+The evening figure for tomorrow, which is graded at midnight, is taken again if the one held was made on the other scale. Without that, the day after the grid arrived would be graded as an open-sky day and never count.
+
+A reply that lacks the direct beam or the diffuse light cannot be shaded, and is treated as a failed fetch. One sunny hour without them is a gap, as an hour with no figure at all is. Neither is passed on unshaded with the shaded mark on it.
+
+`intraday_pv_tracking.json`, the hourly record of forecast against actual, carries no mark. Its rows from before 5.153.0 was installed (21 December 2026) are on the open-sky scale, and the replay owed before mid-February should leave them out.
 
 The table of hourly factors under **Show Solar Time-of-Day Table** is learnt from the last 28 days of the hourly record, so for four weeks after the grid arrives it is learnt from a mixture. It is shown and not applied, so nothing acts on it.
 
 ## Switching it off, and other houses
 
-`solar_shade.APPLY_SHADE_MASK = False` puts the forecast back on the open-sky scale at the next restart, and the records made without the grid are used again.
+`solar_shade.APPLY_SHADE_MASK = False` puts the forecast back on the open-sky scale at the next restart, and the records made without the grid are used again. That is the way back. Installing an older version instead is not clean: the first fetch with the grid rewrites the model records on the new scale, and a version that does not know the mark would read them as open-sky. Anyone who does that should restore `openmeteo_model_records.json`, `openmeteo_accuracy_records.json`, `morning_baseline.json` and `openmeteo_day_ahead.json` from copies taken before the grid was first used.
 
 The grid in the bundle is my house's. If the arrays in the settings do not have the tilt and bearing it was measured at, the plugin says once that it is not using it and forecasts for an open sky, exactly as before 5.153.0. `tools/shade_mask.py` will build a grid for any Sigenergy inverter whose string powers SQL Logger has kept; it needs the arrays in `openmeteo_forecast.ARRAYS` and the string order at the top of the tool set to match, and the export limit on its command line.
 

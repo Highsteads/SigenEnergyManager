@@ -453,7 +453,7 @@ class ProfileMixin:
             # kept, so a whole one fetched earlier in the day stands.
             if _fc_date and self._forecast_is_whole(data):
                 _by_date = dict(self.store.get("forecast_kwh_by_date") or {})
-                _by_date[_fc_date] = float(data.get("todayKwh", 0.0) or 0.0)
+                _by_date[_fc_date] = open_sky_today_kwh(data)
                 for _old in sorted(_by_date)[:-3]:
                     del _by_date[_old]
                 self.store["forecast_kwh_by_date"] = _by_date

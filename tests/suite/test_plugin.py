@@ -5119,7 +5119,12 @@ class TestBankFirstMetrics(unittest.TestCase):
                 found.append(ast.dump(node.value))
         self.assertTrue(found, "raw_today_kwh is never populated on the snapshot")
         for dumped in found:
-            self.assertIn("'todayKwh'", dumped)
+            # 5.153.0: read through open_sky_today_kwh, which gives the raw
+            # figure with nothing in the sun's way (todayKwh itself where the
+            # forecast has no shade grid) and never the corrected one. Its own
+            # behaviour is pinned in test_solar_shade.test_reading_the_open_sky_day.
+            self.assertIn("'open_sky_today_kwh'", dumped)
+            self.assertIn("'latest_forecast_data'", dumped)
             self.assertNotIn("correctedTodayKwh", dumped)
 
 
