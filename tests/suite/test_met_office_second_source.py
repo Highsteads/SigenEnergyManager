@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "SigenEnergyManager.indigoPlugin", "Contents", "Server Plugin")))
 import storm_watch   # noqa: E402
+import test_away_profile   # noqa: E402,F401   its stand-in for indigo, if this file runs alone
 import plugin        # noqa: E402
 
 _RSS = b"""<?xml version="1.0" encoding="UTF-8"?>

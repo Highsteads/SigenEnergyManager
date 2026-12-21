@@ -124,7 +124,7 @@ class _Resp(io.BytesIO):
 def _storm(body):
     with mock.patch.object(sw.urllib.request, "urlopen",
                            lambda req, timeout=15: _Resp(body)):
-        return sw.check_storm_level(54.88, -1.82, "home")
+        return sw.check_storm_level(51.48, 0.0, "home")
 
 
 _FEED = (b'<feed xmlns="http://www.w3.org/2005/Atom" '

@@ -841,8 +841,11 @@ class FluxMixin:
             # last published day's prices; see _flux_planning_spans.
             bands = _flux_strategy.derive_bands(imp_spans, exp_spans, tz, now)
             if bands is None:
-                # 5.130.0: say which side is missing and from when.
-                bands_why = _flux_strategy.bands_problem(imp_spans, exp_spans, tz, now)
+                # 5.130.0: say which side is missing and from when. 5.153.2: an
+                # empty store after a restart is not Octopus publishing nothing.
+                bands_why = (_flux_strategy.bands_problem(imp_spans, exp_spans, tz, now)
+                             if self.store.get("flux_rates_at") else
+                             "no Flux prices have been read since the plugin started")
         except Exception as exc:                        # noqa: BLE001
             self.logger.debug(f"[Flux] band derivation failed: {exc!r}")
 
@@ -1700,6 +1703,43 @@ class FluxMixin:
             return FORWARD_PLAN_INTERVAL
         return FORWARD_PLAN_RETRY
 
+    def _forward_plan_restore(self):
+        """Put the last run's plan back on show after a restart (5.153.2).
+
+        No plan can be made until the prices are read, well over a minute into a
+        start, and the first pass wrote "No plan" over a good one only a few
+        minutes old (21-12-2026, 19:45:03). It is held as any older plan is:
+        marked, tried again every FORWARD_PLAN_RETRY seconds, and given up
+        FORWARD_PLAN_KEEP_S after it was MADE, not after the restart. The Battery
+        Manager states are not written here: they still carry it.
+        """
+        if self._forward_plan_unavailable():
+            return
+        try:
+            with open(os.path.join(self.data_dir, FORWARD_PLAN_FILE),
+                      encoding="utf-8") as fh:
+                held = json.load(fh)
+            if (held["version"] != 1 or held["available"] is not True
+                    or not isinstance(held["slots"], list) or not held["slots"]
+                    or not isinstance(held["summary"], dict)):
+                return
+            made = datetime.fromisoformat(held["madeAt"].replace("Z", "+00:00"))
+            age  = (datetime.now(timezone.utc) - made).total_seconds()
+            words = self._forward_plan_own_words(held)
+        except FileNotFoundError:
+            return
+        except Exception as exc:                        # noqa: BLE001
+            self.logger.debug(f"[Plan] the last plan could not be read back: {exc!r}")
+            return
+        if words is None or not 0 <= age <= FORWARD_PLAN_KEEP_S:
+            return
+        held["heldBecause"] = "the plugin has just restarted"
+        with _FORWARD_PLAN_PUBLISH_LOCK:
+            self._forward_plan_payload = held
+            self._forward_plan_at      = made.timestamp()
+            self._forward_plan_words   = words
+            self._forward_plan_write(held)
+
     def _forward_plan_refresh(self):
         """Work the plan out again and publish it. Self-locking; never commands."""
         why_not = self._forward_plan_unavailable()
@@ -1770,7 +1810,33 @@ class FluxMixin:
             self._publish_plan_states(payload)
 
     @staticmethod
-    def _forward_plan_aside(payload, words, owner):
+    def _forward_plan_aside_words(owner):
+        """(what goes before the headline, the sentence that goes second) while
+        `owner` has the inverter."""
+        return (f"Standing aside for now: {owner}. Then: ",
+                f"Right now the Flux controller is standing aside: {owner}. "
+                f"The plan is what it does once that ends.")
+
+    @classmethod
+    def _forward_plan_own_words(cls, payload):
+        """(headline, sentences) of a saved plan as the plan gave them, or None.
+
+        _forward_plan_aside undone, so the words for whatever had the inverter
+        before a restart do not stay on the plan once it has let go.
+        """
+        headline  = str(payload["headline"])
+        sentences = [str(s) for s in payload["sentences"]]
+        owner     = payload.get("standingAside") or ""
+        if owner:
+            before, aside = cls._forward_plan_aside_words(owner)
+            if not headline.startswith(before) or aside not in sentences:
+                return None
+            headline = headline[len(before):]
+            sentences.remove(aside)
+        return headline, sentences
+
+    @classmethod
+    def _forward_plan_aside(cls, payload, words, owner):
         """Put the plan's own words into `payload`, with who has the inverter now.
 
         `words` is (headline, sentences) as the plan gave them, before any
@@ -1783,10 +1849,9 @@ class FluxMixin:
             return
         headline, sentences = words[0], list(words[1])
         if owner:
-            aside = (f"Right now the Flux controller is standing aside: {owner}. "
-                     f"The plan is what it does once that ends.")
+            before, aside = cls._forward_plan_aside_words(owner)
             sentences = sentences[:1] + [aside] + sentences[1:]
-            headline  = f"Standing aside for now: {owner}. Then: {headline}"
+            headline  = before + headline
         payload["headline"]  = headline
         payload["sentences"] = sentences
 

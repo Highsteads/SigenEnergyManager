@@ -56,10 +56,12 @@
 # -------------------------------------------------------------------
 # It puts the day's solar in the right hours: energy forecast in the wrong hour
 # fell from 2.32 to 2.01 kWh a day over 127 days, better in every month. It
-# brings the clear winter day nearer (November and December: 1.37 to 1.15 kWh
-# mean error). It does not improve the day's total over the whole record (2.55
-# against 2.57), and September was worse (3.96 to 4.43), because the forecast was
-# already too low on sunny autumn days and a shade map lowers sunny days.
+# brings the clear winter day nearer (November and December: 1.37 to 1.23 kWh
+# mean error on days the grid was not built from). It does not improve the day's
+# total over the whole record (2.55 without it, 2.60 on days the grid was not
+# built from), and September was worse (3.96 to 4.43), because the scaling
+# follows the last 45 days, was still running low from August, and a shade map
+# lowers sunny days further.
 #
 # The sum
 # -------

@@ -270,7 +270,8 @@ class TestThePluginLogFileIsNeverFatal(unittest.TestCase):
 # ================================================================
 
 STARTUP_STEPS = ("_init_modules", "_init_timeseries_db", "_refresh_forecast",
-                 "_rehydrate_vpp_state", "_write_site_config", "_log_bank_first_setting",
+                 "_rehydrate_vpp_state", "_forward_plan_restore",
+                 "_write_site_config", "_log_bank_first_setting",
                  "_log_tariff_override_setting", "_log_saving_session_auto_join_setting",
                  "_check_for_update", "_ensure_pause_variable")
 
@@ -279,6 +280,7 @@ STARTUP_NAMES = {"_init_modules": "module set-up",
                  "_init_timeseries_db": "half-hourly database",
                  "_refresh_forecast": "first solar forecast",
                  "_rehydrate_vpp_state": "Axle window resume",
+                 "_forward_plan_restore": "last plan ahead",
                  "_write_site_config": "site_config.json",
                  "_log_bank_first_setting": "bank-first setting check",
                  "_log_tariff_override_setting": "tariff override check",

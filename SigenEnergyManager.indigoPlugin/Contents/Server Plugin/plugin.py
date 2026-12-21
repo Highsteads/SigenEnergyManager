@@ -145,9 +145,10 @@
 #              Claude Opus 5.5 (5.152.5 - a failed first Octopus read is retried within minutes)
 #              Claude Fable 5.2 (5.153.0 - the solar forecast knows what shades each array);
 #              Claude Fable 5.2 (5.153.1 - a restart inside the peak keeps the stopped-sale
-#              rule, and the plan ahead is ready within half a minute)
+#              rule, and the plan ahead is tried again after 30 seconds);
+#              Claude Opus 5.6 (5.153.2 - the last plan ahead stays on show through a restart)
 # Date:        21-12-2026 UK
-# Version:     5.153.1
+# Version:     5.153.2
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of
@@ -3557,6 +3558,11 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
         # this makes the time-based resume/cleanup decision now modbus is up.
         with step(self, "Axle window resume"):
             self._rehydrate_vpp_state()
+
+        # Before the web page starts, so it never says there is no plan while a
+        # good one, minutes old, is on disk (5.153.2).
+        with step(self, "last plan ahead"):
+            self._forward_plan_restore()
 
         # Review 06-12-2026: the devices are no longer seeded here. Indigo calls
         # deviceStartComm for every enabled device once startup() returns, on a

@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "SigenEnergyManager.indigoPlugin", "Contents", "Server Plugin")))
+import test_away_profile   # noqa: E402,F401   its stand-in for indigo, if this file runs alone
 import plugin   # noqa: E402
 
 

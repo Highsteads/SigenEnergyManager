@@ -94,7 +94,7 @@ That matters to the tracking factor, which compares the solar so far with the fo
 | With the grid | 2.57 | 4.72 | 4.43 | 1.81 | 1.39 | 0.79 |
 | With the grid, sky above it called clear | 2.77 | 5.08 | 5.01 | 1.86 | 1.39 | 0.79 |
 
-Level overall. Better in November and December, where the shade is deepest: over those 50 days the error fell from 1.37 to 1.15 kWh and the grid was nearer on 34 of them. On the 22 of those days forecast at 6 kWh or more, which are the clear ones, the forecast had been 1.5 kWh too high on average and is now 1.1 too high. Some of those days, as forecast then, with the grid, and as made: 12 November 14.7, 13.1, 11.7; 16 November 13.7, 11.9, 11.1; 21 November 10.7, 9.3, 8.3; 2 December 7.6, 6.5, 5.8; 3 December 7.0, 6.0, 5.1.
+Level overall. Better in November and December, where the shade is deepest: over those 50 days the error fell from 1.37 to 1.15 kWh and the grid was nearer on 34 of them. They are days the grid was built from, which flatters it: on days it was not built from (test 3) the fall is from 1.37 to 1.23. On the 22 of those days forecast at 6 kWh or more, which are the clear ones, the forecast had been 1.5 kWh too high on average and is now 1.1 too high. Some of those days, as forecast then, with the grid, and as made: 12 November 14.7, 13.1, 11.7; 16 November 13.7, 11.9, 11.1; 21 November 10.7, 9.3, 8.3; 2 December 7.6, 6.5, 5.8; 3 December 7.0, 6.0, 5.1.
 
 Worse in September, by 0.47 kWh a day on days that made about 29. The cause is not the shade, which the hours test shows is real in September too. It is the scaling, and the figure first given here for it was wrong: see "Bright days and dull days" below.
 
@@ -149,21 +149,23 @@ Over all 129 days, with the grid and one scale for each model, as the plugin run
 | 5 to 17 kWh | 42 | 1.1 kWh high | 1.73 |
 | under 5 kWh | 27 | level | 0.63 |
 
-So the real lean on a bright day is about 1.6 kWh in 30, not 5. Before any scaling the mean of the three models is level on those days. Each model's one scale is a ratio of sums over its last 45 days of every kind, the duller days pull it under 1, and it is then applied to the bright days as well.
+So the real lean on a bright day is about 1.6 kWh in 30, not 5. Before any scaling the mean of the three models is level on those days, so it is the scaling that pulls them down, and it does so because it runs behind the season. Each model's scale is worked out from its last 45 days. The scale that would have been right rose through the autumn, from 0.95 in August to 1.02 in September and 1.05 in October, and the one in force was 0.92, 0.95 and 1.01: in September it was still being set by August.
+
+This note first blamed the duller days in the window for that (5.153.1), and they are not the cause. The duller and the brighter half of a window ask for nearly the same scale, and which of them asks for more changes from month to month (0.97 and 0.89 in August, 0.94 and 0.95 in September, 0.99 and 1.02 in October).
 
 Ways of scaling that were tried against this, each run as the plugin runs, on earlier days only. One scale on 45 days, as now, gives an average error of 2.57 kWh a day.
 
 | Tried | Average error | Why it was not adopted |
 |---|---|---|
 | A scale for each model's duller days and one for its brighter days | 2.51 | The whole gain was the 18 August days. Over the other 111 the change was nil. In a falling season no day reached the brighter scale, so that half was never tested, and which half reads higher swaps between August and November. |
-| One scale on the last 30 days | 2.48 | The best case of those tried, spread over September and October. Left alone: about ten ways were tried on one autumn, and a gain this size is what the best of ten gives by chance. |
+| One scale on the last 30 days | 2.48 | No worse in any month but August. With a grid built from the other half of the days, 2.51 against 2.60 (95% range 0.20 better to level). Left alone: about ten ways were tried on one autumn, and the best of ten will look good by chance. |
 | One scale on 60 or 90 days | 2.61, 2.68 | Worse. |
 | A scale for direct beam and another for diffuse light | 2.65 | Worse, and the two scales swap from month to month and from model to model. |
 | The same, pulled toward the single scale | 2.60 to 2.62 | Worse. |
 | An offset and a slope | 2.71 | Worse. |
 | The median of the daily ratios | 2.59 | No better. |
 | Scaling only on days the inverter was not holding back | September 4.29 to 5.10 | Worse. Held-back days are not the cause. |
-| No scaling at all, the plain mean of the three models | 2.38 | Better on this record, but the grid was fitted to the same days, which flatters it. |
+| No scaling at all, the plain mean of the three models | 2.38 | The best on this record, and not because the grid was fitted to the same days: with a grid built from the other half it is 2.43 against 2.60. Left alone because the gain could still be nothing (95% range 0.48 better to 0.10 worse), and because it is worse in November (1.51 against 1.44) and December (1.06 against 0.91), when it reads 1.1 and 0.7 kWh too high. |
 
 Nothing here is good enough to change how a live forecast is scaled on the strength of one autumn. The thing to look at again, once February to April are on record, is the shorter window and whether the models still need scaling at all with the grid in. `tools/shade_mask.py backtest` now prints the lean by what the forecast said, so the days cannot be picked by outcome again.
 
