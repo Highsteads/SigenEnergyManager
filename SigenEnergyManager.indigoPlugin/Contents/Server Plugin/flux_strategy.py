@@ -18,7 +18,16 @@
 #              2.18: Claude Opus 5.5, 03-11-2026 (the peak sale keeps a margin for the night)
 #              2.20: Claude Opus 5.5, 29-11-2026 (the household's weekly routine)
 #              2.21: Claude Opus 5.5, 04-12-2026 (a stopped peak sale restarts at 1 kWh)
-# Version:     2.21
+#              2.22: Claude Opus 5.6, 22-12-2026 (a sentence is not logged in and out)
+# Version:     2.22
+#
+# v2.22 (SigenEnergyManager 5.154.1, CliveS 22-12-2026): the charging line was logged 17
+# times in seven minutes from 02:59, 11 times on 3-Dec and 9 on 4-Dec and 11-Dec. The note
+# carries "About 0.5 kWh of it cannot be bought in the time left" once the shortfall reaches
+# MIN_TRADE_KWH. The battery reports its charge in steps of 0.1%, 0.035 kWh here, so a
+# shortfall growing more slowly than that crosses the threshold and back many times. Each
+# crossing changed the wording, and the guard compared a note only with the one before it.
+# note_to_log() remembers every note logged while the inverter is asked for the same thing.
 #
 # v2.21 (SigenEnergyManager 5.150.6, CliveS 04-12-2026): "fix the flip-flopping at the
 # 0.5 kWh threshold". The planner kept no record of its last decision, so a sale that
@@ -2312,6 +2321,14 @@ def describe(decision):
 _NUMBER_RE = re.compile(r"\d+(?:[.,]\d+)*")
 
 
+def note_spell(decision):
+    """What the inverter is being asked to do, without a single figure: the mode, and
+    whether it is charging or discharging. While this stays the same the notes belong to
+    one spell; when it changes, something has really happened. See note_to_log()."""
+    return (decision.mode, decision.ems_mode,
+            decision.charge_limit_w > 0, decision.discharge_limit_w > 0)
+
+
 def note_control_key(decision):
     """The part of the control state a PLAN NOTE is allowed to be keyed on.
 
@@ -2338,9 +2355,7 @@ def note_control_key(decision):
     # keying on it wrote the same sentence 16 times between 16:00 and 18:00 on
     # 1-Oct-2026. CliveS: "I dont need to see these logs every minute or two". The
     # charge TARGET stays: it is the overnight plan and moves a few times a night.
-    return (decision.mode, decision.ems_mode,
-            decision.charge_limit_w > 0, decision.discharge_limit_w > 0,
-            round(decision.charge_cutoff_pct))
+    return note_spell(decision) + (round(decision.charge_cutoff_pct),)
 
 
 def note_key(decision):
@@ -2359,11 +2374,50 @@ def note_key(decision):
     different things -- MODE_SUPPLY_HOUSE explains itself either as "selling
     does not cover what it cost to store" or as "there is nothing spare above
     what the house needs", with identical registers -- so a key that ignored
-    the wording would swallow a genuinely different explanation. A change of
-    WORDING is always news; a change of only the digits is not.
+    the wording would swallow a genuinely different explanation. A NEW wording
+    is always news; a change of only the digits is not. A wording that comes
+    back is for note_to_log() to judge.
 
     It uses note_control_key(), NOT control_key(): see there for why the
     register-level identity is the wrong granularity for a sentence.
     """
     masked = _NUMBER_RE.sub("#", decision.reason)
     return f"{note_control_key(decision)}|{masked}"
+
+
+# How long the wording of the last [Flux] note in the log may be out of date (v2.22). Its
+# figures may be older. Tried on every note logged from 17-Sep to 22-Dec-2026: about 1,030
+# lines at 5 minutes, 980 at 15, and hardly any fewer after that.
+NOTE_STALE_S = 900.0
+
+
+@dataclass(frozen=True)
+class NotesSaid:
+    """What note_to_log() needs to be handed back on the next tick (v2.22)."""
+    spell:  tuple       # note_spell() of the notes below
+    logged: frozenset   # note_key() of every note logged in this spell
+    last:   str         # the one logged last
+    seen:   float       # when that one was last true, in seconds
+
+
+def note_to_log(decision, before, now):
+    """(log this note?, the NotesSaid to hand back next time). `before` is what the last
+    call returned, None before the first; `now` is a time in seconds.
+
+    A note is logged the first time it is true. One already logged is logged again only
+    when the last one logged has not been true for NOTE_STALE_S. Comparing a note only with
+    the one before it wrote a line at every change when two took turns; never logging an
+    earlier one again would leave the wrong one standing as the last line.
+
+    A change in what the inverter is asked to do starts afresh, so a sale that stops,
+    starts and stops again says so each time, however close together.
+    """
+    key, spell = note_key(decision), note_spell(decision)
+    if not before or before.spell != spell:
+        return True, NotesSaid(spell, frozenset((key,)), key, now)
+    if key == before.last:
+        return False, replace(before, seen=now)
+    seen = min(before.seen, now)          # a clock put back starts the wait again
+    if key in before.logged and now - seen < NOTE_STALE_S:
+        return False, replace(before, seen=seen)
+    return True, NotesSaid(spell, before.logged | {key}, key, now)

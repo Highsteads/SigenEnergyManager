@@ -21,6 +21,18 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.154.1 - 22 December 2026
+
+`flux_strategy.note_to_log(decision, before, now)` (2.22) now chooses which plan notes `_flux_log_decision` logs. It used to compare `note_key()` with the last key only, so when two notes took turns a line went out at every change. The charging note went out 17 times from 02:59:01 to 03:06:03 on 22-Dec, 11 times on 3-Dec and 9 on 4-Dec and 11-Dec, and the peak window's two or three reasons for not selling took turns about every nine minutes on 14 of the first 21 evenings of December. In the charging note it was the `late_kwh` sentence, which is there from `MIN_TRADE_KWH` up: the battery is read in steps of 0.1% (0.035 kWh), so a shortfall that grows more slowly than that crosses the threshold and back many times.
+
+A spell is `note_spell()`: mode, ems_mode, charging or not, discharging or not. A key is logged the first time it is true in a spell. One already logged is logged again only when the last one logged has not been true for `NOTE_STALE_S` (900 s), so the wording of the last line is never out of date for longer than that while a window is open and the planner is running (its figures may be). A new spell starts afresh, so a sale that stops and starts says so each time. The resting state outside the windows logs nothing and forgets what was logged, so the next plan always speaks. The store holds a frozen `NotesSaid` in `flux_notes_said`, in place of `flux_note_logged`. `note_control_key()` is `note_spell()` plus the target and has the same value as before. No decision, lease or register write is touched.
+
+Two rules that were tried and are not the same thing: never logging an earlier note again left the last line wrong for up to 87 minutes on the real record, and making the note that comes back stand for the whole quarter of an hour lets two of three notes take turns for hours while the log shows the third.
+
+Replayed on every note in the log since 17-Sep, where the old rule gives the December log back line for line: 142 lines against 260 from 1 to 22 December, and 3 against 19 on the night of the 22nd.
+
+Tests: `test_flux_strategy.TestANoteIsNotLoggedInAndOut` (new), with the fault made by the planner itself for a battery that takes a little less than it is offered; `TestNoteKeyDedupesOnPlanNotProse` now replays the guard through `note_to_log()`; `test_plugin.test_two_flux_notes_that_take_turns_are_logged_once_each` for the wiring, the real clock and the resting state.
+
 ## v5.154.0 - 22 December 2026
 
 Display figures only. No decision, plan, command, device state or saved total reads any of them, and the period and past totals are as they were.

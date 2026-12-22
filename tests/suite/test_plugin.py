@@ -7815,6 +7815,59 @@ class TestPollAxleAccount(unittest.TestCase):
             p._flux_log_decision(rest)
             self.assertEqual(lg.call_count, 1)
 
+    def test_two_flux_notes_that_take_turns_are_logged_once_each(self):
+        """5.154.1: 17 lines in seven minutes on 22-Dec-2026, from one clause coming and
+        going. The rule itself is flux_strategy.note_to_log(); this is that it is used, and
+        that what it returns is kept for the next tick."""
+        fs = plugin._flux_strategy
+        def charge(tail):
+            return fs.FluxDecision(mode=fs.MODE_CHARGE, owns=True, ems_mode=3,
+                                   decision_at=datetime.now(timezone.utc),
+                                   charge_limit_w=9000, discharge_limit_w=0,
+                                   charge_cutoff_pct=100.0, discharge_cutoff_pct=20.0,
+                                   reason="buying about 19.6 kWh" + tail)
+        p = self._plugin()
+        with patch.object(plugin, "log") as lg:
+            for _ in range(8):
+                p._flux_log_decision(charge(""))
+                p._flux_log_decision(charge(". About 0.5 kWh of it cannot be bought"))
+            self.assertEqual(lg.call_count, 2)
+            sale = fs.FluxDecision(mode=fs.MODE_EXPORT, owns=True, ems_mode=5,
+                                   decision_at=datetime.now(timezone.utc),
+                                   charge_limit_w=0, discharge_limit_w=9000,
+                                   charge_cutoff_pct=100.0, discharge_cutoff_pct=20.0,
+                                   reason="selling")
+            p._flux_log_decision(sale)
+            p._flux_log_decision(charge(""))
+            self.assertEqual(lg.call_count, 4, "a change in what the inverter does always speaks")
+            p._flux_log_decision(charge(". About 0.5 kWh of it cannot be bought"))
+            p._flux_log_decision(charge(""))
+            self.assertEqual(lg.call_count, 5)
+            with patch.object(plugin.time, "time", return_value=time.time() + fs.NOTE_STALE_S + 60):
+                p._flux_log_decision(charge(""))
+            self.assertEqual(lg.call_count, 6, "back for good, by the real clock, it is logged again")
+            rest = fs.FluxDecision(mode=fs.MODE_SOLAR, owns=False,
+                                   decision_at=datetime.now(timezone.utc),
+                                   reason=fs.OUTSIDE_WINDOWS_REASON)
+            p._flux_log_decision(rest)
+            p._flux_log_decision(charge(""))
+            self.assertEqual(lg.call_count, 7, "the next night's plan is news, though the words are the same")
+
+    def test_the_resting_state_forgets_what_was_logged_before_it(self):
+        """One of the peak window's notes asks the same of the inverter as the resting state,
+        nothing, so it is the resting state that parts one evening's from the next's."""
+        fs = plugin._flux_strategy
+        def solar(reason):
+            return fs.FluxDecision(mode=fs.MODE_SOLAR, owns=False,
+                                   decision_at=datetime.now(timezone.utc), reason=reason)
+        rest, banks = solar(fs.OUTSIDE_WINDOWS_REASON), solar("peak window, but the roof is still generating")
+        self.assertEqual(fs.note_spell(rest), fs.note_spell(banks), "or this test shows nothing")
+        p = self._plugin()
+        with patch.object(plugin, "log") as lg:
+            for d in (rest, banks, banks, rest, banks):
+                p._flux_log_decision(d)
+        self.assertEqual(lg.call_count, 2)
+
     def test_the_decision_audit_is_logged_only_with_debug_on(self):
         """5.147.4: the audit was eleven Event Log lines at every change of
         action; the one-line reason stays."""

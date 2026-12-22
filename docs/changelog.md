@@ -7,6 +7,10 @@ nav_order: 9
 
 The newest version is at the top. A fuller, technical record of the recent versions is in the [developer changelog](plugin-changelog.md).
 
+## 5.154.1 - 22 December 2026
+
+The Event Log no longer repeats itself while the battery is charging or during the evening peak. The plugin logs what it is doing when that changes, and it compared each line only with the one before. On 22 December the amount it could not buy before 4:58am sat right on the half kilowatt-hour at which the log mentions it, so that sentence came and went and the line was written 17 times in seven minutes. Between 4pm and 7pm two reasons for not selling took turns in the same way, about every nine minutes. The plugin now remembers what it has already logged for as long as the battery is doing the same thing, and logs an earlier line again only when the last one in the log has been out of date for a quarter of an hour. A new line, and every start and stop of a sale, is still logged at once. From 1 December to the morning of the 22nd there would have been 142 of these lines where there were 260. When the battery charges and sells has not changed.
+
 ## 5.154.0 - 22 December 2026
 
 Two figures on the web page that misled in winter. What today has saved now counts what the battery holds that it did not hold at midnight, valued at the cheap rate. Until now a night charge read as money lost until the house had used it: on 18 December it said I was £4 behind at 5am, on a day that ended more than £3.50 ahead. Yesterday is worked the same way, the week, month and year totals do not move, and if the level at midnight is not known the figure is left blank. The battery at sunrise is now read from the plan ahead, so the 2am charge is in it. It used to say the battery would be all but empty on evenings when it was about to be filled. For an hour or two each morning, before Octopus sends tomorrow's prices, it says it is not known yet. Nothing about when the battery charges or sells has changed.

@@ -1079,14 +1079,12 @@ class TestNoteKeyDedupesOnPlanNotProse(unittest.TestCase):
             reason=self.PEAK.format(kwh, floor))
 
     def _lines(self, decisions):
-        """Replay the guard exactly as _flux_log_decision runs it."""
-        logged, last = [], None
-        for d in decisions:
-            key = fs.note_key(d)
-            if key == last:
-                continue
-            last = key
-            logged.append(fs.describe(d))
+        """Replay the guard exactly as _flux_log_decision runs it, a tick every 20 s."""
+        logged, said = [], None
+        for n, d in enumerate(decisions):
+            speak, said = fs.note_to_log(d, said, 1000.0 + 20.0 * n)
+            if speak:
+                logged.append(fs.describe(d))
         return logged
 
     def test_the_overnight_window_is_one_line_per_target_not_per_tick(self):
@@ -1226,6 +1224,140 @@ class TestNoteKeyDedupesOnPlanNotProse(unittest.TestCase):
         called = {n.func.attr for n in ast.walk(tree)
                   if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)}
         self.assertNotIn("control_key", called)
+
+
+class TestANoteIsNotLoggedInAndOut(unittest.TestCase):
+    """v5.154.1. The guard compared a note with the one before it, so two notes that took
+    turns wrote a line at every change: 17 from 02:59 to 03:06 on 22-Dec-2026, 11 on 3-Dec,
+    and 9 on 4-Dec and 11-Dec. The words that came and went were "About 0.5 kWh of
+    it cannot be bought in the time left before 04:58", on a shortfall at MIN_TRADE_KWH."""
+
+    LATE = "cannot be bought in the time left"
+
+    @staticmethod
+    def _old_rule(ticks):
+        """How every version before this one chose: not the same as the one before it."""
+        logged, last = [], None
+        for at, d in ticks:
+            key = fs.note_key(d)
+            if key != last:
+                logged.append((at, fs.describe(d)))
+            last = key
+        return logged
+
+    @staticmethod
+    def _said(ticks):
+        logged, said = [], None
+        for at, d in ticks:
+            speak, said = fs.note_to_log(d, said, at)
+            if speak:
+                logged.append((at, fs.describe(d)))
+        return logged
+
+    def _charge_from(self, hhmm, soc, takes_w):
+        """The planner's own decisions, tick by tick to the end of the window, for a battery
+        that takes a little less than the 10 kW it is offered. The battery's charge is read
+        to 0.1%, as the inverter gives it. That step is what sends the shortfall to and fro."""
+        day = (2026, 12, 22)
+        d = datetime(*day, tzinfo=LONDON).date()
+        site = _site(import_limit_w=16000, reserve_pct=15.0)
+        now, end = (fs._wall(LONDON, d, fs.time(*t)) for t in (hhmm, (4, 58)))
+        kwh, ticks = site.capacity_kwh * soc / 100.0, []
+        while now < end:
+            inputs = _inputs(hhmm, soc_pct=round(100.0 * kwh / site.capacity_kwh, 1), day=day,
+                             site=site, pv=_pv(d, 6.0, 9, 15), house=_profile(25.5))
+            decision = fs.plan(fs.replace(inputs, now=now))
+            ticks.append((now.timestamp(), decision))
+            if decision.mode == fs.MODE_CHARGE:
+                kwh += min(decision.charge_limit_w, takes_w) / 1000.0 * 20.0 / 3600.0 * 0.97
+            now += timedelta(seconds=20)
+        return ticks
+
+    def test_a_night_whose_shortfall_sits_on_the_threshold(self):
+        """The fault, made by the planner itself and not by a sentence typed in here."""
+        ticks = self._charge_from((4, 0), 72.8, 9400)
+        self.assertGreater(len(self._old_rule(ticks)), 5, "the fault this test is for is not in the fixture")
+        lines = self._said(ticks)
+        self.assertEqual([self.LATE in line for _at, line in lines], [False, True],
+                         "the plan, then the shortfall, once each")
+
+    @staticmethod
+    def _note(reason, mode=None, ems=3, charge=9000, discharge=0, target=100.0):
+        return fs.FluxDecision(mode=mode or fs.MODE_CHARGE, owns=True, ems_mode=ems,
+                               charge_limit_w=charge, discharge_limit_w=discharge,
+                               charge_cutoff_pct=target, discharge_cutoff_pct=20.0, reason=reason)
+
+    def test_a_sale_that_stops_and_starts_again_says_so_each_time(self):
+        """The inverter is told something different each time, so each one is an event."""
+        sale = self._note("peak window - about 4.0 kWh is spare", fs.MODE_EXPORT, 5, 0, 10000)
+        stop = self._note("peak window, but there is nothing spare", fs.MODE_SUPPLY_HOUSE, 2, 0, 10000)
+        self.assertEqual(len(self._said([(0, sale), (20, stop), (40, sale), (60, stop)])), 4)
+
+    def _pair(self):
+        return self._note("buying 5 kWh"), self._note("buying 5 kWh, and some of it is late")
+
+    def _times(self, ticks):
+        return [at for at, _line in self._said(ticks)]
+
+    def test_an_earlier_note_that_is_back_for_good_is_logged_after_a_quarter_of_an_hour(self):
+        """Or the wrong one would stand as the last line for the rest of the window."""
+        a, b = self._pair()
+        ticks = [(0, a), (20, b)] + [(at, a) for at in range(40, 3600, 20)]
+        self.assertEqual(self._times(ticks), [0, 20, 920], "15 minutes after b was last true")
+
+    def test_the_wait_starts_again_each_time_the_last_one_is_true(self):
+        """Two notes that take turns, 14 minutes each, for three hours."""
+        a, b = self._pair()
+        ticks = [(at, a if (at // 840) % 2 == 0 else b) for at in range(0, 10800, 20)]
+        self.assertGreater(len(self._old_rule(ticks)), 10)
+        self.assertEqual(self._times(ticks), [0, 840])
+
+    def test_three_notes_that_take_turns_are_logged_once_each(self):
+        """The 22-Dec night had three. Remembering only the last two would let them all by."""
+        notes = [self._note(f"for reason {w}") for w in ("one", "two", "three")]
+        ticks = [(20 * n, notes[n % 3]) for n in range(540)]
+        self.assertEqual(self._times(ticks), [0, 20, 40])
+
+    def test_the_last_line_is_never_out_of_date_for_longer_than_the_limit(self):
+        """Two of three take turns and the one logged last never comes back. A wait that ran
+        from when the note now true began would start again at each turn, and never end."""
+        a, b, c = (self._note(f"for reason {w}") for w in ("one", "two", "three"))
+        ticks = [(0, a), (20, b), (40, c)] + [(at, a if (at // 300) % 2 == 0 else b) for at in range(60, 10800, 20)]
+        self.assertEqual(self._times(ticks), [0, 20, 40, 940])
+
+    def test_what_was_logged_before_is_still_known_after_one_is_logged_again(self):
+        a, b = self._pair()
+        ticks = [(0, a), (20, b)] + [(at, a) for at in range(40, 1000, 20)] + [(1000, b), (1020, a), (1040, b)]
+        self.assertEqual(self._times(ticks), [0, 20, 920])
+
+    def test_a_target_that_comes_and_goes_is_logged_once_each(self):
+        """The target is in the note, so a new one speaks; two that take turns do not."""
+        a, b = self._note("to 99%", target=99.0), self._note("to 100%", target=100.0)
+        self.assertEqual(self._times([(0, a), (20, b), (40, a), (60, b), (80, a)]), [0, 20])
+
+    def test_a_deferral_that_comes_back_is_logged_each_time(self):
+        """No decision and the resting state ask the same of the inverter. The mode parts them."""
+        wait = self._note("no prices yet", fs.MODE_DEFER, None, 0, 0)
+        rest = self._note("outside the windows", fs.MODE_SOLAR, None, 0, 0)
+        self.assertEqual(self._times([(0, wait), (20, rest), (40, wait), (60, rest)]), [0, 20, 40, 60])
+
+    def test_any_change_in_what_the_inverter_is_asked_to_do_starts_afresh(self):
+        """Each of the four parts of a spell by itself, in the same words."""
+        was = dict(mode=fs.MODE_CHARGE, ems=3, charge=9000, discharge=0)
+        for part, other in (("mode", fs.MODE_HOLD), ("ems", 2), ("charge", 0), ("discharge", 9000)):
+            x, y = self._note("same words", **was), self._note("same words", **{**was, part: other})
+            with self.subTest(part):
+                self.assertEqual(self._times([(0, x), (20, y), (40, x), (60, y)]), [0, 20, 40, 60])
+
+    def test_the_first_note_is_logged_however_nothing_yet_is_stored(self):
+        """An error here would stop the pass that sets the inverter, not only the line."""
+        for nothing in (None, "", {}):
+            self.assertTrue(fs.note_to_log(self._note("first"), nothing, 0.0)[0])
+
+    def test_a_clock_put_back_does_not_leave_it_waiting(self):
+        a, b = self._pair()
+        ticks = [(9000, a), (9020, b), (100, a), (980, a), (1000, a)]
+        self.assertEqual(self._times(ticks), [9000, 9020, 1000])
 
 
 # ================================================================

@@ -293,7 +293,7 @@ def _mk_plugin(prefs=None, soc=50.0, executor=None, data_dir=None):
         "storm_level": "none", "flux_manual_preempt": "",
         "flux_preempted_at": 0.0, "flux_clear_ticks": 99,
         "flux_applied_key": None, "flux_last_step": 0.0,
-        "flux_last_result": "", "flux_status": "", "flux_note_logged": "",
+        "flux_last_result": "", "flux_status": "", "flux_notes_said": None,
         "flux_pending_since": 0.0, "flux_pending_logged": 0.0,
         "flux_commitment_signature": None,
         "consumption_profile": [0.5] * 48,

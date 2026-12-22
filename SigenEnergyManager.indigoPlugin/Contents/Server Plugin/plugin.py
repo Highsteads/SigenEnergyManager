@@ -148,9 +148,10 @@
 #              rule, and the plan ahead is tried again after 30 seconds);
 #              Claude Opus 5.6 (5.153.2 - the last plan ahead stays on show through a restart);
 #              Claude Opus 5.6 (5.154.0 - today's saving counts the battery, and the figure
-#              at sunrise comes from the plan ahead)
+#              at sunrise comes from the plan ahead);
+#              Claude Opus 5.6 (5.154.1 - a log line is not written in and out)
 # Date:        22-12-2026 UK
-# Version:     5.154.0
+# Version:     5.154.1
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of
@@ -3373,7 +3374,7 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
         self.store["flux_clear_ticks"]   = 0
         self.store["flux_pending_since"] = 0.0
         self.store["flux_status"]        = "off"
-        self.store["flux_note_logged"]   = ""
+        self.store["flux_notes_said"]    = None   # a flux_strategy.NotesSaid once it has logged
 
         # Ledger-freshness bookkeeping. last_ledger_check starts at 0.0 so the
         # first tick after a restart checks immediately rather than waiting out

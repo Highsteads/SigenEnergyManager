@@ -1615,25 +1615,25 @@ class FluxMixin:
         return time.time() - first < FLUX_STARTUP_QUIET_S
 
     def _flux_log_decision(self, decision):
-        """One line when the plan changes, and never the same line twice.
+        """One line when the plan changes, and not the same few lines over and over.
 
-        The key comes from flux_strategy.note_key(), NOT from the message: the
-        reason text carries a figure that moves every tick, so keying on the
-        prose meant the guard never fired. See note_key() for the detail.
+        flux_strategy.note_to_log() decides, by what the inverter is asked to do and by
+        the text with its figures masked. The figures move every tick, and one sitting on
+        a threshold puts a whole sentence in and out. See note_key() and note_to_log().
         """
         # Not stored as logged, so it speaks if it outlasts the start-up wait.
         if self._flux_waiting_for_first_prices(decision):
             return
-        key = _flux_strategy.note_key(decision)
-        if self.store.get("flux_note_logged") == key:
-            return
-        self.store["flux_note_logged"] = key
         # The resting state is not news: it was logged after every window and
-        # every start, and CliveS asked for it to go (25-Nov-2026). The key is
-        # still stored, so the next real plan logs as a change.
+        # every start, and CliveS asked for it to go (25-Nov-2026). It forgets
+        # what was logged before it, so the next real plan always logs.
         if decision.reason == _flux_strategy.OUTSIDE_WINDOWS_REASON:
+            self.store["flux_notes_said"] = None
             return
-        log(f"[Flux] {_flux_strategy.describe(decision)}")
+        speak, self.store["flux_notes_said"] = _flux_strategy.note_to_log(
+            decision, self.store.get("flux_notes_said"), time.time())
+        if speak:
+            log(f"[Flux] {_flux_strategy.describe(decision)}")
 
     # ------------------------------------------------------------------
     # 5.152.0 - the plan ahead (forward_plan.py)
