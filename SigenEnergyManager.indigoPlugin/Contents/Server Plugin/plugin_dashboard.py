@@ -730,11 +730,12 @@ class DashboardMixin:
 
         Used by the dashboard's /api/history endpoint to plot SOC and energy
         flows over time.  Returns a JSON-serialisable dict:
-            {"hours": N, "slots": [{"t","soc_start","soc_end","pv_kwh",
+            {"hours": N, "slots": [{"start","t","soc_start","soc_end","pv_kwh",
                                     "import_kwh","export_kwh","home_kwh",
                                     "charge_kwh","discharge_kwh","action"}, ...]}
         charge_kwh and discharge_kwh are the battery's own figures, None for a
-        half hour that did not record them.
+        half hour that did not record them. "t" is when a record ended and "start"
+        when it began: a record around a restart or midnight is not 30 minutes.
         """
         db_path = os.path.join(self.data_dir, "energy_timeseries.db")
         if not os.path.exists(db_path):
@@ -759,6 +760,7 @@ class DashboardMixin:
             )
             for row in cur.fetchall():
                 slots.append({
+                    "start":      row[0],
                     "t":          row[1],
                     "soc_start":  row[2],
                     "soc_end":    row[3],

@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import _tmpdirs                              # noqa: E402
 import test_dashboard_figures as DF          # noqa: E402  (stubs indigo, imports plugin)
 import _plugin_source                        # noqa: E402
 import sigenergy_modbus                      # noqa: E402
@@ -140,6 +141,20 @@ class TestTheDaysSolarPeak(unittest.TestCase):
         self.assertEqual(self._feed(p, [900]), 0)
         self.assertIn("self._forget_last_solar_reading()",
                       _plugin_source.method_source("_check_midnight_impl"))
+
+
+class TestHistorySaysWhenEachRecordStarted(unittest.TestCase):
+
+    def test_each_record_carries_its_start(self):
+        folder = _tmpdirs.mkdtemp()
+        DF._half_hours(folder, [("2026-12-10T10:00:00", 50.0)])
+        p = plugin.Plugin.__new__(plugin.Plugin)
+        p.data_dir = folder
+        now = plugin.datetime(2026, 12, 10, 12, 0)
+        with patch.object(plugin, "_london_wall_clock", return_value=now):
+            slot = p.get_dashboard_history(24)["slots"][0]
+        self.assertEqual(slot["start"], "2026-12-10T10:00:00")
+        self.assertEqual(slot["t"], "2026-12-10T10:30:00")
 
 
 if __name__ == "__main__":
