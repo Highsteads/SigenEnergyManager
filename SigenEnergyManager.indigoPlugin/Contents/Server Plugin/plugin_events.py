@@ -978,6 +978,40 @@ class OctopusEventsMixin:
         except OSError as exc:
             log(f"[FreeHour] could not save the free-hour record: {exc}", level="WARNING")
 
+    def _write_free_credits_to_history(self):
+        """Put each day's free-hour credit on its daily_history row, so that every
+        net and saving counts it and it outlives the claim. For show only."""
+        if _fh_credits is None:
+            return 0
+        with self._free_hour_lock:
+            totals, touched = _fh_credits.credit_pence_by_day(self._load_free_hour_ledger())
+        if not touched:
+            return 0
+
+        def _apply(records):
+            changed = 0
+            for rec in records:
+                if not isinstance(rec, dict) or rec.get("date") not in touched:
+                    continue
+                pence = totals.get(rec["date"])
+                want = round(pence / 100.0, 2) if pence else None
+                if rec.get("free_credit_gbp") == want:
+                    continue
+                if want is None:
+                    rec.pop("free_credit_gbp", None)
+                else:
+                    rec["free_credit_gbp"] = want
+                changed += 1
+            return changed
+
+        try:
+            return _update_daily_history(os.path.join(self.data_dir, "daily_history.json"),
+                                         _apply, write=_atomic_write_json) or 0
+        except Exception as exc:                        # noqa: BLE001
+            log(f"[FreeHour] could not put the credits on the daily record: {exc}",
+                level="WARNING")
+            return 0
+
     def _import_rate_at(self, when_utc):
         """The import unit price in force at a moment, pence inc VAT, or None.
 
@@ -1066,6 +1100,7 @@ class OctopusEventsMixin:
             ledger = self._load_free_hour_ledger()
         if not ledger.get("claims"):
             self.store["free_hour_credits"] = []
+            self._write_free_credits_to_history()
             return
         # Network I/O outside the file lock: meter readings first, then credits.
         readings = {}
@@ -1118,6 +1153,7 @@ class OctopusEventsMixin:
             _fh_credits.prune(ledger, now)
             self._save_free_hour_ledger(ledger)
         self.store["free_hour_credits"] = display
+        self._write_free_credits_to_history()
         for note in messages:
             title, body = note["title"], note["body"]
             log(f"[FreeHour] {title}. {body}")

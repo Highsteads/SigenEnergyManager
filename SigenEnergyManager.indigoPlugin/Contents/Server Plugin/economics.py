@@ -352,11 +352,31 @@ class Economics:
         }
 
     @staticmethod
+    def _free_credit_gbp(rec):
+        """The free-hour money Octopus paid back for this day, or 0.0."""
+        try:
+            return float(rec.get("free_credit_gbp") or 0.0)
+        except (TypeError, ValueError, AttributeError):
+            return 0.0
+
+    @staticmethod
+    def _with_free(export_gbp, bill_gbp, free_gbp):
+        """The card fields a free-hour credit changes. {} where there is none."""
+        if not free_gbp:
+            return {}
+        out = {"free_gbp": round(free_gbp, 2)}
+        if export_gbp is not None and bill_gbp is not None:
+            net = round(float(export_gbp) - float(bill_gbp) + free_gbp, 2)
+            out.update(net_gbp=net, covered=net >= 0)
+        return out
+
+    @staticmethod
     def _wh_card_from_row(rec):
         """Build the whole-house card dict from a cost-settled daily_history row."""
         if not rec or not rec.get("cost_settled"):
             return None
         eu = rec.get("elec_unit_cost_gbp") or 0.0
+        free = Economics._free_credit_gbp(rec)
         es = rec.get("elec_standing_gbp")  or 0.0
         gu = rec.get("gas_unit_cost_gbp")  or 0.0
         gs = rec.get("gas_standing_gbp")   or 0.0
@@ -378,6 +398,8 @@ class Economics:
             "export_gbp":            rec.get("export_revenue_gbp"),
             "net_gbp":               rec.get("wh_net_gbp"),
             "covered":               rec.get("covered"),
+            **Economics._with_free(rec.get("export_revenue_gbp"),
+                                   rec.get("whole_house_bill_gbp"), free),
             "provisional":           False,
             "gas_estimated":         False,
         }
@@ -422,10 +444,13 @@ class Economics:
         es_p          = _f(rec.get("elec_standing_p_day"), elec_standing_p)
         gu_p          = _f(rec.get("gas_unit_p_day"), gas_unit_p)
         gs_p          = _f(rec.get("gas_standing_p_day"), gas_standing_p)
-        return Economics._wh_build_card(imp_kwh, exp_kwh, elec_unit_p, export_rate_p,
-                                   es_p, gas_est_kwh, gu_p, gs_p,
-                                   provisional=True,
-                                   gas_estimated=(gas_est_kwh is not None and has_gas))
+        card = Economics._wh_build_card(imp_kwh, exp_kwh, elec_unit_p, export_rate_p,
+                                        es_p, gas_est_kwh, gu_p, gs_p,
+                                        provisional=True,
+                                        gas_estimated=(gas_est_kwh is not None and has_gas))
+        card.update(Economics._with_free(card["export_gbp"], card["bill_gbp"],
+                                         Economics._free_credit_gbp(rec)))
+        return card
 
     def _metered_fields(self, date_str, import_readings):
         """The day's two rates from Octopus's own half hours, each at its own
@@ -539,6 +564,8 @@ class Economics:
             except (TypeError, ValueError):
                 pass
             card["import_price_unknown"] = True
+            if self._free_credit_gbp(yest):
+                card["free_gbp"] = self._free_credit_gbp(yest)
             return (finish(card, yest) if finish else card), date_str
         card = self._compute_daily_economics(
             home_kwh      = float(yest.get("home_kwh",       0.0) or 0.0),
@@ -549,6 +576,12 @@ class Economics:
             grid_only_rate_p = (self._row_grid_only_rate_p(yest, rate_p)
                                 if rate_p is not None else None),
         )
+        free = self._free_credit_gbp(yest)
+        if free:
+            card["free_gbp"] = free
+            for key in ("net_today_gbp", "solar_benefit_gbp"):
+                if card.get(key) is not None:
+                    card[key] = round(card[key] + free, 2)
         return (finish(card, yest) if finish else card), date_str
 
     def _whole_house_summary(self, import_rate_p, export_rate_p,
@@ -673,9 +706,11 @@ class Economics:
         m_rows = [r for r in settled if (r.get("month") == month_pref
                                          or str(r.get("date", "")).startswith(month_pref))]
         if m_rows:
-            bill_sum = sum(float(r.get("whole_house_bill_gbp") or 0.0) for r in m_rows)
-            exp_sum  = sum(float(r.get("export_revenue_gbp")   or 0.0) for r in m_rows)
-            covered_days = sum(1 for r in m_rows if r.get("covered"))
+            cards    = [self._wh_card_from_row(r) for r in m_rows]
+            bill_sum = sum(float(c["bill_gbp"] or 0.0) for c in cards)
+            exp_sum  = sum(float(c["export_gbp"] or 0.0) for c in cards)
+            free_sum = sum(c.get("free_gbp") or 0.0 for c in cards)
+            covered_days = sum(1 for c in cards if c["covered"])
             def _kwh_sum(key):
                 total = 0.0
                 for r in m_rows:
@@ -688,8 +723,8 @@ class Economics:
             out["month"] = {
                 "bill_gbp":   round(bill_sum, 2),
                 "export_gbp": round(exp_sum, 2),
-                "net_gbp":    round(exp_sum - bill_sum, 2),
-                "in_credit":  bool(exp_sum >= bill_sum),
+                "net_gbp":    round(exp_sum - bill_sum + free_sum, 2),
+                "in_credit":  bool(round(exp_sum - bill_sum + free_sum, 2) >= 0),
                 "days":       len(m_rows),
                 # Same rows, same keys the settle step priced — so the month's
                 # kWh and its £ are always the same set of days.
@@ -697,6 +732,8 @@ class Economics:
                 "export_kwh": _kwh_sum("grid_export_kwh"),
                 "gas_kwh":    _kwh_sum("gas_kwh"),
             }
+            if free_sum:
+                out["month"]["free_gbp"] = round(free_sum, 2)
             out["self_funded"] = {
                 "covered_days": covered_days,
                 "settled_days": len(m_rows),
@@ -704,14 +741,14 @@ class Economics:
 
         # ---- 30-day bill-vs-export series ----
         recent = sorted(settled, key=lambda x: x.get("date", ""))[-30:]
-        out["series30"] = [
-            {
-                "date":   r.get("date"),
-                "bill":   round(float(r.get("whole_house_bill_gbp") or 0.0), 2),
-                "export": round(float(r.get("export_revenue_gbp")   or 0.0), 2),
-            }
-            for r in recent
-        ]
+        for r in recent:
+            card = self._wh_card_from_row(r)
+            day = {"date":   r.get("date"),
+                   "bill":   round(float(card["bill_gbp"] or 0.0), 2),
+                   "export": round(float(card["export_gbp"] or 0.0), 2)}
+            if card.get("free_gbp"):
+                day["free"] = card["free_gbp"]
+            out["series30"].append(day)
         return out
 
     #: What a window of days with nothing priced in it reports. One shape always,
@@ -727,6 +764,7 @@ class Economics:
         "no_solar_avg_gbp":   None, "net_avg_gbp":        None,
         "benefit_avg_gbp":    None,
         "standing_total_gbp": None,
+        "free_total_gbp": None,
         "import_unknown_days": 0, "import_unknown_kwh": 0.0,
         "incomplete": False,
     }
@@ -764,6 +802,7 @@ class Economics:
         # skipped for want of a rate must not contribute volume either.
         total_imp_kwh = total_exp_kwh = total_gas_kwh = 0.0
         counted = 0
+        free_p = unk_free_p = 0.0       # free-hour credits, on priced and unpriced days
         # The days with no import price: what is known about them.
         unk_days = 0
         unk_exp_p = unk_st_p = unk_exp_kwh = unk_imp_kwh = 0.0
@@ -777,7 +816,9 @@ class Economics:
             # unknown (and its export income is not counted as nought either:
             # the totals are marked incomplete).
             not_read = set(r.get("energy_unknown") or ()) & {"gridImport", "gridExport", "home"}
+            credit_p = self._free_credit_gbp(r) * 100.0
             if not_read:
+                unk_free_p += credit_p
                 unk_days += 1
                 unk_st_p += self._row_standing_p(r, fallback_standing_p)
                 continue
@@ -806,6 +847,7 @@ class Economics:
                 # No import price: the export income and the standing charge
                 # are known and counted; the import cost is left unknown.
                 unk_days    += 1
+                unk_free_p  += credit_p
                 unk_exp_p   += exp_p
                 unk_st_p    += st_p
                 unk_exp_kwh += exp_k
@@ -819,6 +861,7 @@ class Economics:
             # + exp — so it is computed from the unit-only figures and does
             # NOT change when the standing charge is reported below.
             benefit     = no_sol_unit - imp_p + exp_p
+            free_p           += credit_p
             total_imp_p      += imp_p
             total_exp_p      += exp_p
             total_st_p       += st_p
@@ -858,6 +901,8 @@ class Economics:
         }
         if counted == 0:
             out = dict(self._NO_DAYS)   # nothing priced: no import figure at all
+            if unk_free_p:
+                out["free_total_gbp"] = _g(unk_free_p)
             if unk_days:
                 out.update(missing)
                 out["export_total_gbp"]   = _g(unk_exp_p)
@@ -873,16 +918,17 @@ class Economics:
             "import_total_gbp":    _g(total_imp_p),
             "export_total_gbp":    _g(total_exp_p + unk_exp_p),
             "no_solar_total_gbp":  _g(total_no_solar_p + unk_st_p),
-            "net_total_gbp":       _g(total_net_p + unk_exp_p),
-            "benefit_total_gbp":   _g(total_benefit_p + unk_exp_p),
+            "net_total_gbp":       _g(total_net_p + unk_exp_p + free_p + unk_free_p),
+            "benefit_total_gbp":   _g(total_benefit_p + unk_exp_p + free_p + unk_free_p),
+            "free_total_gbp":      _g(free_p + unk_free_p) if free_p + unk_free_p else None,
             "elec_whole_house_total_gbp": round(total_elec_wh_gbp + unk_st_p / 100.0, 2),
             # The averages are a day's figure, over the fully priced days only.
             "elec_whole_house_avg_gbp":   round(total_elec_wh_gbp / counted, 2),
             "import_avg_gbp":      _ga(total_imp_p),
             "export_avg_gbp":      _ga(total_exp_p),
             "no_solar_avg_gbp":    _ga(total_no_solar_p),
-            "net_avg_gbp":         _ga(total_net_p),
-            "benefit_avg_gbp":     _ga(total_benefit_p),
+            "net_avg_gbp":         _ga(total_net_p + free_p),
+            "benefit_avg_gbp":     _ga(total_benefit_p + free_p),
             "standing_total_gbp":  _g(total_st_p + unk_st_p),
             # kWh over the same rows as the money beside them, so a consumer
             # can never pair this window's money with a different set of days:

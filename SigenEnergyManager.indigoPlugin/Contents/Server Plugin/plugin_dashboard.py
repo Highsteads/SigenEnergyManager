@@ -796,8 +796,11 @@ class DashboardMixin:
         Tracker days; on Flux it holds the band). Battery charge and discharge are
         null before 13-09-2026, when they started being recorded.
 
-        free_hour_credits: [{"date", "pence", "reason"}] from the credit keys the
-        free-hour ledger has matched to an hour, so a credit counts once."""
+        free_hour_credits: [{"date", "pence", "reason", "for"}] from the credit keys
+        the free-hour ledger has matched to an hour, so a credit counts once.
+        "date" is the day it was paid, "for" the day of the free hour it paid for
+        (null where that is not known). free_hour_waiting: the days of free hours
+        whose credit has not all arrived."""
         db_path = os.path.join(self.data_dir, "energy_timeseries.db")
         cutoff = (_london_wall_clock()
                   - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S")
@@ -826,15 +829,23 @@ class DashboardMixin:
                         con.close()
                     except sqlite3.Error:
                         pass
-        credits = []
+        credits, waiting = [], []
         try:
             ledger = self._load_free_hour_ledger()
+            days_for = _fh_credits.credit_days(ledger)
+            now = datetime.now(timezone.utc)
+            waiting = sorted(
+                day for day, claim in (ledger.get("claims") or {}).items()
+                if not claim.get("closed_at")
+                and _fh_credits.status(claim, now)["state"] in (
+                    _fh_credits.STATE_MEASURING, _fh_credits.STATE_AWAITING,
+                    _fh_credits.STATE_LATE, _fh_credits.STATE_SHORT))
             for key in ledger.get("assigned_credit_keys") or []:
                 parts = str(key).split("|")
                 if len(parts) == 3:
                     try:
                         credits.append({"date": parts[0], "pence": int(parts[1]),
-                                        "reason": parts[2]})
+                                        "reason": parts[2], "for": days_for.get(key)})
                     except ValueError:
                         continue
         except Exception as exc:                        # noqa: BLE001
@@ -855,7 +866,8 @@ class DashboardMixin:
         except Exception as exc:                        # noqa: BLE001
             self.logger.debug(f"[Dashboard] VPP ledger unreadable: {exc!r}")
         return {"days": days, "fields": list(self.HALFHOURLY_FIELDS),
-                "rows": rows, "free_hour_credits": credits, "axle_payments": axle}
+                "rows": rows, "free_hour_credits": credits,
+                "free_hour_waiting": waiting, "axle_payments": axle}
 
     def get_dashboard_export_sync(self):
         """Public accessor used by the /api/export-sync dashboard endpoint.

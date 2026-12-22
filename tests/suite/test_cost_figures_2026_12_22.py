@@ -261,3 +261,113 @@ class TestSettledDaysFromOctopusReadings(unittest.TestCase):
         self.assertEqual(row["import_rate_basis"], "metered")
         self.assertEqual(row["elec_unit_cost_gbp"], round(8.5 * self._expected(p) / 100.0, 2))
         self.assertEqual(p.octopus.get_import_kwh_for_date.call_count, 1)
+
+
+def _ledger_with(credit_days):
+    """Two credits paid on the 16th; no claims left."""
+    return {"version": 3, "claims": {}, "settled_hours": {},
+            "assigned_credit_keys": ["2026-09-16|293|WEEKEND_HAPPY_HOUR"],
+            "credit_days": credit_days}
+
+
+class TestFreeHourCredits(unittest.TestCase):
+
+    def _plugin(self, ledger):
+        p = _priced_plugin()
+        with open(p._free_hour_ledger_path(), "w", encoding="utf-8") as fh:
+            json.dump(ledger, fh)
+        with open(os.path.join(p.data_dir, "daily_history.json"), "w", encoding="utf-8") as fh:
+            json.dump([self._row("2026-09-13"), self._row("2026-09-16")], fh)
+        return p
+
+    def _row(self, date):
+        return {"date": date, "cost_settled": True, "elec_unit_cost_gbp": 4.0,
+                "elec_standing_gbp": 1.0, "gas_unit_cost_gbp": 0.0, "gas_standing_gbp": 0.0,
+                "whole_house_bill_gbp": 5.0, "export_revenue_gbp": 1.0, "wh_net_gbp": -4.0,
+                "covered": False, "home_kwh": 10.0, "grid_import_kwh": 16.0,
+                "grid_export_kwh": 4.0, "rate_today_p": 25.0, "export_rate_p": 25.0}
+
+    def _rows(self, p):
+        with open(os.path.join(p.data_dir, "daily_history.json"), encoding="utf-8") as fh:
+            return {r["date"]: r for r in json.load(fh)}
+
+    def test_the_credit_lands_on_the_day_of_the_free_hour(self):
+        p = self._plugin(_ledger_with({"2026-09-16|293|WEEKEND_HAPPY_HOUR": "2026-09-13"}))
+        p._write_free_credits_to_history()
+        rows = self._rows(p)
+        card = economics.Economics._wh_card_from_row(rows["2026-09-13"])
+        self.assertEqual((card["free_gbp"], card["net_gbp"], card["bill_gbp"]), (2.93, -1.07, 5.0))
+        self.assertNotIn("free_gbp", economics.Economics._wh_card_from_row(rows["2026-09-16"]))
+
+    def test_without_a_known_hour_it_lands_on_the_day_paid_and_moves_later(self):
+        p = self._plugin(_ledger_with({}))
+        p._write_free_credits_to_history()
+        self.assertEqual(self._rows(p)["2026-09-16"]["free_credit_gbp"], 2.93)
+        ledger = _ledger_with({"2026-09-16|293|WEEKEND_HAPPY_HOUR": "2026-09-13"})
+        with open(p._free_hour_ledger_path(), "w", encoding="utf-8") as fh:
+            json.dump(ledger, fh)
+        self.assertEqual(p._write_free_credits_to_history(), 2)
+        rows = self._rows(p)
+        self.assertNotIn("free_credit_gbp", rows["2026-09-16"])
+        self.assertEqual(rows["2026-09-13"]["free_credit_gbp"], 2.93)
+        self.assertEqual(p._write_free_credits_to_history(), 0)
+
+    def test_month_series_periods_and_yesterday_count_it(self):
+        p = self._plugin(_ledger_with({"2026-09-16|293|WEEKEND_HAPPY_HOUR": "2026-09-13"}))
+        p._write_free_credits_to_history()
+        p.octopus = MagicMock()
+        p.octopus.get_account_financials.return_value = None
+        with patch.object(plugin, "_london_now",
+                          return_value=datetime(2026, 9, 14, 12, 0, tzinfo=LONDON)):
+            wh = p._whole_house_summary(25.0, 25.0)
+            periods = p._period_economics_summary(25.0, 25.0)
+            y, _ = p._yesterday_economics(25.0, 25.0)
+        self.assertEqual(wh["month"]["free_gbp"], 2.93)
+        self.assertEqual(wh["month"]["net_gbp"], round(2.0 - 10.0 + 2.93, 2))
+        self.assertEqual([d.get("free") for d in wh["series30"]], [2.93, None])
+        self.assertEqual(periods["month"]["free_total_gbp"], 2.93)
+        self.assertEqual(periods["month"]["net_total_gbp"], round(2.0 - 8.0 + 2.93, 2))
+        self.assertEqual(periods["month"]["benefit_total_gbp"], round(5.0 - 8.0 + 2.0 + 2.93, 2))
+        self.assertEqual(y["free_gbp"], 2.93)
+        self.assertEqual(y["net_today_gbp"], round(1.0 - 4.0 + 2.93, 2))
+
+    def test_the_hours_day_is_kept_after_the_claim_goes_and_is_sent(self):
+        import free_hour_credits as fh
+        ledger = fh.new_ledger()
+        claim = fh._claim(ledger, "2026-09-13")
+        credit = {"id": "1", "posted": "2026-09-16", "amount_p": 293,
+                  "reason": "WEEKEND_HAPPY_HOUR"}
+        fh._attach(ledger, claim, credit, 293, None)
+        self.assertEqual(ledger["credit_days"], {fh.credit_key(credit): "2026-09-13"})
+        ledger.pop("credit_days")                    # a credit attached by an older version
+        claim["closed_at"] = "2026-09-17T00:00:00+00:00"
+        claim["hours"] = {"1": {"start": "2026-09-13T12:00:00+00:00",
+                                "end": "2026-09-13T13:00:00+00:00", "rate_p": 20.0,
+                                "meter_kwh": 1.0}}
+        fh.prune(ledger, datetime(2026, 12, 13, tzinfo=UTC))
+        self.assertEqual(ledger["claims"], {})
+        self.assertEqual(ledger["credit_days"], {fh.credit_key(credit): "2026-09-13"})
+
+        p = self._plugin(ledger)
+        fh._claim(ledger, "2026-09-20")
+        with open(p._free_hour_ledger_path(), "w", encoding="utf-8") as out:
+            json.dump(ledger, out)
+        reply = p.get_dashboard_halfhourly(30)
+        self.assertEqual(reply["free_hour_credits"][0]["for"], "2026-09-13")
+        self.assertEqual(reply["free_hour_waiting"], ["2026-09-20"])
+
+
+class TestEveryDayCanBeAskedFor(unittest.TestCase):
+    """F-086: the history files are never pruned, so no 800-day ceiling."""
+
+    def test_two_thousand_days_reach_the_plugin(self):
+        import web_dashboard
+        for path, method in (("/api/daily", "get_dashboard_daily"),
+                             ("/api/halfhourly", "get_dashboard_halfhourly")):
+            handler = object.__new__(web_dashboard._DashboardHandler)
+            handler.path = f"{path}?days=2000"
+            handler._plugin_ref = MagicMock()
+            handler._authorised = lambda: True
+            handler._send_api = lambda call: call()
+            handler.do_GET()
+            getattr(handler._plugin_ref, method).assert_called_once_with(days=2000)

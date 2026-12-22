@@ -1434,6 +1434,12 @@ class AccountingMixin:
                 except Exception as e:
                     log(f"Cannot write daily history: {e}", level="ERROR")
 
+        # A free-hour credit already counted for this day goes on its new row.
+        try:
+            self._write_free_credits_to_history()
+        except Exception as exc:                            # noqa: BLE001
+            self.logger.debug(f"[FreeHour] credits not put on the daily record: {exc!r}")
+
         # Reset daily counters
         self.store["had_import_today"]   = False
         self.store["export_count_today"] = 0
