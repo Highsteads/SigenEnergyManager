@@ -764,6 +764,10 @@ class Economics:
                 rec, elec_standing_p, gas_unit_p, gas_standing_p,
                 gas_est_kwh, None, has_gas=has_gas)
 
+        # A meter that reads in m3 is turned into kWh by one set factor, and
+        # Octopus bills from one that changes a little each month.
+        about_gas = has_gas and getattr(self.octopus, "gas_unit", None) == "m3"
+
         # ---- Yesterday + day before ----
         y_str = (today - timedelta(days=1)).strftime("%Y-%m-%d")
         out["yesterday_date"] = y_str
@@ -792,6 +796,11 @@ class Economics:
                     imp_kwh, exp_kwh, elec_unit_p_today, export_rate_p,
                     elec_standing_p, gas_est_kwh, gas_unit_p, gas_standing_p,
                     provisional=True, gas_estimated=(gas_est_kwh is not None and has_gas))
+
+        if about_gas:
+            for key in ("yesterday", "day_before", "today"):
+                if out.get(key):
+                    out[key]["gas_estimated_factor"] = True
 
         # ---- Month to date (settled rows this month) ----
         m_rows = [r for r in settled if (r.get("month") == month_pref
