@@ -12,11 +12,15 @@ import copy
 import os
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import test_dashboard_figures as DF          # noqa: E402  (stubs indigo, imports plugin)
+import _plugin_source                        # noqa: E402
 import sigenergy_modbus                      # noqa: E402
+import plugin                                # noqa: E402
+import plugin_accounting                     # noqa: E402,F401
 
 
 def _strings(*watts):
@@ -76,6 +80,66 @@ class TestStatusInWeakLight(unittest.TestCase):
         self.assertIsNone(out["solar"]["power_w"])
         self.assertIsNone(out["home"]["load_w"])
         self.assertIs(out["solar"]["from_arrays"], False)
+
+
+class TestTheDaysSolarPeak(unittest.TestCase):
+
+    def _plugin(self, poll_s=None):
+        p = plugin.Plugin.__new__(plugin.Plugin)
+        p.store = {"peak_soc": 0.0, "min_soc": 100.0, "peak_pv_w": 0, "peak_pv_time": ""}
+        if poll_s is not None:
+            p.modbus_poll_s = poll_s
+        return p
+
+    def _feed(self, p, readings, apart_s=10.0, strings=None):
+        clock = getattr(self, "_clock", 1000.0)
+        for watts in readings:
+            clock += apart_s
+            data = {"batterySoc": 50.0, "pvStrings": strings}
+            if watts is not None:
+                data["pvPowerWatts"] = watts
+            with patch.object(plugin.time, "monotonic", return_value=clock):
+                p._track_energy_extremes(data)
+        self._clock = clock
+        return p.store["peak_pv_w"]
+
+    def test_one_stray_reading_is_not_the_peak(self):
+        p = self._plugin()
+        self.assertEqual(self._feed(p, [585, 2201, 407]), 585)
+        self.assertNotEqual(p.store["peak_pv_time"], "")
+
+    def test_two_in_a_row_are(self):
+        self.assertEqual(self._feed(self._plugin(), [900, 900]), 900)
+
+    def test_one_reading_after_a_start_sets_nothing(self):
+        p = self._plugin()
+        self.assertEqual(self._feed(p, [900]), 0)
+        self.assertEqual(p.store["peak_pv_time"], "")
+
+    def test_readings_far_apart_do_not_pair(self):
+        self.assertEqual(self._feed(self._plugin(), [900, 900], apart_s=300.0), 0)
+
+    def test_a_slow_poll_setting_can_still_have_a_peak(self):
+        self.assertEqual(self._feed(self._plugin(poll_s=120), [900, 900], apart_s=125.0), 900)
+
+    def test_a_missed_reading_breaks_the_pair(self):
+        self.assertEqual(self._feed(self._plugin(), [900, None, 900]), 0)
+
+    def test_the_peak_is_the_figure_now_shows(self):
+        self.assertEqual(self._feed(self._plugin(), [0, 0], strings=_strings(400)), 300)
+
+    def test_a_saved_peak_is_not_lowered(self):
+        p = self._plugin()
+        p.store["peak_pv_w"] = 3000
+        self.assertEqual(self._feed(p, [900, 900]), 3000)
+
+    def test_midnight_forgets_the_reading_before_it(self):
+        p = self._plugin()
+        self._feed(p, [900])
+        p._forget_last_solar_reading()
+        self.assertEqual(self._feed(p, [900]), 0)
+        self.assertIn("self._forget_last_solar_reading()",
+                      _plugin_source.method_source("_check_midnight_impl"))
 
 
 if __name__ == "__main__":

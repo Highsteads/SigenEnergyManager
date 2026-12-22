@@ -773,13 +773,29 @@ class AccountingMixin:
             self.store["min_soc"] = soc
 
         # --- Peak PV tracking (max generation today + the time it hit) ---
+        # The peak is the highest level two readings in a row both reached: one
+        # reading on its own can be a stray. It uses the solar figure the pages
+        # show, so "now" and "peak" agree. For show only.
         try:
-            pv_w = int(data.get("pvPowerWatts", 0) or 0)
+            pv_w = shown_solar_w(_whole_or_none(data.get("pvPowerWatts")),
+                                 data.get("pvStrings"))
         except (TypeError, ValueError):
-            pv_w = 0
-        if pv_w > self.store.get("peak_pv_w", 0):
-            self.store["peak_pv_w"]    = pv_w
+            pv_w = None
+        now = time.monotonic()
+        # "In a row" is judged by the poll setting, which can be up to 120 s.
+        near_s = max(60.0, 2.0 * float(getattr(self, "modbus_poll_s", 0) or 0))
+        last = getattr(self, "_last_solar_reading", None)
+        self._last_solar_reading = None if pv_w is None else (pv_w, now)
+        if pv_w is None or last is None or now - last[1] > near_s:
+            return
+        reached = min(last[0], pv_w)
+        if reached > self.store.get("peak_pv_w", 0):
+            self.store["peak_pv_w"]    = reached
             self.store["peak_pv_time"] = _london_wall_clock().strftime("%H:%M")
+
+    def _forget_last_solar_reading(self):
+        """So a reading from one day never pairs with one from the next."""
+        self._last_solar_reading = None
 
     # ================================================================
     # Midnight Tasks
@@ -989,6 +1005,7 @@ class AccountingMixin:
         self.store["min_soc"]                   = 100.0
         self.store["peak_pv_w"]                 = 0
         self.store["peak_pv_time"]              = ""
+        self._forget_last_solar_reading()
         self.store["today_date"]                = today
         self.store["energy_reconcile_warned"]   = ""
         # Legacy anchors (pre-5.89 accumulators file) — cleared so a downgrade

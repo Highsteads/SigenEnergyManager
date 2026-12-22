@@ -646,6 +646,7 @@ class TestTheHalfHourlyRecordKeepsLondonTime(TK._HH):
         p.store = {"peak_soc": 0.0, "min_soc": 100.0, "peak_pv_w": 0, "peak_pv_time": ""}
         with _ClockAt(_london(2026, 7, 1, 13, 5), host=ZoneInfo("Pacific/Auckland")):
             p._track_energy_extremes({"batterySoc": 50.0, "pvPowerWatts": 9000})
+            p._track_energy_extremes({"batterySoc": 50.0, "pvPowerWatts": 9000})
         self.assertEqual(p.store["peak_pv_time"], "13:05")
 
 
