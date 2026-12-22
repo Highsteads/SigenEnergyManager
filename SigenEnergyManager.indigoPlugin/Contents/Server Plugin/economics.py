@@ -1402,7 +1402,7 @@ class Economics:
         for date_str, n in filled_days if settled_n else []:
             self.logger.info(
                 f"[CostSettle] {self._day_words(date_str)}: Octopus never sent {n} of its "
-                f"{self._day_slot_count(date_str)} half hours, so they are taken from the "
+                f"{self._day_slot_count(date_str)} half hours, so {'it is' if n == 1 else 'they are'} taken from the "
                 f"plugin's own record, and the day is settled.")
         if settled_n:
             self.logger.info(f"[CostSettle] Settled whole-house cost for {settled_n} day(s)")

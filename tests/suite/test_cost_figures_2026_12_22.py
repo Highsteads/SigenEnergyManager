@@ -563,18 +563,20 @@ class TestADayOctopusNeverCompletes(unittest.TestCase):
 
     DATE = "2026-09-10"
 
-    def _run(self, age_days, own_record=True, runs=1, own_end="21:00:00"):
+    def _run(self, age_days, own_record=True, runs=1, own_end="21:00:00", gone=4,
+             complete=True):
         p = _priced_plugin()
         p.store["flux_account_evidence"] = {}
         start = datetime(2026, 9, 10, tzinfo=LONDON)
         halves = [start.astimezone(UTC) + timedelta(minutes=30 * i) for i in range(48)]
-        missing = halves[38:42]
+        missing = halves[38:38 + gone]
         readings = [(a, a + timedelta(minutes=30), 0.25) for a in halves if a not in missing]
         o = p.octopus = MagicMock()
         o.gas_mprn = o.gas_serial = ""
         o.get_account_financials.return_value = {"elec": {"standing_p": 50.0}}
         o.get_import_kwh_for_date.return_value = {
-            "kwh": 11.0, "slots": 44, "complete": True, "readings": readings}
+            "kwh": 0.25 * len(readings), "slots": len(readings), "complete": complete,
+            "readings": readings}
         con = sqlite3.connect(os.path.join(p.data_dir, "energy_timeseries.db"))
         con.execute("CREATE TABLE halfhourly (slot_start TEXT, slot_end TEXT, "
                     "grid_import_kwh REAL, grid_export_kwh REAL)")
@@ -603,7 +605,14 @@ class TestADayOctopusNeverCompletes(unittest.TestCase):
         self.assertTrue(row["cost_settled"])
         self.assertEqual(row["cost_filled_halfhours"], 4)
         self.assertEqual(row["import_kwh_octo"], 13.0)
-        self.assertTrue(any("never sent 4 of its 48" in s for s in said), said)
+        self.assertTrue(any("never sent 4 of its 48 half hours, so they are taken" in s
+                            for s in said), said)
+
+    def test_a_single_missing_half_hour_is_one(self):
+        row, said = self._run(10, gone=1, own_end="19:30:00", complete=False)
+        self.assertEqual(row["cost_filled_halfhours"], 1)
+        self.assertTrue(any("never sent 1 of its 48 half hours, so it is taken" in s
+                            for s in said), said)
 
     def test_a_day_older_than_the_window_is_still_looked_at(self):
         row, _said = self._run(58)
