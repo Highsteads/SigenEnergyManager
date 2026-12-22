@@ -139,6 +139,41 @@ class TestPriceChangeInsideAHalfHour(unittest.TestCase):
         con.close()
         self.assertEqual(n, 2)
 
+    def _rate_with_readings(self, readings):
+        """The day weighed with these readings, beside a half-hour row at noon."""
+        p = _priced_plugin()
+        _halfhours(p, [("12:00:00", "12:30:00", 4.0, 0.0, 0.0)])
+        _readings(p, readings)
+        with patch.object(plugin, "log"):
+            return p, p._import_rate_for_day_p(DAY)
+
+    def test_a_finished_day_with_no_closing_reading_falls_back(self):
+        p, rate = self._rate_with_readings([(_epoch(0, 0, 20), 100.0, 0.0, 0.0),
+                                            (_epoch(2, 0, 20), 100.0, 0.0, 0.0),
+                                            (_epoch(2, 30, 20), 104.0, 0.0, 0.0)])
+        self.assertNotAlmostEqual(_price_at(p, "import", 2, 15), _price_at(p, "import", 12),
+                                  places=1)
+        self.assertAlmostEqual(rate, _price_at(p, "import", 12), places=2)
+
+    def test_a_first_reading_that_is_late_falls_back(self):
+        p, rate = self._rate_with_readings([(_epoch(2, 0, 20), 100.0, 0.0, 0.0),
+                                            (_epoch(2, 30, 20), 104.0, 0.0, 0.0),
+                                            (_epoch(0, 0, 20, day=19), 104.0, 0.0, 0.0)])
+        self.assertAlmostEqual(rate, _price_at(p, "import", 12), places=2)
+
+    def test_a_restart_does_not_write_over_the_half_hours_first_reading(self):
+        p = _priced_plugin()
+        _readings(p, [(_epoch(1, 0, 5), 1.0, 1.0, 1.0)])
+        p.daily_energy = MagicMock()
+        p.daily_energy.latest = {k: {"kwh": 9.0, "read_at": _epoch(1, 10)}
+                                 for k in ("gridImport", "gridExport", "home")}
+        p.store.pop("money_reading_bucket", None)
+        p._note_money_reading()
+        con = sqlite3.connect(os.path.join(p.data_dir, "energy_timeseries.db"))
+        kept = con.execute("SELECT grid_import FROM money_readings").fetchall()
+        con.close()
+        self.assertEqual(kept, [(1.0,)])
+
 
 class TestTodaysOpenHalfHour(unittest.TestCase):
 
@@ -166,6 +201,14 @@ class TestTodaysOpenHalfHour(unittest.TestCase):
         p = self._plugin_for_today()
         with patch.object(plugin, "log"), \
              patch.object(plugin, "_local_today_str", return_value="2026-09-19"):
+            rate = p._export_rate_for_day_p(DAY)
+        self.assertAlmostEqual(rate, _price_at(p, "export", 12), places=2)
+
+    def test_a_marker_older_than_the_newest_row_is_not_counted_again(self):
+        p = self._plugin_for_today()
+        p.store["hh_anchor_at"] = f"{DAY}T12:00:00"    # the 12:30 row came after it
+        with patch.object(plugin, "log"), \
+             patch.object(plugin, "_local_today_str", return_value=DAY):
             rate = p._export_rate_for_day_p(DAY)
         self.assertAlmostEqual(rate, _price_at(p, "export", 12), places=2)
 
@@ -281,6 +324,38 @@ class TestSettledDaysFromOctopusReadings(unittest.TestCase):
              patch.object(plugin, "_local_today_str", return_value="2026-12-01"):
             self.assertEqual(p._price_settled_days_from_readings(), 0)
         p.octopus.get_import_kwh_for_date.assert_not_called()
+
+    def test_a_settled_export_is_priced_though_the_import_already_is(self):
+        p = self._plugin()
+        p.export_mpan, p.export_serial = "X", "Y"
+        p.octopus.get_export_kwh_for_date.return_value = {
+            "kwh": 2.0, "slots": 48, "complete": True, "readings": _meter([(17, 0, 2.0)])}
+        export = p._flux_rate_spans("flux_export_slots")
+        p._past_day_export_spans = lambda d: export
+        self._history(p, [self._row(cost_settled=True, import_rate_basis="metered")])
+        with patch.object(plugin, "log"), \
+             patch.object(plugin, "_local_today_str", return_value="2026-12-01"):
+            self.assertEqual(p._price_settled_days_from_readings(), 1)
+        self.assertEqual(self._read(p)[0]["export_rate_basis"], "metered")
+
+    def _before_the_agreement(self):
+        p = self._plugin()
+        p.store["flux_account_evidence"]["import_valid_from"] = "2026-09-20T23:00:00Z"
+        return p
+
+    def test_a_day_before_the_agreement_is_not_asked_about_again(self):
+        p = self._before_the_agreement()
+        self._history(p, [self._row(cost_settled=True)])
+        with patch.object(plugin, "log"), \
+             patch.object(plugin, "_local_today_str", return_value="2026-12-01"):
+            self.assertEqual(p._price_settled_days_from_readings(), 0)
+        p.octopus.get_import_kwh_for_date.assert_not_called()
+
+    def test_a_day_before_the_agreement_has_no_metered_price(self):
+        readings = _meter([(2, 0, 8.0)])
+        self.assertIsNotNone(self._plugin()._metered_rate_p("import", DAY, readings))
+        self.assertIsNone(
+            self._before_the_agreement()._metered_rate_p("import", DAY, readings))
 
 
 def _ledger_with(credit_days):
@@ -438,13 +513,57 @@ class TestADayIsPricedOnlyFromItsOwnRow(unittest.TestCase):
         self.assertEqual((row["date"], row["rate_today_p"], row["import_rate_basis"]),
                          (day, 21.0, "flat"))
 
+    def test_the_price_read_before_the_lock_is_the_one_used(self):
+        from test_review_2026_10_02 import _mk
+        day = "2026-10-01"
+        p = _mk()
+        p.latest_rates_data = {"tariff_info": {"tariff_key": "tracker"}}
+        a = datetime(2026, 10, 1, tzinfo=LONDON)
+        p.octopus = MagicMock()
+        p.octopus.get_import_prices_for_day.return_value = [(a, a + timedelta(days=1), 30.0)]
+        with patch.object(plugin, "log"):
+            p._write_daily_history(day, prefetched={
+                "financials": None, "import_prices": [(a, a + timedelta(days=1), 21.0)]})
+        with open(os.path.join(p.data_dir, "daily_history.json"), encoding="utf-8") as fh:
+            self.assertEqual(json.load(fh)[-1]["rate_today_p"], 21.0)
+
+    def test_off_flux_the_next_rates_refresh_fills_a_price_not_had_at_midnight(self):
+        from test_review_2026_10_02 import _mk
+        day = "2026-10-01"
+        p = _mk()
+        p.latest_rates_data = {"tariff_info": {"tariff_key": "tracker"}}
+        a = datetime(2026, 10, 1, tzinfo=LONDON)
+        p.octopus = MagicMock()
+        p.octopus.get_current_tariff.return_value = {"tariff_key": "tracker",
+                                                     "detected_key": "tracker"}
+        p.octopus.get_all_monitored_rates.return_value = {"tracker": {"today_p": 16.0}}
+        p.octopus.get_agile_rates.return_value = []
+        p.octopus.get_account_financials.return_value = None
+        p.octopus.get_import_prices_for_day.return_value = None     # midnight: no answer
+        path = os.path.join(p.data_dir, "daily_history.json")
+
+        def row():
+            with open(path, encoding="utf-8") as fh:
+                return json.load(fh)[-1]
+
+        with patch.object(plugin, "log"), \
+             patch.object(p, "_update_tariff_device"), \
+             patch.object(p, "_write_tariff_schedule_variables"):
+            p._write_daily_history(day)
+            self.assertIsNone(row()["rate_today_p"])
+            p.octopus.get_import_prices_for_day.return_value = [
+                (a, a + timedelta(days=1), 21.0)]
+            p._refresh_octopus_rates()
+        self.assertEqual((row()["rate_today_p"], row()["import_rate_basis"]),
+                         (21.0, "agreement"))
+
 
 class TestADayOctopusNeverCompletes(unittest.TestCase):
     """F-067."""
 
     DATE = "2026-09-10"
 
-    def _run(self, age_days, own_record=True, runs=1):
+    def _run(self, age_days, own_record=True, runs=1, own_end="21:00:00"):
         p = _priced_plugin()
         p.store["flux_account_evidence"] = {}
         start = datetime(2026, 9, 10, tzinfo=LONDON)
@@ -461,7 +580,7 @@ class TestADayOctopusNeverCompletes(unittest.TestCase):
                     "grid_import_kwh REAL, grid_export_kwh REAL)")
         if own_record:
             con.execute("INSERT INTO halfhourly VALUES (?, ?, 2.0, 0.0)",
-                        (f"{self.DATE}T19:00:00", f"{self.DATE}T21:00:00"))
+                        (f"{self.DATE}T19:00:00", f"{self.DATE}T{own_end}"))
         con.commit()
         con.close()
         with open(os.path.join(p.data_dir, "daily_history.json"), "w", encoding="utf-8") as fh:
@@ -500,11 +619,15 @@ class TestADayOctopusNeverCompletes(unittest.TestCase):
         row, _said = self._run(2)
         self.assertNotIn("cost_settled", row)
 
+    def test_a_record_that_covers_only_part_of_the_gap_waits(self):
+        row, _said = self._run(10, own_end="20:45:00")
+        self.assertNotIn("cost_settled", row)
+
 
 class TestGasIsMarkedAsAbout(unittest.TestCase):
     """F-068: a meter that reads in m3 is converted by a fixed factor."""
 
-    def _cards(self, unit):
+    def _cards(self, unit, burned=True):
         p = _priced_plugin()
         p.octopus = MagicMock()
         p.octopus.gas_mprn = p.octopus.gas_serial = "X"
@@ -513,8 +636,10 @@ class TestGasIsMarkedAsAbout(unittest.TestCase):
             "elec": {"standing_p": 50.0, "unit_p": 20.0},
             "gas": {"standing_p": 30.0, "unit_p": 7.0}}
         with open(os.path.join(p.data_dir, "daily_history.json"), "w", encoding="utf-8") as fh:
-            json.dump([{"date": "2026-09-13", "rate_today_p": 20.0, "grid_import_kwh": 1.0,
-                        "grid_export_kwh": 0.0}], fh)
+            # an older settled day with a gas figure, which later days borrow
+            gas = [{"date": "2026-09-12", "cost_settled": True, "gas_kwh": 5.0}] if burned else []
+            json.dump(gas + [{"date": "2026-09-13", "rate_today_p": 20.0, "grid_import_kwh": 1.0,
+                              "grid_export_kwh": 0.0}], fh)
         with patch.object(plugin, "_london_now",
                           return_value=datetime(2026, 9, 14, 12, 0, tzinfo=LONDON)):
             out = p._econ._whole_house_summary(20.0, 15.0, 1.0, 0.0)
@@ -525,6 +650,11 @@ class TestGasIsMarkedAsAbout(unittest.TestCase):
 
     def test_a_kwh_meter_does_not(self):
         self.assertEqual([c.get("gas_estimated_factor") for c in self._cards("kwh")], [None, None])
+
+    def test_a_standing_charge_alone_estimates_nothing(self):
+        cards = self._cards("m3", burned=False)
+        self.assertEqual([c["gas_gbp"] for c in cards], [0.3, 0.3])
+        self.assertEqual([c.get("gas_estimated_factor") for c in cards], [None, None])
 
 
 class TestPennies(unittest.TestCase):

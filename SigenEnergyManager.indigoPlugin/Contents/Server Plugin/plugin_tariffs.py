@@ -221,6 +221,13 @@ class TariffsMixin:
                             or (tariff_info or {}).get("tariff_key") or "")
             if self._flux_enabled() or _detected == TARIFF_FLUX:
                 self._refresh_flux_rates(force=force)
+            # Off Flux nothing else comes back to a day whose price could not be
+            # had at midnight.
+            if _detected != TARIFF_FLUX:
+                try:
+                    self._reprice_provisional_days()
+                except Exception as exc:                # noqa: BLE001
+                    self.logger.debug(f"[Economics] re-pricing failed: {exc!r}")
 
             # THE EXPORT RATE, PUBLISHED — and published AFTER the schedules it
             # reads. Nothing ever wrote this key, so every consumer (dashboard,
