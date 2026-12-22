@@ -1080,12 +1080,16 @@ class TariffsMixin:
         if asked is None:
             asked = self._metered_asked = {}
         found, tries = {}, 0
+        # An export rate is only worth asking about where there is a meter to read.
+        has_export = bool(self.export_mpan and self.export_serial
+                          and self._tariff_is_banded("export"))
         for rec in sorted((r for r in records if isinstance(r, dict) and r.get("cost_settled")),
                           key=lambda r: str(r.get("date") or ""), reverse=True):
             date_str = str(rec.get("date") or "")
             if date_str < oldest or tries >= self.AGREEMENT_PRICE_DAYS_PER_RUN:
                 break
-            if "weighted" not in (rec.get("import_rate_basis"), rec.get("export_rate_basis")):
+            if not (rec.get("import_rate_basis") == "weighted"
+                    or (has_export and rec.get("export_rate_basis") == "weighted")):
                 continue
             if self._day_is_before_agreement("import", date_str):
                 break

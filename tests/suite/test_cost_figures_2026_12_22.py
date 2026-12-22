@@ -16,7 +16,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
-import test_flux_supervisor as tfs   # its indigo stub and fixtures
+# Importing test_flux_supervisor installs the indigo stub the plugin needs.
 from test_flux_supervisor import LONDON, _seed_flux_day, _mk_plugin, _evidence
 
 import economics
@@ -85,6 +85,18 @@ class TestPriceChangeInsideAHalfHour(unittest.TestCase):
         with patch.object(plugin, "log"):
             rate = p._import_rate_for_day_p(DAY)
         self.assertAlmostEqual(rate, _price_at(p, "import", 2, 15), places=2)
+
+    def test_a_reading_taken_just_after_the_half_hour_takes_one_price(self):
+        p = _priced_plugin()
+        _readings(p, [(_epoch(0, 0, 20), 100.0, 0.0, 0.0),
+                      (_epoch(4, 31, 40), 100.0, 0.0, 0.0),
+                      (_epoch(5, 1, 40), 104.0, 0.0, 0.0),
+                      (_epoch(0, 0, 20, day=19), 104.0, 0.0, 0.0)])
+        _halfhours(p, [("04:30:00", "05:00:00", 4.0, 0.0, 0.0)])
+        with patch.object(plugin, "log"):
+            rate = p._import_rate_for_day_p(DAY)
+        self.assertNotAlmostEqual(_price_at(p, "import", 4, 45), _price_at(p, "import", 5), places=1)
+        self.assertAlmostEqual(rate, _price_at(p, "import", 4, 45), places=4)
 
     def test_without_readings_the_half_hour_record_still_answers(self):
         p = _priced_plugin()
@@ -261,6 +273,14 @@ class TestSettledDaysFromOctopusReadings(unittest.TestCase):
         self.assertEqual(row["import_rate_basis"], "metered")
         self.assertEqual(row["elec_unit_cost_gbp"], round(8.5 * self._expected(p) / 100.0, 2))
         self.assertEqual(p.octopus.get_import_kwh_for_date.call_count, 1)
+
+    def test_without_an_export_meter_a_priced_import_is_not_asked_for_again(self):
+        p = self._plugin()
+        self._history(p, [self._row(cost_settled=True, import_rate_basis="metered")])
+        with patch.object(plugin, "log"), \
+             patch.object(plugin, "_local_today_str", return_value="2026-12-01"):
+            self.assertEqual(p._price_settled_days_from_readings(), 0)
+        p.octopus.get_import_kwh_for_date.assert_not_called()
 
 
 def _ledger_with(credit_days):
