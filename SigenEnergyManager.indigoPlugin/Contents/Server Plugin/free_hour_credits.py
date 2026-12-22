@@ -472,6 +472,37 @@ def _attach(ledger, claim, credit, amount, hour_id):
         entry["hour"] = hour_id
     claim["credits"].append(entry)
     ledger["assigned_credit_keys"].append(credit_key(credit))
+    # The day of the free hour it paid for, kept for ever: the claim is not.
+    ledger.setdefault("credit_days", {})[credit_key(credit)] = claim["date"]
+
+
+def credit_days(ledger):
+    """{credit key: day of the free hour it paid for}, where that is known."""
+    out = {credit_key(c): day
+           for day, claim in (ledger.get("claims") or {}).items()
+           for c in claim.get("credits", [])}
+    out.update(ledger.get("credit_days") or {})
+    return out
+
+
+def credit_pence_by_day(ledger):
+    """({day: pence}, days to set): each counted credit on the day of its free
+    hour, or the day it was paid where that is not known. The second value also
+    holds every paid day, because a credit can move off it when its hour is
+    learnt, and that day must then lose it."""
+    days, totals, touched = credit_days(ledger), {}, set()
+    for key in ledger.get("assigned_credit_keys") or []:
+        parts = str(key).split("|")
+        if len(parts) != 3:
+            continue
+        try:
+            pence = int(parts[1])
+        except ValueError:
+            continue
+        day = days.get(key, parts[0])
+        totals[day] = totals.get(day, 0) + pence
+        touched.update((day, parts[0]))
+    return totals, touched
 
 
 def status(claim, now):
@@ -522,6 +553,8 @@ def prune(ledger, now):
             settled = ledger.setdefault("settled_hours", {})
             for hid in claim.get("hours", {}):
                 settled[hid] = day
+            for c in claim.get("credits", []):
+                ledger.setdefault("credit_days", {}).setdefault(credit_key(c), day)
             del ledger["claims"][day]
     # An hour past the look-back cannot be recorded again, so it needs no remembering.
     forget = (now - timedelta(days=CLAIM_LOOKBACK_DAYS + 1)).strftime("%Y-%m-%d")

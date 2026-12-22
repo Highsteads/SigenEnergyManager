@@ -1043,6 +1043,7 @@ class OctopusAPI:
         total = 0.0
         slots = 0
         latest_end = None
+        readings = []          # (start, end, value) in UTC, for pricing each half hour
         for interval in intervals:
             try:
                 v = float(interval.get("consumption", 0))
@@ -1052,6 +1053,13 @@ class OctopusAPI:
                 slots += 1
             except (TypeError, ValueError):
                 continue
+            try:
+                a, b = (datetime.fromisoformat(str(interval.get(k, "")).replace("Z", "+00:00"))
+                        for k in ("interval_start", "interval_end"))
+                if a.tzinfo is not None and b.tzinfo is not None:
+                    readings.append((a.astimezone(timezone.utc), b.astimezone(timezone.utc), v))
+            except (TypeError, ValueError):
+                pass
             try:
                 e = datetime.fromisoformat(
                     str(interval.get("interval_end", "")).replace("Z", "+00:00"))
@@ -1071,7 +1079,8 @@ class OctopusAPI:
                         and latest_end >= day_end - timedelta(minutes=90))
         except TypeError:   # naive/aware mismatch on the no-tz fallback path
             complete = slots >= 40
-        return {"value": round(total, 3), "slots": slots, "complete": complete}
+        return {"value": round(total, 3), "slots": slots, "complete": complete,
+                "readings": readings}
 
     def get_export_kwh_for_date(self, date_str, export_mpan, export_serial):
         """Sum all half-hourly export readings for one local (Europe/London) day.
@@ -1093,6 +1102,8 @@ class OctopusAPI:
         out = {"kwh": r["value"], "slots": r["slots"]}
         if "complete" in r:
             out["complete"] = r["complete"]
+        if r.get("readings"):
+            out["readings"] = r["readings"]
         return out
 
     def get_import_kwh_for_date(self, date_str):
@@ -1115,6 +1126,8 @@ class OctopusAPI:
         out = {"kwh": r["value"], "slots": r["slots"]}
         if "complete" in r:
             out["complete"] = r["complete"]
+        if r.get("readings"):
+            out["readings"] = r["readings"]
         return out
 
     def get_gas_kwh_for_date(self, date_str):

@@ -41,7 +41,10 @@ class AccountingMixin:
         if econ is None or econ.data_dir != data_dir or econ.octopus is not octo:
             econ = Economics(getattr(self, "data_dir", None),
                              octopus=octo, logger=self.logger,
-                             now_fn=lambda: _london_now())
+                             now_fn=lambda: _london_now(),
+                             price_readings=lambda side, day, readings:
+                                 self._metered_rate_p(side, day, readings),
+                             export_day=lambda day: self._export_day_readings(day))
             self._economics_impl = econ
         return econ
 
@@ -444,6 +447,10 @@ class AccountingMixin:
                 except Exception as exc:
                     self.logger.debug(f"[Energy] could not mark the energy blocks due: {exc}")
         de.observe(readings, read_at, today, soc_pct=soc, recovery=recovery, fresh=fresh)
+        try:
+            self._note_money_reading()
+        except Exception as exc:                            # noqa: BLE001
+            self.logger.debug(f"[Economics] meter reading not kept: {exc!r}")
         if de.last_backwards:
             log(f"[Energy] Lifetime counter went BACKWARDS for {', '.join(de.last_backwards)} "
                 f"- the plant re-based it; re-anchored from here, so today's figure for it "
@@ -823,7 +830,8 @@ class AccountingMixin:
                 raise
             except Exception:                           # noqa: BLE001
                 _fin = None
-            prefetched = {"financials": _fin}
+            prefetched = {"financials": _fin,
+                          "import_prices": self._prices_for_day(self.store["today_date"])}
         with self._state_lock:
             ran = self._check_midnight_impl(prefetched=prefetched)
         if ran and prefetched is not None:
@@ -1189,6 +1197,23 @@ class AccountingMixin:
             _as_float(self.pluginPrefs.get("batteryCapacityKwh"), BATTERY_CAPACITY_KWH),
             self._cheapest_import_rate_p(date_str, day_rate_p, is_today))
 
+    def _prices_for_day(self, date_str):
+        """The import prices published for one day, or None. Never raises."""
+        try:
+            return self.octopus.get_import_prices_for_day(date_str) if self.octopus else None
+        except Exception as exc:                            # noqa: BLE001
+            self.logger.debug(f"[Economics] prices for {date_str}: {exc!r}")
+            return None
+
+    @staticmethod
+    def _one_price_p(prices):
+        """The day's price where it has only one, else None."""
+        try:
+            values = {round(float(p), 4) for _a, _b, p in prices or []}
+        except (TypeError, ValueError):
+            return None
+        return values.pop() if len(values) == 1 else None
+
     def _write_daily_history(self, date_str, prefetched=None):
         """Append today's totals to the all-time daily history.
 
@@ -1219,8 +1244,16 @@ class AccountingMixin:
         # half times as much at 17:00 as at 03:00.
         export_rate_p, export_rate_basis = self._export_rate_and_basis(
             date_str, export_rate_p)
+        # The single price published for the day being recorded, never the price
+        # in force now: after midnight that can already be the new day's.
+        if prefetched is not None and "import_prices" in prefetched:
+            prices = prefetched["import_prices"]
+        else:
+            prices = self._prices_for_day(date_str)
         import_rate_p, import_rate_basis = self._import_rate_and_basis(
-            date_str, (self.latest_rates_data or {}).get("tracker", {}).get("today_p"))
+            date_str, self._one_price_p(prices))
+        if import_rate_p is None:
+            import_rate_basis = "estimated"
         # 5.148.0: what this day's own use would have cost a kWh from the grid
         # alone, kept with the day like the other two rates.
         grid_only_rate_p, grid_only_rate_basis = self._grid_only_rate_and_basis(
@@ -1444,6 +1477,12 @@ class AccountingMixin:
                 except Exception as e:
                     log(f"Cannot write daily history: {e}", level="ERROR")
 
+        # A free-hour credit already counted for this day goes on its new row.
+        try:
+            self._write_free_credits_to_history()
+        except Exception as exc:                            # noqa: BLE001
+            self.logger.debug(f"[FreeHour] credits not put on the daily record: {exc!r}")
+
         # Reset daily counters
         self.store["had_import_today"]   = False
         self.store["export_count_today"] = 0
@@ -1594,6 +1633,52 @@ class AccountingMixin:
                     con.close()
                 except sqlite3.Error:
                     pass
+
+    def _init_money_readings(self):
+        """The lifetime counters as they stood at each clock half hour, so that
+        money can be priced between them. For show: no decision reads it."""
+        con = None
+        try:
+            con = sqlite3.connect(os.path.join(self.data_dir, "energy_timeseries.db"),
+                                  timeout=5.0)
+            con.execute("CREATE TABLE IF NOT EXISTS money_readings (read_at REAL PRIMARY KEY, "
+                        "grid_import REAL, grid_export REAL, home REAL)")
+            con.commit()
+        finally:
+            if con is not None:
+                con.close()
+
+    def _note_money_reading(self):
+        """Keep the first reading of all three counters in each half hour."""
+        latest = getattr(getattr(self, "daily_energy", None), "latest", None) or {}
+        keys = ("gridImport", "gridExport", "home")
+        if any(k not in latest for k in keys):
+            return
+        read = {k: (float(latest[k]["read_at"]), float(latest[k]["kwh"])) for k in keys}
+        bucket = int(min(t for t, _v in read.values()) // 1800)
+        last = self.store.get("money_reading_bucket")
+        if last is not None and bucket <= last:
+            return
+        con = None
+        try:
+            if last is None:
+                self._init_money_readings()
+            con = sqlite3.connect(os.path.join(self.data_dir, "energy_timeseries.db"),
+                                  timeout=5.0)
+            if last is None:
+                row = con.execute("SELECT read_at FROM money_readings "
+                                  "ORDER BY read_at DESC LIMIT 1").fetchone()
+                if row and bucket <= int(row[0] // 1800):
+                    self.store["money_reading_bucket"] = int(row[0] // 1800)
+                    return
+            con.execute("INSERT OR REPLACE INTO money_readings VALUES (?,?,?,?)",
+                        (read["gridImport"][0], read["gridImport"][1],
+                         read["gridExport"][1], read["home"][1]))
+            con.commit()
+            self.store["money_reading_bucket"] = bucket
+        finally:
+            if con is not None:
+                con.close()
 
     def _log_halfhourly_to_db(self):
         # v5.45.0: reads/advances store anchors — locked (local sqlite, fast).
@@ -2237,18 +2322,19 @@ class AccountingMixin:
             # The import side, only where the row carries its own rate: the settle
             # fell back to the ledger rate for a row without one, and that stands.
             unit_cost = float(rec.get("import_kwh_octo")) * float(rec.get("rate_today_p")) / 100.0
-            bill = (unit_cost + float(rec.get("elec_standing_gbp") or 0.0)
-                    + float(rec.get("gas_unit_cost_gbp") or 0.0)
-                    + float(rec.get("gas_standing_gbp") or 0.0))
+            bill = sum(Economics._pence(v) for v in (
+                unit_cost, rec.get("elec_standing_gbp"), rec.get("gas_unit_cost_gbp"),
+                rec.get("gas_standing_gbp"))) / 100
             update["elec_unit_cost_gbp"]   = round(unit_cost, 2)
-            update["whole_house_bill_gbp"] = round(bill, 2)
+            update["whole_house_bill_gbp"] = bill
         except (TypeError, ValueError):
             pass
-        revenue = exp_kwh * exp_p / 100.0
+        revenue = Economics._pence(exp_kwh * exp_p / 100.0)
+        net     = revenue - Economics._pence(bill)
         update.update({
-            "export_revenue_gbp": round(revenue, 2),
-            "wh_net_gbp":         round(revenue - bill, 2),
-            "covered":            bool(revenue >= bill),
+            "export_revenue_gbp": revenue / 100,
+            "wh_net_gbp":         net / 100,
+            "covered":            net >= 0,
         })
         rec.update(update)
 

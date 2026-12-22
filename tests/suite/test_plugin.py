@@ -770,9 +770,11 @@ class TestWholeHouseCard(unittest.TestCase):
         c = plugin.Plugin._wh_card_from_row(self.SETTLED)
         self.assertEqual(c["electric_gbp"], 0.64)     # 0.02 + 0.62
         self.assertEqual(c["gas_gbp"], 0.82)          # 0.53 + 0.29
-        self.assertEqual(c["bill_gbp"], 1.45)
+        # The saved 1.45 was added up from unrounded parts. The parts on show
+        # make 1.46, so that is the bill.
+        self.assertEqual(c["bill_gbp"], 1.46)
         self.assertEqual(c["export_gbp"], 4.42)
-        self.assertEqual(c["net_gbp"], 2.97)
+        self.assertEqual(c["net_gbp"], 2.96)
         self.assertTrue(c["covered"])
         self.assertFalse(c["provisional"])
         self.assertFalse(c["gas_estimated"])
@@ -962,7 +964,7 @@ class TestWholeHouseSummary(unittest.TestCase):
         return {"date": date, "month": date[:7], "cost_settled": True,
                 "whole_house_bill_gbp": bill, "export_revenue_gbp": exp,
                 "wh_net_gbp": round(exp - bill, 2), "covered": covered, "gas_kwh": 8.0,
-                "elec_unit_cost_gbp": 0.02, "elec_standing_gbp": 0.62,
+                "elec_unit_cost_gbp": 0.02, "elec_standing_gbp": round(bill - 0.84, 2),
                 "gas_unit_cost_gbp": 0.53, "gas_standing_gbp": 0.29}
 
     def test_today_provisional_balance_and_yesterday(self):
@@ -3441,7 +3443,8 @@ class TestPeriodKwhTotals(unittest.TestCase):
         recs = [
             {"date": day, "home_kwh": 10.0, "grid_import_kwh": 2.0,
              "grid_export_kwh": 5.0, "gas_kwh": 3.0, "rate_today_p": 26.271},
-            # No rate at all — skipped for cost, so must be skipped for kWh.
+            # No rate at all: its import cost is unknown, so its import kWh are
+            # left out. Its export is known and counted.
             {"date": day, "home_kwh": 99.0, "grid_import_kwh": 99.0,
              "grid_export_kwh": 99.0, "gas_kwh": 99.0},
         ]
@@ -3450,8 +3453,9 @@ class TestPeriodKwhTotals(unittest.TestCase):
         self.assertIn("import_kwh", month)
         self.assertEqual(month["days"], 1)
         self.assertAlmostEqual(month["import_kwh"], 2.0, places=3)
-        self.assertAlmostEqual(month["export_kwh"], 5.0, places=3)
+        self.assertAlmostEqual(month["export_kwh"], 104.0, places=3)
         self.assertAlmostEqual(month["gas_kwh"], 3.0, places=3)
+        self.assertTrue(month["incomplete"])
 
 
 class TestVppEndsOnStoredWindow(unittest.TestCase):

@@ -107,7 +107,8 @@ class TestHalfHourlyApi(unittest.TestCase):
     def test_free_hour_credits_skip_malformed_keys(self):
         out = self.p.get_dashboard_halfhourly(days=30)
         self.assertEqual(out["free_hour_credits"],
-                         [{"date": "2026-10-04", "pence": 299, "reason": "WEEKEND_HAPPY_HOUR"}])
+                         [{"date": "2026-10-04", "pence": 299, "reason": "WEEKEND_HAPPY_HOUR",
+                           "for": None}])
 
     def test_axle_payments_listed_whole(self):
         with open(os.path.join(self.tmp.name, "vpp_ledger.json"), "w") as f:

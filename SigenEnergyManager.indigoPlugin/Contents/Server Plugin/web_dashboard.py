@@ -389,14 +389,15 @@ class _DashboardHandler(http.server.BaseHTTPRequestHandler):
             # compares against the same week LAST year, probing day offsets 364-370
             # back from the newest record — a 365 cap returns at most one of those
             # seven days, so the year column could never unlock however long the
-            # history grew. 800 leaves room for a two-year comparison later.
-            days = self._int_param("days", 30, 1, 800)
+            # history grew. The Savings page asks for everything, and neither file
+            # is ever pruned: 36600 is a hundred years.
+            days = self._int_param("days", 30, 1, 36600)
             self._send_api(lambda: self._plugin_ref.get_dashboard_daily(days=days))
 
         elif path == "/api/halfhourly":
             # 5.146.0: every half-hourly slot for the Dashboards Savings page,
             # which needs months of them where /api/history stops at a week.
-            days = self._int_param("days", 30, 1, 800)
+            days = self._int_param("days", 30, 1, 36600)
             self._send_api(lambda: self._plugin_ref.get_dashboard_halfhourly(days=days))
 
         elif path == "/api/export-sync":

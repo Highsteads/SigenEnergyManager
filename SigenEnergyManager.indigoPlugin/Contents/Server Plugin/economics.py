@@ -34,6 +34,7 @@ rates, so an absent field is the normal case rather than an edge one.
 import json
 import logging
 import os
+import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone   # noqa: F401  (used by moved code)
 
@@ -125,8 +126,20 @@ class Economics:
     COST_SETTLE_MAX_DAYS_PER_CYCLE = 2
     COST_SETTLE_MIN_SLOTS   = 46   # require a (near-)complete electricity day (of 48)
     COST_SETTLE_MAX_MISSING = 2    # ...i.e. at most 2 half-hours short of the real day
+    # A day Octopus has still not completed after this long is settled with the
+    # missing half hours taken from the plugin's own record.
+    COST_FILL_AFTER_DAYS  = 7
+    COST_FILL_MIN_SLOTS   = 40
+    COST_OLD_DAYS         = 120    # how far back an unsettled day is still looked at
+    COST_SAY_AFTER_DAYS   = 3      # a day this old and still unsettled says why
 
-    def __init__(self, data_dir, octopus=None, logger=None, now_fn=None):
+    def __init__(self, data_dir, octopus=None, logger=None, now_fn=None,
+                 price_readings=None, export_day=None):
+        # price_readings(side, date, [(start, end, kWh)]) -> pence a kWh or None;
+        # export_day(date) -> Octopus's export readings for the day, or None.
+        # Both come from the plugin, which knows the tariff. None: not done.
+        self._price_readings = price_readings
+        self._export_day     = export_day
         self.data_dir  = data_dir
         self.octopus   = octopus
         self.logger    = logger or logging.getLogger("SigenEnergyManager.Economics")
@@ -180,6 +193,12 @@ class Economics:
         return g if g > 0 else import_rate_p
 
     @staticmethod
+    def _pence(gbp):
+        """Pounds as whole pence. Every total is added up from these, so that the
+        figures on show always make the total beside them."""
+        return int(round(round(float(gbp or 0.0), 2) * 100))
+
+    @staticmethod
     def _compute_daily_economics(home_kwh, import_kwh, export_kwh,
                                  import_rate_p, export_rate_p,
                                  grid_only_rate_p=None):
@@ -218,10 +237,12 @@ class Economics:
         import_cost_p   = import_kwh * import_rate_p
         export_rev_p    = export_kwh * export_rate_p
         no_solar_cost_p = home_kwh   * grid_only_p
-        net_p           = export_rev_p - import_cost_p
-        benefit_p       = no_solar_cost_p - import_cost_p + export_rev_p
         def _gbp(p):
             return round(p / 100.0, 2)
+        cost, earned, grid_only_cost = (
+            Economics._pence(_gbp(v)) for v in (import_cost_p, export_rev_p, no_solar_cost_p))
+        net_p           = earned - cost
+        benefit_p       = grid_only_cost - cost + earned
         return {
             "import_rate_p":      round(float(import_rate_p), 2),
             "export_rate_p":      round(float(export_rate_p), 2),
@@ -319,31 +340,51 @@ class Economics:
         es = (elec_standing_p / 100.0) if elec_standing_p is not None else 0.0
         gu = (gas_kwh * gas_unit_p / 100.0) if (gas_kwh is not None and gas_unit_p is not None) else 0.0
         gs = (gas_standing_p / 100.0) if gas_standing_p is not None else 0.0
-        bill = eu + es + gu + gs
+        eu_p, es_p, gu_p, gs_p = (Economics._pence(v) for v in (eu, es, gu, gs))
+        bill_p = eu_p + es_p + gu_p + gs_p
         # `is None` not truthiness — a genuine 0p export rate is a real rate,
         # and the old test silently swapped it for 12p.
         er   = export_rate_p if export_rate_p is not None else DEFAULT_EXPORT_RATE_P
-        exp  = (export_kwh or 0.0) * er / 100.0
+        exp_p = Economics._pence((export_kwh or 0.0) * er / 100.0)
         return {
             # The kWh these costs were computed FROM, carried alongside them so
             # a consumer cannot pair a live cost with a stale volume.
             "import_kwh":            import_kwh,
             "export_kwh":            export_kwh,
             "gas_kwh":               gas_kwh,
-            "electric_unit_gbp":     None if rate_missing else round(eu, 2),
-            "electric_standing_gbp": round(es, 2),
-            "electric_gbp":          None if rate_missing else round(eu + es, 2),
-            "gas_unit_gbp":          round(gu, 2),
-            "gas_standing_gbp":      round(gs, 2),
-            "gas_gbp":               round(gu + gs, 2),
-            "bill_gbp":              None if rate_missing else round(bill, 2),
-            "export_gbp":            round(exp, 2),
-            "net_gbp":               None if rate_missing else round(exp - bill, 2),
-            "covered":               None if rate_missing else bool(exp >= bill),
+            "electric_unit_gbp":     None if rate_missing else eu_p / 100,
+            "electric_standing_gbp": es_p / 100,
+            "electric_gbp":          None if rate_missing else (eu_p + es_p) / 100,
+            "gas_unit_gbp":          gu_p / 100,
+            "gas_standing_gbp":      gs_p / 100,
+            "gas_gbp":               (gu_p + gs_p) / 100,
+            "bill_gbp":              None if rate_missing else bill_p / 100,
+            "export_gbp":            exp_p / 100,
+            "net_gbp":               None if rate_missing else (exp_p - bill_p) / 100,
+            "covered":               None if rate_missing else exp_p >= bill_p,
             "rate_missing":          rate_missing,
             "provisional":           provisional,
             "gas_estimated":         gas_estimated,
         }
+
+    @staticmethod
+    def _free_credit_gbp(rec):
+        """The free-hour money Octopus paid back for this day, or 0.0."""
+        try:
+            return float(rec.get("free_credit_gbp") or 0.0)
+        except (TypeError, ValueError, AttributeError):
+            return 0.0
+
+    @staticmethod
+    def _with_free(export_gbp, bill_gbp, free_gbp):
+        """The card fields a free-hour credit changes. {} where there is none."""
+        if not free_gbp:
+            return {}
+        out = {"free_gbp": round(free_gbp, 2)}
+        if export_gbp is not None and bill_gbp is not None:
+            net = round(float(export_gbp) - float(bill_gbp) + free_gbp, 2)
+            out.update(net_gbp=net, covered=net >= 0)
+        return out
 
     @staticmethod
     def _wh_card_from_row(rec):
@@ -351,9 +392,21 @@ class Economics:
         if not rec or not rec.get("cost_settled"):
             return None
         eu = rec.get("elec_unit_cost_gbp") or 0.0
+        free = Economics._free_credit_gbp(rec)
         es = rec.get("elec_standing_gbp")  or 0.0
         gu = rec.get("gas_unit_cost_gbp")  or 0.0
         gs = rec.get("gas_standing_gbp")   or 0.0
+        eu_p, es_p, gu_p, gs_p = (Economics._pence(v) for v in (eu, es, gu, gs))
+        bill = (eu_p + es_p + gu_p + gs_p) / 100
+        if all(rec.get(k) is None for k in ("elec_unit_cost_gbp", "elec_standing_gbp",
+                                            "gas_unit_cost_gbp", "gas_standing_gbp")):
+            bill = rec.get("whole_house_bill_gbp")    # no parts to add up: unknown stays so
+        export = rec.get("export_revenue_gbp")
+        if export is None or bill is None:
+            net, covered = None, rec.get("covered")
+        else:
+            net = (Economics._pence(export) - Economics._pence(bill)) / 100
+            covered = net >= 0
         return {
             # The kWh the settle step actually PRICED — import_kwh_octo, not
             # grid_import_kwh.  Publishing any other figure beside these costs
@@ -362,16 +415,17 @@ class Economics:
             "import_kwh":            rec.get("import_kwh_octo"),
             "export_kwh":            rec.get("grid_export_kwh"),
             "gas_kwh":               rec.get("gas_kwh"),
-            "electric_unit_gbp":     round(eu, 2),
-            "electric_standing_gbp": round(es, 2),
-            "electric_gbp":          round(eu + es, 2),
-            "gas_unit_gbp":          round(gu, 2),
-            "gas_standing_gbp":      round(gs, 2),
-            "gas_gbp":               round(gu + gs, 2),
-            "bill_gbp":              rec.get("whole_house_bill_gbp"),
-            "export_gbp":            rec.get("export_revenue_gbp"),
-            "net_gbp":               rec.get("wh_net_gbp"),
-            "covered":               rec.get("covered"),
+            "electric_unit_gbp":     eu_p / 100,
+            "electric_standing_gbp": es_p / 100,
+            "electric_gbp":          (eu_p + es_p) / 100,
+            "gas_unit_gbp":          gu_p / 100,
+            "gas_standing_gbp":      gs_p / 100,
+            "gas_gbp":               (gu_p + gs_p) / 100,
+            "bill_gbp":              bill,
+            "export_gbp":            export,
+            "net_gbp":               net,
+            "covered":               covered,
+            **Economics._with_free(export, bill, free),
             "provisional":           False,
             "gas_estimated":         False,
         }
@@ -416,10 +470,130 @@ class Economics:
         es_p          = _f(rec.get("elec_standing_p_day"), elec_standing_p)
         gu_p          = _f(rec.get("gas_unit_p_day"), gas_unit_p)
         gs_p          = _f(rec.get("gas_standing_p_day"), gas_standing_p)
-        return Economics._wh_build_card(imp_kwh, exp_kwh, elec_unit_p, export_rate_p,
-                                   es_p, gas_est_kwh, gu_p, gs_p,
-                                   provisional=True,
-                                   gas_estimated=(gas_est_kwh is not None and has_gas))
+        card = Economics._wh_build_card(imp_kwh, exp_kwh, elec_unit_p, export_rate_p,
+                                        es_p, gas_est_kwh, gu_p, gs_p,
+                                        provisional=True,
+                                        gas_estimated=(gas_est_kwh is not None and has_gas))
+        card.update(Economics._with_free(card["export_gbp"], card["bill_gbp"],
+                                         Economics._free_credit_gbp(rec)))
+        return card
+
+    def _fill_missing_halfhours(self, date_str, readings, column):
+        """(readings with the missing half hours added from the plugin's own
+        record, how many), or None unless that record covers every one of them.
+        `column` is grid_import_kwh or grid_export_kwh, never from input."""
+        try:
+            d = datetime.strptime(date_str, "%Y-%m-%d")
+            start = london_time.london_localise(d).astimezone(timezone.utc)
+            end   = london_time.london_localise(d + timedelta(days=1)).astimezone(timezone.utc)
+        except (AttributeError, TypeError, ValueError):
+            return None
+        have = {a for a, _b, _v in readings or []}
+        missing = []
+        at = start
+        while at < end:
+            if at not in have:
+                missing.append((at, at + timedelta(minutes=30)))
+            at += timedelta(minutes=30)
+        if not missing:
+            return list(readings), 0
+        con = None
+        try:
+            con = sqlite3.connect(os.path.join(self.data_dir, "energy_timeseries.db"),
+                                  timeout=5.0)
+            # From the evening before: a row can begin before midnight.
+            rows = con.execute(
+                f"SELECT slot_start, slot_end, {column} FROM halfhourly "
+                f"WHERE slot_start >= ? AND slot_start < ?",
+                ((d - timedelta(days=1)).strftime("%Y-%m-%dT00:00:00"),
+                 (d + timedelta(days=1)).strftime("%Y-%m-%dT00:00:00"))).fetchall()
+        except sqlite3.Error as exc:
+            self.logger.debug(f"[CostSettle] own record for {date_str}: {exc}")
+            return None
+        finally:
+            if con is not None:
+                con.close()
+        own = []
+        for a, b, kwh in rows:
+            try:
+                a, b = (london_time.london_localise(
+                    datetime.strptime(str(x), "%Y-%m-%dT%H:%M:%S")).astimezone(timezone.utc)
+                        for x in (a, b))
+                if b > a:
+                    own.append((a, b, float(kwh)))
+            except (AttributeError, TypeError, ValueError):
+                continue
+        out = list(readings or [])
+        for a, b in missing:
+            covered = kwh = 0.0
+            for x, y, value in own:
+                overlap = (min(b, y) - max(a, x)).total_seconds()
+                if overlap > 0:
+                    covered += overlap
+                    kwh     += value * overlap / (y - x).total_seconds()
+            if covered < (b - a).total_seconds() - 5:
+                return None
+            out.append((a, b, kwh))
+        return sorted(out), len(missing)
+
+    def _day_slot_count(self, date_str):
+        """The half hours in a local day: 48, 46 or 50."""
+        return self._settle_min_slots(date_str) + self.COST_SETTLE_MAX_MISSING
+
+    def _metered_fields(self, date_str, import_readings):
+        """The day's two rates from Octopus's own half hours, each at its own
+        price: {} where that cannot be done, and the export pair only when the
+        export readings are all in. The kWh the money is worked on do not change."""
+        out = {}
+        if self._price_readings is None:
+            return out
+        rate = self._price_readings("import", date_str, import_readings)
+        if rate is not None:
+            out.update(rate_today_p=rate, import_rate_basis="metered")
+        try:
+            export = self._export_day(date_str) if self._export_day else None
+        except Exception as exc:                            # noqa: BLE001
+            self.logger.debug(f"[CostSettle] export readings for {date_str}: {exc!r}")
+            export = None
+        readings = None
+        if export and export.get("readings"):
+            if (export.get("complete") is not False
+                    and export.get("slots", 0) >= self._settle_min_slots(date_str)):
+                readings = export["readings"]
+            elif self._age_days(date_str) >= self.COST_FILL_AFTER_DAYS \
+                    and export.get("slots", 0) >= self.COST_FILL_MIN_SLOTS:
+                filled = self._fill_missing_halfhours(date_str, export["readings"],
+                                                      "grid_export_kwh")
+                readings = filled[0] if filled else None
+        if readings:
+            rate = self._price_readings("export", date_str, readings)
+            if rate is not None:
+                out.update(export_rate_p=rate, export_rate_basis="metered")
+        return out
+
+    def _age_days(self, date_str):
+        try:
+            return (self._today() - datetime.strptime(date_str, "%Y-%m-%d").date()).days
+        except (TypeError, ValueError):
+            return 0
+
+    def _metered_fields_for_settled(self, date_str, rec):
+        """_metered_fields for a day already settled: its import readings are
+        asked for again, and must be all in."""
+        imp = self.octopus.get_import_kwh_for_date(date_str)
+        if not imp:
+            return {}
+        readings = imp.get("readings")
+        if (imp.get("complete") is False
+                or imp.get("slots", 0) < self._settle_min_slots(date_str)):
+            # Only a day that was settled with half hours of our own.
+            if not rec.get("cost_filled_halfhours"):
+                return {}
+            filled = self._fill_missing_halfhours(date_str, readings, "grid_import_kwh")
+            if not filled:
+                return {}
+            readings = filled[0]
+        return self._metered_fields(date_str, readings)
 
     def _current_elec_standing_p(self):
         """Today's electricity standing charge in pence/day, or None.
@@ -444,9 +618,9 @@ class Economics:
         """Read yesterday's totals from daily_history.json and compute economics.
 
         Returns (economics_dict, date_str) or (None-econ-dict, "").
-        Uses the rate_today_p recorded in yesterday's history entry; falls
-        back to today's live rate if that field is empty (older entries
-        pre-rate-recording).
+        Uses the rate_today_p recorded in yesterday's history entry. A day with
+        no price of its own is unknown: today's price is never used for it
+        (fallback_import_rate_p is accepted and not used).
 
         `finish(card, row)`, when given, completes the card from the history row
         it was built from.
@@ -476,9 +650,7 @@ class Economics:
                 rate_p = r
         except (TypeError, ValueError):
             pass
-        unpriced = self._banded_day_without_a_price(yest)
-        if rate_p is None and not unpriced:
-            rate_p = fallback_import_rate_p   # may also be None
+        unpriced = rate_p is None
         # Use yesterday's own saved export rate if present (v5.7+);
         # fall back to today's live export rate for older records.
         yest_export_p = export_rate_p
@@ -489,9 +661,8 @@ class Economics:
         except (TypeError, ValueError):
             pass
         if unpriced:
-            # Audit of batch E: a banded day recorded with no import price is NOT
-            # valued at the rate in force now (one band, for a day that ran
-            # through several). Its import cost and everything worked out from
+            # A day recorded with no import price is NOT valued at the rate in
+            # force now. Its import cost and everything worked out from
             # it stay unknown; the export income, which is known, is shown.
             card = self._compute_daily_economics(0, 0, 0, None, yest_export_p)
             try:
@@ -502,6 +673,8 @@ class Economics:
             except (TypeError, ValueError):
                 pass
             card["import_price_unknown"] = True
+            if self._free_credit_gbp(yest):
+                card["free_gbp"] = self._free_credit_gbp(yest)
             return (finish(card, yest) if finish else card), date_str
         card = self._compute_daily_economics(
             home_kwh      = float(yest.get("home_kwh",       0.0) or 0.0),
@@ -512,6 +685,12 @@ class Economics:
             grid_only_rate_p = (self._row_grid_only_rate_p(yest, rate_p)
                                 if rate_p is not None else None),
         )
+        free = self._free_credit_gbp(yest)
+        if free:
+            card["free_gbp"] = free
+            for key in ("net_today_gbp", "solar_benefit_gbp"):
+                if card.get(key) is not None:
+                    card[key] = round(card[key] + free, 2)
         return (finish(card, yest) if finish else card), date_str
 
     def _whole_house_summary(self, import_rate_p, export_rate_p,
@@ -599,9 +778,14 @@ class Economics:
                 return settled_card
             if rec is None:
                 return None
+            # No unit price is passed in: a past day is priced from its own row.
             return self._wh_provisional_from_row(
                 rec, elec_standing_p, gas_unit_p, gas_standing_p,
-                gas_est_kwh, fin_elec_unit_p, has_gas=has_gas)
+                gas_est_kwh, None, has_gas=has_gas)
+
+        # A meter that reads in m3 is turned into kWh by one set factor, and
+        # Octopus bills from one that changes a little each month.
+        about_gas = has_gas and getattr(self.octopus, "gas_unit", None) == "m3"
 
         # ---- Yesterday + day before ----
         y_str = (today - timedelta(days=1)).strftime("%Y-%m-%d")
@@ -632,13 +816,20 @@ class Economics:
                     elec_standing_p, gas_est_kwh, gas_unit_p, gas_standing_p,
                     provisional=True, gas_estimated=(gas_est_kwh is not None and has_gas))
 
+        if about_gas:
+            for key in ("yesterday", "day_before", "today"):
+                if out.get(key):
+                    out[key]["gas_estimated_factor"] = True
+
         # ---- Month to date (settled rows this month) ----
         m_rows = [r for r in settled if (r.get("month") == month_pref
                                          or str(r.get("date", "")).startswith(month_pref))]
         if m_rows:
-            bill_sum = sum(float(r.get("whole_house_bill_gbp") or 0.0) for r in m_rows)
-            exp_sum  = sum(float(r.get("export_revenue_gbp")   or 0.0) for r in m_rows)
-            covered_days = sum(1 for r in m_rows if r.get("covered"))
+            cards    = [self._wh_card_from_row(r) for r in m_rows]
+            bill_sum = sum(float(c["bill_gbp"] or 0.0) for c in cards)
+            exp_sum  = sum(float(c["export_gbp"] or 0.0) for c in cards)
+            free_sum = sum(c.get("free_gbp") or 0.0 for c in cards)
+            covered_days = sum(1 for c in cards if c["covered"])
             def _kwh_sum(key):
                 total = 0.0
                 for r in m_rows:
@@ -651,8 +842,8 @@ class Economics:
             out["month"] = {
                 "bill_gbp":   round(bill_sum, 2),
                 "export_gbp": round(exp_sum, 2),
-                "net_gbp":    round(exp_sum - bill_sum, 2),
-                "in_credit":  bool(exp_sum >= bill_sum),
+                "net_gbp":    round(exp_sum - bill_sum + free_sum, 2),
+                "in_credit":  bool(round(exp_sum - bill_sum + free_sum, 2) >= 0),
                 "days":       len(m_rows),
                 # Same rows, same keys the settle step priced — so the month's
                 # kWh and its £ are always the same set of days.
@@ -660,6 +851,8 @@ class Economics:
                 "export_kwh": _kwh_sum("grid_export_kwh"),
                 "gas_kwh":    _kwh_sum("gas_kwh"),
             }
+            if free_sum:
+                out["month"]["free_gbp"] = round(free_sum, 2)
             out["self_funded"] = {
                 "covered_days": covered_days,
                 "settled_days": len(m_rows),
@@ -667,14 +860,14 @@ class Economics:
 
         # ---- 30-day bill-vs-export series ----
         recent = sorted(settled, key=lambda x: x.get("date", ""))[-30:]
-        out["series30"] = [
-            {
-                "date":   r.get("date"),
-                "bill":   round(float(r.get("whole_house_bill_gbp") or 0.0), 2),
-                "export": round(float(r.get("export_revenue_gbp")   or 0.0), 2),
-            }
-            for r in recent
-        ]
+        for r in recent:
+            card = self._wh_card_from_row(r)
+            day = {"date":   r.get("date"),
+                   "bill":   round(float(card["bill_gbp"] or 0.0), 2),
+                   "export": round(float(card["export_gbp"] or 0.0), 2)}
+            if card.get("free_gbp"):
+                day["free"] = card["free_gbp"]
+            out["series30"].append(day)
         return out
 
     #: What a window of days with nothing priced in it reports. One shape always,
@@ -690,6 +883,7 @@ class Economics:
         "no_solar_avg_gbp":   None, "net_avg_gbp":        None,
         "benefit_avg_gbp":    None,
         "standing_total_gbp": None,
+        "free_total_gbp": None,
         "import_unknown_days": 0, "import_unknown_kwh": 0.0,
         "incomplete": False,
     }
@@ -701,8 +895,8 @@ class Economics:
         Shared by the week / month / year summary and the calendar months (they
         were two copies of the same sums until the audit of batch E).
 
-        A DAY WHOSE IMPORT PRICE IS NOT KNOWN (a banded day recorded "estimated"
-        with no rate) used to be left out whole, so the totals lost that day's
+        A DAY WHOSE IMPORT PRICE IS NOT KNOWN (no rate on its row; the fallback
+        rate passed in is not used) used to be left out whole, so the totals lost that day's
         export income and standing charge as well, though both are known. Now:
           * its export income and its standing charge ARE in the totals
             (export, net, benefit, grid-only and the electricity bill; the
@@ -727,6 +921,7 @@ class Economics:
         # skipped for want of a rate must not contribute volume either.
         total_imp_kwh = total_exp_kwh = total_gas_kwh = 0.0
         counted = 0
+        free_p = unk_free_p = 0.0       # free-hour credits, on priced and unpriced days
         # The days with no import price: what is known about them.
         unk_days = 0
         unk_exp_p = unk_st_p = unk_exp_kwh = unk_imp_kwh = 0.0
@@ -734,13 +929,14 @@ class Economics:
             home  = float(r.get("home_kwh",        0) or 0)
             imp_k = float(r.get("grid_import_kwh", 0) or 0)
             exp_k = float(r.get("grid_export_kwh", 0) or 0)
-            unpriced = self._banded_day_without_a_price(r)
             # Batch H, point 9: a day for which the import or export figure was
             # never read. Its 0.0 is a place-holder, so its import cost is
             # unknown (and its export income is not counted as nought either:
             # the totals are marked incomplete).
             not_read = set(r.get("energy_unknown") or ()) & {"gridImport", "gridExport", "home"}
+            credit_p = self._free_credit_gbp(r) * 100.0
             if not_read:
+                unk_free_p += credit_p
                 unk_days += 1
                 unk_st_p += self._row_standing_p(r, fallback_standing_p)
                 continue
@@ -748,10 +944,7 @@ class Economics:
                 ir = float(r.get("rate_today_p") or 0)
             except (TypeError, ValueError):
                 ir = 0
-            if ir <= 0 and fallback_import_rate_p is not None and not unpriced:
-                ir = fallback_import_rate_p
-            if ir <= 0 and not unpriced:
-                continue   # skip days with no rate info
+            # A past day is priced only from its own row: never at today's price.
             # Prefer per-record export rate (saved from v5.7 onwards);
             # older records fall back to the live/current export rate.
             try:
@@ -769,6 +962,7 @@ class Economics:
                 # No import price: the export income and the standing charge
                 # are known and counted; the import cost is left unknown.
                 unk_days    += 1
+                unk_free_p  += credit_p
                 unk_exp_p   += exp_p
                 unk_st_p    += st_p
                 unk_exp_kwh += exp_k
@@ -782,6 +976,7 @@ class Economics:
             # + exp — so it is computed from the unit-only figures and does
             # NOT change when the standing charge is reported below.
             benefit     = no_sol_unit - imp_p + exp_p
+            free_p           += credit_p
             total_imp_p      += imp_p
             total_exp_p      += exp_p
             total_st_p       += st_p
@@ -821,6 +1016,8 @@ class Economics:
         }
         if counted == 0:
             out = dict(self._NO_DAYS)   # nothing priced: no import figure at all
+            if unk_free_p:
+                out["free_total_gbp"] = _g(unk_free_p)
             if unk_days:
                 out.update(missing)
                 out["export_total_gbp"]   = _g(unk_exp_p)
@@ -831,21 +1028,33 @@ class Economics:
         def _ga(p):
             return round(p / 100.0 / counted, 2)
 
+        # Net and benefit are made of the totals as they are shown.
+        def _shown(p):
+            return self._pence(_g(p))
+
+        imported = _shown(total_imp_p)
+        earned   = _shown(total_exp_p + unk_exp_p)
+        credit   = _shown(free_p + unk_free_p)
+        net      = earned - imported + credit
+        benefit  = (_shown(total_no_solar_p + unk_st_p) - _shown(total_st_p + unk_st_p)
+                    + net)
+
         out = {
             "days":                counted,
             "import_total_gbp":    _g(total_imp_p),
             "export_total_gbp":    _g(total_exp_p + unk_exp_p),
             "no_solar_total_gbp":  _g(total_no_solar_p + unk_st_p),
-            "net_total_gbp":       _g(total_net_p + unk_exp_p),
-            "benefit_total_gbp":   _g(total_benefit_p + unk_exp_p),
+            "net_total_gbp":       net / 100,
+            "benefit_total_gbp":   benefit / 100,
+            "free_total_gbp":      _g(free_p + unk_free_p) if free_p + unk_free_p else None,
             "elec_whole_house_total_gbp": round(total_elec_wh_gbp + unk_st_p / 100.0, 2),
             # The averages are a day's figure, over the fully priced days only.
             "elec_whole_house_avg_gbp":   round(total_elec_wh_gbp / counted, 2),
             "import_avg_gbp":      _ga(total_imp_p),
             "export_avg_gbp":      _ga(total_exp_p),
             "no_solar_avg_gbp":    _ga(total_no_solar_p),
-            "net_avg_gbp":         _ga(total_net_p),
-            "benefit_avg_gbp":     _ga(total_benefit_p),
+            "net_avg_gbp":         _ga(total_net_p + free_p),
+            "benefit_avg_gbp":     _ga(total_benefit_p + free_p),
             "standing_total_gbp":  _g(total_st_p + unk_st_p),
             # kWh over the same rows as the money beside them, so a consumer
             # can never pair this window's money with a different set of days:
@@ -868,7 +1077,7 @@ class Economics:
            "import_avg_gbp", "export_avg_gbp"}
 
         Each daily record uses its own saved `rate_today_p` (the import rate
-        on that day) — Tracker rates change daily so historical days mustn't
+        on that day), and a day without one is unknown — Tracker rates change daily so historical days mustn't
         all be valued at today's rate.  Export rate is assumed flat 12p
         across history (Octopus Outgoing 12p has been live since 26-Mar-2026,
         which is when this system started exporting).
@@ -1025,10 +1234,29 @@ class Economics:
                 # No request is spent on a day that could not be settled anyway.
                 self._say_unpriced_day_once(date_str)
                 continue
+            if self._row_rate_p(rec) is None:
+                self._say_passed_over_once(date_str, "has no saved price")
+                continue
             if "gridExport" in (rec.get("energy_unknown") or ()):
                 # Batch H, point 9: the day's export was never read, so its
                 # export income is not known and the day is not frozen as
                 # settled on a place-holder 0 kWh.
+                continue
+            waiting.append(date_str)
+        # Older days still unsettled, only where the row kept its own standing
+        # charge and gas prices (never valued at today's), one request a day each.
+        old_asked = getattr(self, "_old_day_asked", None)
+        if old_asked is None:
+            old_asked = self._old_day_asked = {}
+        own = ("elec_standing_p_day",) + (
+            ("gas_unit_p_day", "gas_standing_p_day") if has_gas_meter else ())
+        for offset in range(self.COST_SETTLE_WINDOW_DAYS + 1, self.COST_OLD_DAYS + 1):
+            date_str = (today - timedelta(days=offset)).strftime("%Y-%m-%d")
+            rec = by_date.get(date_str)
+            if (rec is None or rec.get("cost_settled") or old_asked.get(date_str) == today
+                    or self._row_rate_p(rec) is None
+                    or any(rec.get(k) is None for k in own)
+                    or "gridExport" in (rec.get("energy_unknown") or ())):
                 continue
             waiting.append(date_str)
         asked = getattr(self, "_settle_asked", None)
@@ -1039,7 +1267,7 @@ class Economics:
         self._settle_cycle = getattr(self, "_settle_cycle", 0) + 1
         waiting.sort(key=lambda d: asked.get(d, 0))            # stable: newest first within a turn
 
-        fetched = []                                           # (date, import kWh, gas kWh, gas m3)
+        fetched = []                               # (date, import kWh, gas kWh, gas m3, rates)
         for date_str in waiting[:self.COST_SETTLE_MAX_DAYS_PER_CYCLE]:
             try:
                 imp = self.octopus.get_import_kwh_for_date(date_str)
@@ -1053,27 +1281,46 @@ class Economics:
                                   f"leaving the other days for the next cycle")
                 break
             asked[date_str] = self._settle_cycle
+            age = self._age_days(date_str)
+            if age > self.COST_SETTLE_WINDOW_DAYS:
+                old_asked[date_str] = today
             # Import (electricity) must be present and is the DAY-COMPLETENESS signal:
             # a smart electricity meter always reports half-hourly, so 46+ of 48 slots
             # means the day is whole. Octopus settles ~a day in arrears, so the most
             # recent day often has only the first hour or two — freezing that would lock
             # in a near-zero bill permanently (cost_settled). Wait until the day is whole.
             if not imp or imp.get("kwh") is None:
+                if age >= self.COST_SAY_AFTER_DAYS:
+                    self._say_passed_over_once(date_str, "has no electricity readings "
+                                                         "from Octopus")
                 continue
             # review 02-10-2026: the gate was a fixed 46, so on the 25-hour clocks-back
             # day (50 slots; next 25-Oct-2026) a day still missing its last 4 slots
             # settled and froze low. Measure against the real length of the local day:
             # 46 of 48 as before, 44 of 46 in March, 48 of 50 in October. An explicit
             # `complete: False` from Octopus (readings stop short of day end) also waits.
-            if imp.get("slots", 0) < self._settle_min_slots(date_str):
-                continue
-            if imp.get("complete") is False:
-                continue
+            readings, filled = imp.get("readings"), 0
             try:
                 import_kwh = float(imp["kwh"])
             except (TypeError, ValueError):
                 self.logger.debug(f"[CostSettle] non-numeric import kWh for {date_str}; skipping")
                 continue
+            if (imp.get("slots", 0) < self._settle_min_slots(date_str)
+                    or imp.get("complete") is False):
+                patched = None
+                if (age >= self.COST_FILL_AFTER_DAYS and readings
+                        and imp.get("slots", 0) >= self.COST_FILL_MIN_SLOTS):
+                    patched = self._fill_missing_halfhours(date_str, readings,
+                                                           "grid_import_kwh")
+                if not patched or not patched[1]:
+                    if age >= self.COST_SAY_AFTER_DAYS:
+                        self._say_passed_over_once(
+                            date_str, f"has only {imp.get('slots', 0)} of its "
+                                      f"{self._day_slot_count(date_str)} half hours from Octopus")
+                    continue
+                readings, filled = patched
+                have = {a for a, _b, _v in imp["readings"]}
+                import_kwh += sum(v for a, _b, v in readings if a not in have)
 
             # Gas: gate on FULL-DAY COVERAGE, not a 46-slot half-hourly count.
             # Many SMETS1 / daily-read gas meters report ONE reading per day (slots=1),
@@ -1097,11 +1344,16 @@ class Economics:
                     del asked[date_str]                        # not answered: first again next time
                     break
                 if gas.get("kwh") is None:
+                    if age >= self.COST_SAY_AFTER_DAYS:
+                        self._say_passed_over_once(date_str, "has no gas readings from Octopus")
                     continue   # gas meter configured but not settled yet — wait
                 if not gas.get("complete", False):
                     self.logger.debug(
                         f"[CostSettle] gas for {date_str} only partially settled "
                         f"({gas.get('slots', 0)} slot(s), coverage short of day end) - waiting")
+                    if age >= self.COST_SAY_AFTER_DAYS:
+                        self._say_passed_over_once(date_str, "has only part of its gas readings "
+                                                             "from Octopus")
                     continue
                 try:
                     gas_kwh = float(gas["kwh"])
@@ -1112,24 +1364,33 @@ class Economics:
             else:
                 gas_kwh = 0.0
                 gas_m3  = None
-            fetched.append((date_str, import_kwh, gas_kwh, gas_m3))
+            rates = self._metered_fields(date_str, readings)
+            if filled:
+                rates["cost_filled_halfhours"] = filled
+            fetched.append((date_str, import_kwh, gas_kwh, gas_m3, rates))
 
         if not fetched:
             return
+
+        filled_days = []
 
         def _apply(fresh):
             rows = {r.get("date"): r for r in fresh
                     if isinstance(r, dict) and r.get("date")}
             done = 0
-            for date_str, import_kwh, gas_kwh, gas_m3 in fetched:
+            for date_str, import_kwh, gas_kwh, gas_m3, rates in fetched:
                 rec = rows.get(date_str)
                 if rec is None or rec.get("cost_settled"):
                     continue
-                fields = self._settled_cost_fields(rec, import_kwh, gas_kwh, gas_m3, ledger)
+                priced = dict(rec, **rates)
+                fields = self._settled_cost_fields(priced, import_kwh, gas_kwh, gas_m3, ledger)
                 if fields is None:
                     continue
+                rec.update(rates)
                 rec.update(fields)
                 done += 1
+                if rates.get("cost_filled_halfhours"):
+                    filled_days.append((date_str, rates["cost_filled_halfhours"]))
             return done
 
         try:
@@ -1137,8 +1398,40 @@ class Economics:
         except Exception as e:
             self.logger.error(f"[CostSettle] Cannot write daily history: {e}")
             return
+        for date_str, n in filled_days if settled_n else []:
+            self.logger.info(
+                f"[CostSettle] {self._day_words(date_str)}: Octopus never sent {n} of its "
+                f"{self._day_slot_count(date_str)} half hours, so they are taken from the "
+                f"plugin's own record, and the day is settled.")
         if settled_n:
             self.logger.info(f"[CostSettle] Settled whole-house cost for {settled_n} day(s)")
+
+    @staticmethod
+    def _row_rate_p(rec):
+        try:
+            return float(rec.get("rate_today_p"))
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _day_words(date_str):
+        try:
+            day = datetime.strptime(date_str, "%Y-%m-%d")
+        except ValueError:
+            return date_str
+        return f"{day.day} {day:%B}"
+
+    def _say_passed_over_once(self, date_str, why):
+        """Why a day is not settled, once a day for each reason."""
+        said = getattr(self, "_passed_over_said", None)
+        if said is None:
+            said = self._passed_over_said = set()
+        key = (date_str, why, self._today())
+        if key in said:
+            return
+        said.add(key)
+        self.logger.info(f"[CostSettle] {self._day_words(date_str)} {why}, so it is not "
+                         f"settled yet.")
 
     def _say_unpriced_day_once(self, date_str):
         """One line, once for each day while the plugin runs."""
@@ -1175,17 +1468,11 @@ class Economics:
         `ledger` holds the current Kraken rates, used only where the row did not
         capture its own on the day.
         """
-        # Elec unit rate that applied on this day (saved at midnight); fall
-        # back to the current ledger rate only if the row never captured one.
-        # Never for a banded day recorded without a price: the ledger holds one
-        # band, and the day ran through several.
-        if Economics._banded_day_without_a_price(rec):
-            return None
+        # Elec unit rate that applied on this day (saved at midnight). A row with
+        # none is not settled: the ledger's rate is the price in force now.
         try:
             elec_unit_p = float(rec.get("rate_today_p"))
         except (TypeError, ValueError):
-            elec_unit_p = ledger.get("elec_unit_p")
-        if elec_unit_p is None:
             return None
         try:
             export_rate_p = float(rec.get("export_rate_p"))
@@ -1214,9 +1501,9 @@ class Economics:
         elec_standing  = day_elec_standing_p / 100.0
         gas_unit_cost  = gas_kwh * day_gas_unit_p / 100.0
         gas_standing   = day_gas_standing_p / 100.0
-        bill           = elec_unit_cost + elec_standing + gas_unit_cost + gas_standing
-        export_rev     = export_kwh * export_rate_p / 100.0
-        net            = export_rev - bill
+        bill_p         = sum(Economics._pence(v) for v in
+                             (elec_unit_cost, elec_standing, gas_unit_cost, gas_standing))
+        export_p       = Economics._pence(export_kwh * export_rate_p / 100.0)
 
         return {
             "import_kwh_octo":      round(import_kwh, 3),
@@ -1226,9 +1513,9 @@ class Economics:
             "elec_standing_gbp":    round(elec_standing, 2),
             "gas_unit_cost_gbp":    round(gas_unit_cost, 2),
             "gas_standing_gbp":     round(gas_standing, 2),
-            "whole_house_bill_gbp": round(bill, 2),
-            "export_revenue_gbp":   round(export_rev, 2),
-            "wh_net_gbp":           round(net, 2),
-            "covered":              bool(export_rev >= bill),
+            "whole_house_bill_gbp": bill_p / 100,
+            "export_revenue_gbp":   export_p / 100,
+            "wh_net_gbp":           (export_p - bill_p) / 100,
+            "covered":              export_p >= bill_p,
             "cost_settled":         True,
         }

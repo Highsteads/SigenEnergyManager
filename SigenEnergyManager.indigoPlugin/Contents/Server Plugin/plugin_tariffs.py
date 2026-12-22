@@ -831,6 +831,111 @@ class TariffsMixin:
         db_path = os.path.join(self.data_dir, "energy_timeseries.db")
         if not os.path.exists(db_path):
             return None, "no series"
+        is_today = date_str == _local_today_str()
+        # 1. The meter counters as they stood at each clock half hour, where the
+        # day has them: every price changes on the hour or the half hour, so each
+        # stretch between two readings has one price. 2. Else the half-hour rows,
+        # which start at odd minutes and have to be shared out by time.
+        segments = self._money_reading_segments(side, date_str, is_today)
+        if segments is None:
+            segments, why = self._halfhour_row_segments(column, date_str, is_today)
+            if segments is None:
+                return None, why
+
+        total_kwh = 0.0
+        total_p   = 0.0
+        for a, b, value, at_middle in segments:
+            if value <= 0 or b <= a:
+                continue
+            if at_middle:
+                # Read a little after the half hour: the price is the one in
+                # force for nearly all of it, the one at its middle.
+                middle = a + (b - a) / 2
+                priced = next((float(s.p) for s in spans if s.start <= middle < s.end), None)
+            else:
+                priced = self._export_price_over(a, b, spans)
+            if priced is None:
+                return None, "gap"   # PARTIAL COVERAGE — refuse the whole day
+            total_kwh += value
+            total_p   += value * priced
+        if total_kwh <= 0:
+            return None, "nothing flowed"
+        return round(total_p / total_kwh, 4), "weighted"
+
+    # A reading this soon after London midnight stands for midnight itself.
+    MONEY_READING_EDGE_S = 300
+    # A stretch shorter than this is one half hour, priced at its middle.
+    MONEY_READING_ONE_PRICE_S = 35 * 60
+    _MONEY_COUNTERS = {"grid_import_kwh": "gridImport", "grid_export_kwh": "gridExport",
+                       "home_kwh": "home"}
+
+    def _money_segments_from(self, points):
+        """[(start, end, kWh, price at the middle)] between successive
+        (epoch, counter) readings."""
+        out = []
+        for (t0, v0), (t1, v1) in zip(points, points[1:]):
+            out.append((datetime.fromtimestamp(t0, timezone.utc),
+                        datetime.fromtimestamp(t1, timezone.utc),
+                        v1 - v0, t1 - t0 < self.MONEY_READING_ONE_PRICE_S))
+        return out
+
+    def _money_reading_segments(self, side, date_str, is_today):
+        """One day from the money_readings table, or None when the table cannot
+        answer for the whole of it: no reading at the start (or, for a finished
+        day, at the end), or a counter that went backwards."""
+        column = self._BAND_SIDES[side][1]
+        field  = {"grid_import_kwh": "grid_import", "grid_export_kwh": "grid_export",
+                  "home_kwh": "home"}[column]
+        bounds = self._day_bounds_utc(date_str)
+        if bounds is None:
+            return None
+        first, last = bounds[0].timestamp(), bounds[1].timestamp()
+        edge = self.MONEY_READING_EDGE_S
+        con = None
+        try:
+            con = sqlite3.connect(os.path.join(self.data_dir, "energy_timeseries.db"),
+                                  timeout=5.0)
+            points = con.execute(
+                f"SELECT read_at, {field} FROM money_readings "
+                f"WHERE read_at >= ? AND read_at <= ? ORDER BY read_at",
+                (first, last + edge)).fetchall()
+        except Exception as exc:                        # noqa: BLE001
+            self.logger.debug(f"[Economics] meter readings for {date_str}: {exc!r}")
+            return None
+        finally:
+            if con is not None:
+                con.close()
+        # The first reading after the next midnight closes the day; any later
+        # one belongs to the day after.
+        ending = next((i for i, p in enumerate(points) if p[0] >= last), None)
+        if ending is not None:
+            points = points[:ending + 1]
+        if not points or points[0][0] > first + edge:
+            return None
+        if not is_today and ending is None:
+            return None
+        if any(v is None for _t, v in points):
+            return None
+        if is_today:
+            now = self._live_counter(self._MONEY_COUNTERS[column])
+            if now is not None and now[0] > points[-1][0]:
+                points = points + [now]
+        if any(b[1] < a[1] - 0.01 for a, b in zip(points, points[1:])):
+            return None
+        return self._money_segments_from(points)
+
+    def _live_counter(self, key):
+        """(epoch, kWh) of a lifetime counter's latest reading, or None."""
+        entry = (getattr(getattr(self, "daily_energy", None), "latest", None) or {}).get(key)
+        try:
+            return float(entry["read_at"]), float(entry["kwh"])
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def _halfhour_row_segments(self, column, date_str, is_today):
+        """(segments, "") from the half-hour rows, or (None, why). Today's gets
+        the part no row has been written for yet, up to the latest reading."""
+        db_path = os.path.join(self.data_dir, "energy_timeseries.db")
         con = None
         try:
             con = sqlite3.connect(db_path, timeout=5.0)
@@ -842,8 +947,12 @@ class TariffsMixin:
                        AND {column} > 0""",
                 (f"{date_str}T00:00:00", f"{date_str}T23:59:59"),
             ).fetchall()
+            newest = None
+            if is_today:
+                newest = con.execute("SELECT MAX(slot_end) FROM halfhourly WHERE slot_start >= ?",
+                                     (f"{date_str}T00:00:00",)).fetchone()[0]
         except Exception as exc:                        # noqa: BLE001
-            self.logger.debug(f"[Flux] {side} weighting unavailable: {exc!r}")
+            self.logger.debug(f"[Flux] weighting unavailable: {exc!r}")
             return None, "no series"
         finally:
             if con is not None:
@@ -852,8 +961,7 @@ class TariffsMixin:
                 except Exception:
                     pass
 
-        total_kwh = 0.0
-        total_p   = 0.0
+        segments = []
         for slot_start, slot_end, kwh in rows:
             try:
                 value = float(kwh)
@@ -865,18 +973,166 @@ class TariffsMixin:
                 return None, "gap"   # an unreadable row is a gap, not a nothing
             if a is None or b is None:
                 return None, "gap"
-            a = a.astimezone(timezone.utc)
-            b = b.astimezone(timezone.utc)
-            if value <= 0 or b <= a:
+            segments.append((a.astimezone(timezone.utc), b.astimezone(timezone.utc),
+                             value, False))
+        if is_today:
+            open_part = self._open_halfhour_segment(column, date_str, newest)
+            if open_part is not None:
+                segments.append(open_part)
+        return segments, ""
+
+    def _open_halfhour_segment(self, column, date_str, newest_row_end):
+        """What has flowed since the last half-hour row's marker, or None."""
+        key = self._MONEY_COUNTERS[column]
+        now = self._live_counter(key)
+        bounds = self._day_bounds_utc(date_str)
+        if now is None or bounds is None:
+            return None
+        try:
+            start = float(self.store["hh_anchor_epoch"])
+            was   = float(self.store["hh_anchor_lifetime"][key])
+        except (KeyError, TypeError, ValueError):
+            return None
+        # A marker saved before the newest row was written would count that row's
+        # energy a second time.
+        if str(newest_row_end or "") > str(self.store.get("hh_anchor_at") or ""):
+            return None
+        if start < bounds[0].timestamp() or now[0] <= start or now[1] <= was:
+            return None
+        return (datetime.fromtimestamp(start, timezone.utc),
+                datetime.fromtimestamp(now[0], timezone.utc), now[1] - was, False)
+
+    # ------------------------------------------------------------------
+    # Settled days priced from Octopus's own half hours
+    # ------------------------------------------------------------------
+    def _past_day_export_spans(self, date_str):
+        """The export prices of the account's agreement for one day, or None."""
+        agreement = (self.store.get("flux_account_evidence") or {}).get("export") or {}
+        code, tariff = agreement.get("product_code"), agreement.get("tariff_code")
+        if not (self.octopus and code and tariff):
+            return None
+        try:
+            day = datetime.strptime(date_str, "%Y-%m-%d").date()
+            slots = self.octopus._fetch_rate_schedule(code, tariff, day, failed_as_none=True)
+        except Exception as exc:                        # noqa: BLE001
+            self.logger.debug(f"[Economics] export prices for {date_str}: {exc!r}")
+            return None
+        return self._spans_from_slots(slots) if slots else None
+
+    def _metered_rate_p(self, side, date_str, readings):
+        """Pence a kWh for one finished day: each of Octopus's half-hour readings
+        at the price of its own half hour. None on a tariff with one price, for a
+        day before the agreement, and when the prices are not known or nothing
+        flowed. Never a part day."""
+        if (not readings or _flux_strategy is None or not self.octopus
+                or not self._tariff_is_banded(side)
+                or self._day_is_before_agreement(side, date_str)):
+            return None
+        try:
+            if side == "import":
+                prices = self.octopus.get_import_prices_for_day(date_str)
+                spans = [_flux_strategy.RateSpan(start=a, end=b, p=float(p))
+                         for a, b, p in (prices or [])]
+            else:
+                spans = self._past_day_export_spans(date_str)
+        except Exception as exc:                        # noqa: BLE001
+            self.logger.debug(f"[Economics] {side} prices for {date_str}: {exc!r}")
+            return None
+        if not spans:
+            return None
+        total_kwh = total_p = 0.0
+        for a, b, kwh in readings:
+            if kwh <= 0:
                 continue
             priced = self._export_price_over(a, b, spans)
             if priced is None:
-                return None, "gap"   # PARTIAL COVERAGE — refuse the whole day
-            total_kwh += value
-            total_p   += value * priced
-        if total_kwh <= 0:
-            return None, "nothing flowed"
-        return round(total_p / total_kwh, 4), "weighted"
+                return None
+            total_kwh += kwh
+            total_p   += kwh * priced
+        return round(total_p / total_kwh, 4) if total_kwh > 0 else None
+
+    def _export_day_readings(self, date_str):
+        """Octopus's export readings for a day, only where they would be priced."""
+        if not (self.octopus and self.export_mpan and self.export_serial
+                and self._tariff_is_banded("export")):
+            return None
+        return self.octopus.get_export_kwh_for_date(date_str, self.export_mpan,
+                                                    self.export_serial)
+
+    SETTLED_PRICING_DAYS = 120
+
+    def _price_settled_days_from_readings(self):
+        """Days settled on the plugin's own half-hour record, priced again from
+        Octopus's half hours, newest first and a few in each run."""
+        if not self.octopus or not self._tariff_is_banded("import"):
+            return 0
+        path = os.path.join(self.data_dir, "daily_history.json")
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                records = json.load(fh)
+            oldest = (datetime.strptime(_local_today_str(), "%Y-%m-%d")
+                      - timedelta(days=self.SETTLED_PRICING_DAYS)).strftime("%Y-%m-%d")
+        except (OSError, ValueError):
+            return 0
+        if not isinstance(records, list):
+            return 0
+        asked = getattr(self, "_metered_asked", None)
+        if asked is None:
+            asked = self._metered_asked = {}
+        found, tries = {}, 0
+        # An export rate is only worth asking about where there is a meter to read.
+        has_export = bool(self.export_mpan and self.export_serial
+                          and self._tariff_is_banded("export"))
+        for rec in sorted((r for r in records if isinstance(r, dict) and r.get("cost_settled")),
+                          key=lambda r: str(r.get("date") or ""), reverse=True):
+            date_str = str(rec.get("date") or "")
+            if date_str < oldest or tries >= self.AGREEMENT_PRICE_DAYS_PER_RUN:
+                break
+            if not (rec.get("import_rate_basis") == "weighted"
+                    or (has_export and rec.get("export_rate_basis") == "weighted")):
+                continue
+            if self._day_is_before_agreement("import", date_str):
+                break
+            last = asked.get(date_str)
+            now  = time.monotonic()
+            if last is not None and now - last < self.AGREEMENT_PRICE_RETRY_S:
+                continue
+            asked[date_str] = now
+            tries += 1
+            try:
+                fields = self._econ._metered_fields_for_settled(date_str, rec)
+            except Exception as exc:                    # noqa: BLE001
+                self.logger.debug(f"[Economics] metered price for {date_str}: {exc!r}")
+                continue
+            if fields:
+                found[date_str] = fields
+        if not found:
+            return 0
+
+        def _apply(fresh):
+            done = 0
+            for rec in fresh:
+                if not isinstance(rec, dict) or not rec.get("cost_settled"):
+                    continue
+                fields = found.get(str(rec.get("date") or ""))
+                if not fields:
+                    continue
+                changed = {k: v for k, v in fields.items() if rec.get(k) != v}
+                if changed:
+                    rec.update(changed)
+                    self._resettle_day_money(rec)
+                    done += 1
+            return done
+
+        try:
+            done = _update_daily_history(path, _apply, write=_atomic_write_json) or 0
+        except Exception as exc:                        # noqa: BLE001
+            log(f"[Economics] Could not save the re-priced days: {exc}", level="WARNING")
+            return 0
+        if done:
+            log(f"[Economics] {done} settled {'day' if done == 1 else 'days'} now priced "
+                f"from Octopus's own half-hour readings.")
+        return done
 
     def _agreement_rate_for_day(self, date_str, rec):
         """(pence, basis, how) for a past day's IMPORTS, priced on the agreement
@@ -1270,6 +1526,7 @@ class TariffsMixin:
             # 5.129.2: a day valued on carried prices gets the published ones now.
             try:
                 self._reprice_provisional_days()
+                self._price_settled_days_from_readings()
             except Exception as exc:                    # noqa: BLE001
                 self.logger.debug(f"[Economics] provisional re-pricing failed: {exc!r}")
             try:
