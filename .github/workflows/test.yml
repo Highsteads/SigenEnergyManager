@@ -48,7 +48,8 @@ jobs:
         run: python scripts/run_tests.py
       # tests/ is OUTSIDE the bundle and pytest-style, so run_tests.py (unittest over the
       # bundle) cannot collect it. Added 11-Sep-2026 with the canonical version-consistency guard.
-      - name: Version consistency (tests/, pytest)
+      # tests/tools (22-Dec-2026) checks the shade map's build tool, which needs numpy and pandas.
+      - name: Version consistency and build tools (tests/, pytest)
         run: |
-          pip install pytest
+          pip install pytest numpy pandas requests
           python -m pytest tests -q --ignore=tests/suite

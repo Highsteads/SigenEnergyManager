@@ -5,8 +5,22 @@
 #              the inverter's per-string history, and test a grid against the
 #              archive of day-ahead forecasts before it is shipped.
 # Author:      CliveS & Claude Fable 5.2
-# Date:        21-12-2026 20:40
-# Version:     1.3
+# Date:        22-12-2026 01:10
+# Version:     1.5
+#
+# 1.5: a minute on a listed clear day when all four strings together give far less than
+# the clear sky alone would is left out, because the panels are switched off. An export at
+# night can start before sunset in spring, and it switches them off. At high sun a cell
+# that two arrays both read as less than lit goes, where 1.4 kept one at 0.71 and 0.76 on
+# the word of seven cloudy August noons. And --season: a cell can be measured from the leafy
+# months or from the bare ones and not from both, in case a tree is in the way. The solar
+# total of April 2026 hinted at one (docs/solar-shade.md), not surely.
+#
+# 1.4: two rules threw good minutes away. A sale from the battery at the export
+# limit (4pm to 7pm on Flux) was counted as the inverter holding the panels back,
+# though the battery is only topping up what the sun gives, so the West array's
+# late sky was never measured. And one impossible reading dropped its whole day;
+# now it drops the minutes round it.
 #
 # 1.3: the backtest scales each model with the plugin's own function
 # (forecast_blend.calibration_factor), so it tests what runs, and report() gives
@@ -27,6 +41,7 @@
 #   $PY tools/shade_mask.py rank  --db <indigo_history.sqlite> --device <id> --lat <lat> --lon <lon>
 #   $PY tools/shade_mask.py build --db ... --device ... --lat ... --lon ... --export-cap-w 4000 \
 #         --clear-days 2026-08-24,2026-09-13,... --out /scratch/shade_mask.json
+#   $PY tools/shade_mask.py build ... --season leaf --out /scratch/mask_in_leaf.json
 #   $PY tools/shade_mask.py build ... --parity odd  --out /scratch/mask_odd.json
 #   $PY tools/shade_mask.py build ... --parity even --out /scratch/mask_even.json
 #   $PY tools/shade_mask.py fetch --lat ... --lon ... --start 2026-06-25 --end 2026-12-20 \
@@ -65,8 +80,14 @@
 # (_pv_unclipped), a little stricter (85% of the limit, and three minutes either
 # side of a held minute).
 #
+# MINUTES WITH THE PANELS SWITCHED OFF. Two of the inverter's modes do that, whatever
+# the sun: charging from the grid first, and selling from the battery first. Every
+# string then reads a few watts. Only a listed clear day could let such a minute in, as
+# no string is lit to vouch for the sun, and there it is known by being darker than the
+# clear sky's own light would leave a roof in full shade (DARK_SHARE).
+#
 # ONE MORE CHECK ON THE HIGH SUN. Where two arrays that face more than 60 degrees
-# apart both read a patch of sky at 34 degrees or higher as shaded, the cell is
+# apart both read a patch of sky at 34 degrees or higher as less than lit, the cell is
 # left out of both. A shadow that tall falling on two different roof faces at
 # once is far less likely than a held-back minute or thin cloud that the rules
 # above missed, and a wrong cell at the top of a column is carried upward for
@@ -108,15 +129,29 @@ MIN_CELL_MINUTES, MIN_CELL_DAYS = 8, 2
 LIT_MIN_COS = 0.4             # a string must face the sun this squarely to vouch for it
 HELD_EXPORT_SHARE = 0.85      # of the export limit: at or above this the inverter may be turning solar away
 HELD_FULL_SOC, HELD_FULL_CHARGE_W = 99.0, 100.0   # a full battery that has stopped charging
+HELD_GIVING_W = 200.0         # a battery giving more than this is making up for sun that is not there
 HELD_MARGIN_MIN = 3           # minutes either side of a held minute that go with it
-# Two arrays that face more than COMMON_APART_DEG apart, both losing a good part
-# of the beam from the same patch of high sky, is the inverter or thin cloud and
-# not a shadow. Such a cell is left out of both grids (it becomes sky not seen).
-COMMON_MIN_EL, COMMON_LOW, COMMON_APART_DEG = 34, 0.7, 60
+# When the inverter had the panels switched off with the sun up (UTC, from the event
+# log): in its modes "ESS first" (0x06) and "grid first" (0x03), and once in "PV first"
+# with the battery's charging held at 200 W (25 October). Known to 21-12-2026; later ones
+# are added by whoever reads the log. measure() does not lean on this list.
+PANELS_CUT = (("2026-09-03 17:00", "2026-09-03 18:03"), ("2026-09-05 18:27", "2026-09-05 19:33"),
+              ("2026-09-07 16:59", "2026-09-07 18:00"), ("2026-09-10 18:00", "2026-09-10 19:01"),
+              ("2026-09-11 18:02", "2026-09-11 19:01"), ("2026-09-26 10:23", "2026-09-26 11:08"),
+              ("2026-09-27 11:59", "2026-09-27 14:01"), ("2026-10-25 14:00", "2026-10-25 15:01"))
+DARK_SHARE = 0.33             # of the light a clear sky gives without the sun: under this the panels are off
+GLITCH_TIMES = 2.0            # a string reading this many times its rating is a bad reading
+GLITCH_MARGIN_MIN = 5         # and the minutes either side go with it
+LIT_SHARE = 0.85              # a cell this near to fully lit is called lit
+# Two arrays that face more than COMMON_APART_DEG apart, neither lit from the same
+# patch of high sky, is the inverter or thin cloud and not a shadow. Such a cell is
+# left out of both grids (it becomes sky not seen).
+COMMON_MIN_EL, COMMON_LOW, COMMON_APART_DEG = 34, LIT_SHARE, 60
 VOUCH_FOR_SELF = True         # see measure()
+LOWEST_SUN = 3.0              # degrees: under this the beam is worth nothing, and shade cannot be told from "off"
+IN_LEAF = ("05-10", "10-31")  # month and day, both included: the trees round the house are in leaf
 THIN_TOP_EL = 20              # a column whose highest measured cell is below this is "thin"
 THIN_FADE_DEG = 10            # and its shade fades to open sky over this many degrees above it
-LIT_SHARE = 0.85              # a cell this near to fully lit is called lit
 SOLAR_CONSTANT = 1353.0
 ARCHIVE_URL = "https://previous-runs-api.open-meteo.com/v1/forecast"
 ARCHIVE_FIELDS = ("global_tilted_irradiance", "direct_normal_irradiance", "diffuse_radiation")
@@ -159,17 +194,36 @@ def read_strings(db_path, device_id):
     return d.join(st, how="left")
 
 
-def held_back(d, export_cap_w):
-    """True for each minute the inverter may have been turning solar away, with
-    the minutes either side. Needs the soc, batt and grid columns."""
-    export = (-d.grid).clip(lower=0)
-    held = (d.soc >= HELD_FULL_SOC) & (d.batt <= HELD_FULL_CHARGE_W)
+def widen(flags, minutes):
+    """The flagged minutes with this many either side, on the same index."""
+    every = pd.date_range(flags.index.min(), flags.index.max(), freq="1min")
+    wide = (flags.reindex(every, fill_value=False)
+            .rolling(2 * minutes + 1, center=True, min_periods=1).max().astype(bool))
+    return wide.reindex(flags.index)
+
+
+def held_now(d, export_cap_w, full_battery=True):
+    """True for each minute the inverter may have been turning solar away: export at
+    its limit, or a full battery taking nothing. Not while the battery gives power:
+    then the inverter wants more than the sun has, and takes all of it. The one
+    exception is PANELS_CUT. Needs the soc, batt and grid columns.
+
+    A full battery with export under the limit turns nothing away: on every such minute
+    up to 21-12-2026 the sun was feeding the house and the grid. The grid is built
+    without those minutes all the same, to be on the safe side. full_battery=False
+    counts only sun that was really lost, which is what a forecast is judged by."""
+    held = (d.soc >= HELD_FULL_SOC) & (d.batt <= HELD_FULL_CHARGE_W) & full_battery
     if export_cap_w and export_cap_w > 0:
-        held |= export >= HELD_EXPORT_SHARE * export_cap_w
-    every = pd.date_range(d.index.min(), d.index.max(), freq="1min")
-    wide = (held.reindex(every, fill_value=False)
-            .rolling(2 * HELD_MARGIN_MIN + 1, center=True, min_periods=1).max().astype(bool))
-    return wide.reindex(d.index)
+        held |= (-d.grid).clip(lower=0) >= HELD_EXPORT_SHARE * export_cap_w
+    held &= ~(d.batt < -HELD_GIVING_W)
+    for start, end in PANELS_CUT:
+        held |= (d.index >= pd.Timestamp(start)) & (d.index <= pd.Timestamp(end))
+    return held
+
+
+def held_back(d, export_cap_w, full_battery=True):
+    """held_now, with the minutes either side."""
+    return widen(held_now(d, export_cap_w, full_battery), HELD_MARGIN_MIN)
 
 
 def with_sun(d, lat, lon):
@@ -198,13 +252,13 @@ def cos_series(d, cfg):
     return pd.Series(np.clip(cos, 0, None), index=d.index)
 
 
-def drop_glitch_days(d):
-    """Leave out any day a string read more than its panels can give."""
-    cap = {cfg["name"]: cfg["kwp"] * 1000 * 1.22 for cfg in ARRAYS}
-    bad = np.zeros(len(d), bool)
-    for name, col in STRINGS.items():
-        bad |= (d[col] > cap[name]).values
-    return d[~np.isin(d.index.date, np.unique(d.index.date[bad]))]
+def drop_glitches(d):
+    """Leave out the minutes round any reading far above what a string's panels can
+    give (eleven days of August and September 2026 have some, up to 220 kW)."""
+    bad = pd.Series(False, index=d.index)
+    for cfg in ARRAYS:
+        bad |= d[STRINGS[cfg["name"]]] > cfg["kwp"] * 1000 * GLITCH_TIMES
+    return d[~widen(bad, GLITCH_MARGIN_MIN)] if len(d) else d
 
 
 # ============================================================
@@ -212,7 +266,7 @@ def drop_glitch_days(d):
 # ============================================================
 
 def cmd_rank(args):
-    d = with_sun(read_strings(args.db, args.device), args.lat, args.lon)
+    d = drop_glitches(with_sun(read_strings(args.db, args.device), args.lat, args.lon))
     dni, _ = clear_sky(d.el)
     total = sum(d[col] for col in STRINGS.values())
     model = sum(dni * cos_series(d, cfg) * cfg["kwp"] for cfg in ARRAYS)
@@ -235,9 +289,25 @@ def cmd_rank(args):
 # build
 # ============================================================
 
-def measure(d, clear_days, parity=None):
-    """{array name: {bearing bin: {height bin: share of the beam}}} from minute data."""
-    d = drop_glitch_days(d)
+def in_leaf(days):
+    """True for each day (or minute) that falls while the trees are in leaf."""
+    when = pd.DatetimeIndex(days).strftime("%m-%d")
+    return np.asarray((when >= IN_LEAF[0]) & (when <= IN_LEAF[1]))
+
+
+def cells_seen(x):
+    """The median share of the beam in each cell with enough minutes on enough days."""
+    g = x.groupby(["a", "e"]).agg(med=("t", "median"), n=("t", "count"), days=("day", "nunique"))
+    g = g[(g.n >= MIN_CELL_MINUTES) & (g.days >= MIN_CELL_DAYS)]
+    return {(int(a), int(e)): min(1.0, float(v)) for (a, e), v in g["med"].items()}
+
+
+def measure(d, clear_days, parity=None, season=None):
+    """{array name: {bearing bin: {height bin: share of the beam}}} from minute data.
+
+    season "leaf" or "bare": a cell that season saw for itself is measured from its own
+    minutes, and only what it did not see is filled in from the whole record."""
+    d = drop_glitches(d)
     if parity == "odd":
         d = d[d.index.dayofyear % 2 == 1]
     elif parity == "even":
@@ -276,6 +346,12 @@ def measure(d, clear_days, parity=None):
     # and the backtest's hour error went from 2.01 to 2.04 kWh a day. So the
     # lean is too small to see and the lost cells are not; it stays on.
     listed = np.isin(d.index.date, list(clear_days))
+    # Four strings that together give far less than the clear sky alone are not in shade:
+    # the panels are switched off. (In autumn 2026 a cut roof gave at most 0.30 of it with
+    # the sun over LOWEST_SUN, and a clear day never less than 0.35. Lower than that the
+    # two run together, which is one reason the sky under LOWEST_SUN is not measured.)
+    sky_alone = sum(dif[n] * k[n] * cfgs[n]["kwp"] for n in names)
+    listed = listed & (d[[STRINGS[n] for n in names]].sum(axis=1) >= DARK_SHARE * sky_alone).values
     vouch = {n: share[n].where(cos[n] > LIT_MIN_COS) for n in names}
 
     grids = {}
@@ -283,13 +359,12 @@ def measure(d, clear_days, parity=None):
         by = [vouch[m] for m in names if VOUCH_FOR_SELF or m != n]
         sun_out = (pd.concat(by, axis=1).max(axis=1) >= 0.75) | listed
         x = pd.DataFrame({"t": share[n], "az": d.az, "el": d.el, "day": d.index.date})
-        x = x[sun_out & share[n].notna()]
+        x = x[sun_out & share[n].notna() & (d.el >= LOWEST_SUN)]
         x["a"] = (x.az // AZ_STEP * AZ_STEP).astype(int)
         x["e"] = (x.el // EL_STEP * EL_STEP).astype(int)
-        g = x.groupby(["a", "e"]).agg(med=("t", "median"), n=("t", "count"),
-                                      days=("day", "nunique"))
-        g = g[(g.n >= MIN_CELL_MINUTES) & (g.days >= MIN_CELL_DAYS)]
-        cells = {(int(a), int(e)): min(1.0, float(v)) for (a, e), v in g["med"].items()}
+        cells = cells_seen(x)
+        if season:
+            cells.update(cells_seen(x[in_leaf(x.index) == (season == "leaf")]))
         lit_cells = [v for v in cells.values() if v >= 0.7]
         scale = float(np.median(lit_cells)) if lit_cells else 1.0
         grid = {}
@@ -301,8 +376,8 @@ def measure(d, clear_days, parity=None):
 
 
 def drop_common_mode(grids, cfgs):
-    """Take out the cells that two differently facing arrays both read as shaded
-    at high sun. Returns the grids; columns left empty are removed."""
+    """Take out the cells that two differently facing arrays both read as less than
+    lit at high sun. Returns the grids; columns left empty are removed."""
     doomed = set()
     names = list(grids)
     for i, a in enumerate(names):
@@ -378,7 +453,7 @@ def cmd_build(args):
     held = held_back(d, args.export_cap_w)
     print(f"{int(held.sum())} of {len(d)} daylight minutes left out: the inverter was at its "
           f"export limit or the battery was full ({held.mean():.0%})")
-    grids, used = measure(d[~held], clear_days, args.parity)
+    grids, used = measure(d[~held], clear_days, args.parity, getattr(args, "season", None))
     out = {
         "version":   solar_shade.SHADE_MASK_VERSION,
         "built":     datetime.now().strftime("%Y-%m-%d"),
@@ -409,7 +484,8 @@ def cmd_build(args):
         if args.show:
             show(grids, cfg["name"])
     print(f"written {args.out} from {out['data_from']} to {out['data_to']}"
-          + (f" ({args.parity} days only)" if args.parity else ""))
+          + (f" ({args.parity} days only)" if args.parity else "")
+          + (f" (the {args.season} months first)" if getattr(args, "season", None) else ""))
 
 
 # ============================================================
@@ -577,6 +653,7 @@ def main():
     p.add_argument("--export-cap-w", type=float, required=True,
                    help="the export limit in watts (0 if there is none)")
     p.add_argument("--parity", choices=("odd", "even"))
+    p.add_argument("--season", choices=("leaf", "bare"), help="measure from this half of the year first")
     p.add_argument("--show", action="store_true")
     p.add_argument("--out", required=True)
     p.set_defaults(run=cmd_build)
