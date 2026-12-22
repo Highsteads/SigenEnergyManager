@@ -86,7 +86,7 @@ What a low morning factor does, by reader:
 | New keys, factor as it was | 6 | 10 | 8 | 7 |
 | New keys, factor held at one or above | 3 | 3 | 3 | 3 |
 
-(Hours are UTC plus one, as on the clock in those months.) From 5.152.0 the factor may raise the forecast in this check and never lower it. In summer the same change gives 3 or 4 such days of 49 at each hour, against 3 or 4 on the old keys; in November and December no day is called differently. Erring towards "not safe" costs the last five points sold at the export rate where they could have been banked, and on such a day a free Happy Hour fills to 95% and not 100%, because it asks the same check. At 11am and noon three of the 30 days are still called safe wrongly, where the old keys had none. The replay is crude: day-ahead curves, hourly means, the house taken as a flat 0.5 kW.
+(Hours are UTC plus one, as on the clock in those months.) From 5.152.0 the factor may raise the forecast in this check and never lower it. In summer the same change gives 3 or 4 such days of 49 at each hour, against 3 or 4 on the old keys; in November and December no day is called differently. Erring towards "not safe" costs the last five points sold at the export rate where they could have been banked, and on such a day a free Happy Hour fills to 95% and not 100%, because it asks the same check. At 11am and noon three of the 30 days are still called safe wrongly, where the old keys had none. The replay is crude: day-ahead curves, hourly means, the house taken as a flat 0.5 kW. With the shade grid in, that comes down to one day at 11am and noon and two at 9am and 10am (61 days in September and October, 24 or 25 of them at risk).
 
 ## Why the factors are not applied
 
@@ -94,11 +94,53 @@ After the relabel, what is left is the house: the hour from 8am gives about half
 
 On the forecast alone the factors help: on the 72 days with 28 days of record behind them, wrong-hour energy went 7.38 as the plugin ran, 5.90 with the relabel, and 5.53 with the factors as well (their own gain 0.36, 95% range 0.15 to 0.58). But test 3 shows no gain in either decision. The brief for this work was that nothing changes a charge or a sale without evidence, so `solar_shape.APPLY_LEARNT_FACTORS` is `False`. The factors are learnt each day, kept with the forecast, and shown by **Show Solar Time-of-Day Table**. Turning them on is a one-line change, and should follow a replay that shows a gain.
 
+## The daytime manager, replayed
+
+Added 22 December 2026, on the code of 5.153.2. This note had said that the daytime manager's own decisions still had to be replayed on real days, first because the tracking factor read low on shaded mornings, and then with [the shade grid](solar-shade.md) in. This is that replay.
+
+Each of 128 days, 15 August to 20 December 2026, went through the plugin's own code (`battery_manager` and `flux_strategy`) in quarter-hour steps. The sun and the house's use were the metered ones, the forecast was that day's own day-ahead one scaled as the plugin scales it, and the shade grid was always one built without the day in question. Every day ran seven ways:
+
+| | The forecast and the rules |
+|---|---|
+| A | Open sky, as 5.152 ran |
+| B | With the grid, as 5.153 runs |
+| C | B, with the tracking factor allowed to lower the clip check's forecast again |
+| D | B, with no tracking factor at all |
+| E | The day's sun known in advance: the most any forecast could be worth |
+| X and Y | B's forecast halved, and doubled: controls, to show that the replay can tell a bad forecast from a good one |
+
+The rule was set before any of it was run: change the plugin only if C or D beat B by 1p a day or more, clear of chance, wasted no more sun, and was worse in no month.
+
+What each was worth against B, in pence a day, with the 95% range. The three columns are the days run in a row, each day started from the battery level on record, and the same with the house's use known in advance:
+
+| | Days in a row | From the level on record | House's use known |
+|---|---|---|---|
+| A, open sky | -0.31 (-1.00 to +0.36) | -0.34 (-1.01 to +0.25) | +0.08 (-0.24 to +0.42) |
+| C, factor may lower | -0.01 (-0.02 to 0.00) | +0.08 (-0.02 to +0.27) | -0.01 (-0.02 to 0.00) |
+| D, no factor | +0.08 (-0.18 to +0.38) | -0.01 (-0.20 to +0.24) | -0.04 (-0.26 to +0.19) |
+| E, sun known | +2.01 (+0.44 to +3.93) | +1.51 (0.00 to +3.40) | +0.44 (-0.32 to +1.34) |
+| X, half | -20.65 | -15.89 | -16.82 |
+| Y, double | -24.93 | -24.74 | -26.92 |
+
+So nothing changes. The autumn gives no reason to change the daytime rules, and it could not have given one:
+
+- **The tracking factor in the clip check.** Twelve days were sunny enough for the check to act before the battery is full. The old rule and the new one chose differently on one to five of them, and the gaps ran from 0.6p a day worse to 0.9p better. April to mid-August has most of the days that will decide it.
+- **The shade grid** is worth about 0.3p a day in these decisions, and that could be chance. All of it comes from the 2am charge on four days in October and November, and there is nothing left of it when the house's use is known in advance. On the 12 sunny days open sky did better, by 1.4p to 2.2p a day, on too few days to mean much. The grid is there to have the forecast right.
+- **A better forecast** has little left to win. Knowing the day's sun exactly was worth between about 0.4p and 2p a day, nearly all of it at the 2am charge on five days in late September and October. On the 12 sunny days it did worse than the plugin, by 1.5p to 4p a day, which was not followed up.
+
+How far to trust it. Started at 5am from the battery level on record, the replay is about a point under the house at 4pm, a point or so either way (64 ordinary Flux days). That checks the energy sums and not the daytime rules, and it covers only one of the 12 sunny days. Its own overnight charge ends about 5 points higher than the house's did (3 to 8 by month), and why is not known. Every way of running it does the same, so the comparison stands.
+
+What it cannot say:
+
+- The clip check can act before the battery is full only on a day forecast at 40 kWh or more, because the bank-first hold covers the rest. The last of the 12 was on 22 September. The replay will be run again on April to July, with the rebuild of the shade grid on 8 July 2027.
+- It leaves out free hours, Saving Sessions, paid grid events and storms, and plans all day from the day-ahead forecast. Every day is priced at September 2026's Flux rates. December's are about 5% higher and give the same answers.
+- On an hour when the inverter was holding the panels back, the metered sun is a floor. With those hours lifted to what the forecast's shape says was there, the answers are the same (C 0.00, D -0.02, E +1.55).
+
 ## The limits of this evidence
 
 - The archive holds day-ahead forecasts. The plugin plans from forecasts fetched the same day, which are a little better, so the sizes above are a guide and not a promise.
 - Test 3 used the Flux prices from the test fixtures, which have the shape of the real ones, and 30 days is a small sample.
-- The daytime manager's own decisions were not replayed, apart from the clip check above. Its input is nearer the truth in summer and winter at every hour tested, and in September and October from 2pm, and further from it on September and October mornings, where with the tracking factor it reads about 2 kWh low. Reading low keeps energy in the battery. The cause is the shaded mornings, which is what the learnt factors describe, so the likely cure is to let the tracking ratio compare against a forecast that knows them. That needs its own replay. The last day in 2026 with an hour over 4.5 kW was 27 October, so by the sun's symmetry the first in 2027 is about the middle of February: the replay should be done before then.
+- The daytime manager's own decisions were not replayed for 5.152.0, apart from the clip check above. They have been since: see "The daytime manager, replayed".
 - Test 3 has no day before 3 October, and no summer day.
 - The plugin's own hourly record (`intraday_pv_tracking.json`) keeps only the hours when the inverter was free to take all the sun. From about 3pm most hours are missing, because the battery is full or the peak sale is running. Those are the hours the old keys got most wrong, so on that record the relabel scores level with the old keys (1.62 against 1.62 kWh a day in the wrong hour) while the factors gain 0.17. `tools/solar_shape_backtest.py` re-runs that check on a copy of the record.
 

@@ -6,7 +6,7 @@ nav_order: 5
 
 # What shades the arrays, and how the forecast knows
 
-Written 21 December 2026 for version 5.153.0. This is the working note behind the shade grid: a measured map, for each array, of how much direct sun gets through from each patch of sky. The forecast now takes the shaded part of the sun off each hour before it turns the hour into kWh.
+Written 21 December 2026 for version 5.153.0; the hours were measured again, from the meter, on 22 December. This is the working note behind the shade grid: a measured map, for each array, of how much direct sun gets through from each patch of sky. The forecast now takes the shaded part of the sun off each hour before it turns the hour into kWh.
 
 In short: the grid puts the day's solar in the right hours in every month tested, and it gets the clear winter day nearer. It does not make the day's total better across the whole record, and in September it made it a little worse. The figures for all of that are below.
 
@@ -24,7 +24,7 @@ Two rules decide which minutes count.
 
 **The sun must be vouched for by a string that faces it.** "The sun is out" means the day is one of twelve clear days picked by eye from `tools/shade_mask.py rank`, or that some string facing the sun (cosine of the angle over 0.4) is plainly lit that minute. A string seen at a glancing angle cannot vouch: its share is a small number over a small number, and bright cloud passes for sunshine. An array's own string counts as a witness. In principle that leans its partly shaded cells towards lit, so it was measured: with the array's own word left out, the cells both grids hold moved by 0.005 on the South array and 0.009 on the East, and 160 cells lost their only witness. The lean is too small to see and the lost cells are not, so it stays.
 
-**Minutes the inverter held the panels back are left out.** At the export limit, or on a full battery that has stopped charging, the inverter turns solar away. Every string drops together, and to this sum that looks exactly like shade. It happens on the clearest days at the highest sun, which is where a grid has least other evidence: 16% of the daylight minutes in the record, a quarter of September's and almost none of December's. A grid built without this rule "measured" half the beam blocked at midday in August and September on the South and West arrays alike. Two arrays on different roofs losing the same share at the same moment is the inverter, not a chimney. That grid scored better against the record than the one that ships, for the wrong reason, and was thrown away. The rule used is the plugin's own (`_pv_unclipped`), a little stricter: 85% of the export limit, and three minutes either side of a held minute. As a last check, where two arrays facing more than 60 degrees apart both read a patch of sky at 34 degrees or higher as shaded, that cell is left out of both: one such cell was left after the two rules, due south at 40 degrees, and at the top of its column it would have been carried upward for the whole summer.
+**Minutes the inverter held the panels back are left out.** At the export limit, or on a full battery that has stopped charging, the inverter turns solar away. Every string drops together, and to this sum that looks exactly like shade. It happens on the clearest days at the highest sun, which is where a grid has least other evidence: 8% of the daylight minutes in the record, a fifth of August's and none of December's. A grid built without this rule "measured" half the beam blocked at midday in August and September on the South and West arrays alike. Two arrays on different roofs losing the same share at the same moment is the inverter, not a chimney. That grid scored better against the record than the one that ships, for the wrong reason, and was thrown away. The rule is the plugin's own (`_pv_unclipped`), a little stricter: export at 85% of its limit or more, or a full battery taking nothing, with three minutes either side. A minute when the battery is giving power is not a held one, which the tool first got wrong: see "The build tool, mended" below. As a last check, where two arrays facing more than 60 degrees apart both read a patch of sky at 34 degrees or higher as shaded, that cell is left out of both: one such cell was left after the two rules, due south at 40 degrees, and at the top of its column it would have been carried upward for the whole summer.
 
 A cell is measured, not surveyed, so it also takes up anything else that makes an array give less than its stated tilt and bearing say it should, such as a roof that does not face quite where the quotation says. That is why a grid is only good for the tilt and bearing it was built with, and the plugin will not use it for any other.
 
@@ -63,28 +63,31 @@ What that means through the year, as the share of a clear day's direct beam on e
 | 21 March, 22 September | 26% | 9 to 10% | 15% | 37 to 38% |
 | 21 June | 25% | 1% | 0% | 16% |
 
-The first three rows come from sky the grid has seen. The June row is not: all of it comes from carrying the highest cell upward, mostly the south-east shade on the South array and the morning shade on the garage array. It is in keeping with the measured rows either side, and it is a guess. From the end of April the sun climbs past anything the grid has seen (its first day, 13 August, has the sun where 29 April does), so the grid should be built again at the end of May and once more after midsummer. Ship a rebuilt grid with `solar_shade.SHADE_MASK_VERSION` raised by one: that marks every record made with the old grid as being on another scale, and the plugin learns its scaling again from the archive.
+The first three rows come from sky the grid has seen. The June row is not: all of it comes from carrying the highest cell upward, mostly the south-east shade on the South array and the morning shade on the garage array. It is in keeping with the measured rows either side, and it is a guess. From the end of April the sun climbs past anything the grid has seen (its first day, 13 August, has the sun where 29 April does), so the grid will be built again on 27 May 2027 and once more on 8 July, after midsummer. The rule for putting a new one in was fixed on 22 December 2026: on days neither grid was built from it must put at least 0.05 kWh a day less in the wrong hour, clear of chance, be plainly worse in no month, leave the day's total level, and be no worse on last spring and summer. Ship a rebuilt grid with `solar_shade.SHADE_MASK_VERSION` raised by one: that marks every record made with the old grid as being on another scale, and the plugin learns its scaling again from the archive.
 
 ## The tests
 
 All of these used Open-Meteo's archive of day-ahead forecasts for the four arrays and the three models the plugin blends, against what the panels made, with each model scaled on the 45 days before as the plugin does. Nothing wrote to the inverter or the live server. `tools/shade_mask.py backtest` repeats tests 2 and 3 with the code that ships.
 
-**1. The hours, 127 days from 14 August to 20 December 2026.** This is the direct test of a shade map: is the sun in the forecast at the hours it is on the panels? With each day's forecast scaled to what was made, the energy put in the wrong hour, kWh a day:
+**1. The hours, 127 days from 14 August to 20 December 2026.** This is the direct test of a shade map: is the sun in the forecast at the hours it is on the panels? With each day's forecast scaled to what the meter says was made, the energy put in the wrong hour, kWh a day:
 
 | | All | Aug | Sep | Oct | Nov | Dec |
 |---|---|---|---|---|---|---|
-| As the plugin ran | 2.32 | 4.26 | 3.97 | 2.13 | 0.80 | 0.46 |
-| With the grid | 2.01 | 4.12 | 3.44 | 1.63 | 0.64 | 0.44 |
+| As the plugin ran | 2.15 | 3.97 | 3.76 | 1.99 | 0.69 | 0.36 |
+| With the grid | 1.83 | 3.75 | 3.18 | 1.50 | 0.54 | 0.35 |
+| With a grid from the other half of the days | 1.86 | 3.77 | 3.21 | 1.56 | 0.56 | 0.35 |
 
-Better in every month, and on 80 of the 127 days. The share of the day's solar that had arrived by a given hour (GMT):
+The gain is 0.32 kWh a day (95% range 0.17 to 0.49), and 0.30 (0.15 to 0.46) with a grid that had not seen the day. It is better in every month, though December's gain is next to nothing, and on 82 of the 127 days. The table first published here said 2.32 and 2.01. It was worked from the string readings, a few of which are impossible (up to 220 kW), and not from the meter.
 
-| | Sep by 9am | Sep by 11am | Oct by 10am | Oct by 11am | Nov by 10am | Nov by 11am |
-|---|---|---|---|---|---|---|
-| What the panels gave | 14% | 37% | 21% | 35% | 15% | 33% |
-| As the plugin ran | 19% | 43% | 25% | 40% | 17% | 36% |
-| With the grid | 15% | 38% | 21% | 35% | 15% | 33% |
+The share of the day's solar that had arrived by a given hour (GMT), on the 22 October days and 17 November days with every hour on the meter:
 
-That matters to the tracking factor, which compares the solar so far with the forecast so far and scales the rest of the day. [The time-of-day note](solar-time-of-day.md) records that the shaded mornings made it read low and took about 2 kWh off "solar still to come" on autumn mornings. On the days the inverter was not holding the panels back, the mean factor at 10am GMT went from 0.75 to 0.87 in October and from 0.96 to 1.08 in November; at 9am in November from 0.74 to 0.92. December's mornings are too small to say much: 1.09 became 1.27 at 10am, on a few tenths of a kWh. The daytime manager's own decisions have not been replayed with the grid, and that replay is still owed before mid-February 2027.
+| | Oct by 10am | Oct by 11am | Nov by 10am | Nov by 11am |
+|---|---|---|---|---|
+| What the panels gave | 20% | 35% | 14% | 31% |
+| As the plugin ran | 27% | 42% | 19% | 37% |
+| With the grid | 22% | 36% | 15% | 33% |
+
+That matters to the tracking factor, which compares the solar so far with the forecast so far and scales the rest of the day. [The time-of-day note](solar-time-of-day.md) records that the shaded mornings made it read low and took about 2 kWh off "solar still to come" on autumn mornings. On days when nothing had been held back by then, solar so far over forecast so far at 10am GMT went from 0.77 to 0.90 in October and from 0.73 to 0.85 in November, where 1.00 is right; at 9am in November it went from 0.55 to 0.71. December's mornings are too small to say much: 0.87 became 1.01 at 10am, on a few tenths of a kWh. What that is worth in the daytime manager's own decisions has since been replayed, and it is very little: see "The daytime manager, replayed" in the same note.
 
 **2. The day's total, 129 days from 14 August to 20 December 2026.** Mean error of the day-ahead figure, kWh a day:
 
@@ -94,7 +97,7 @@ That matters to the tracking factor, which compares the solar so far with the fo
 | With the grid | 2.57 | 4.72 | 4.43 | 1.81 | 1.39 | 0.79 |
 | With the grid, sky above it called clear | 2.77 | 5.08 | 5.01 | 1.86 | 1.39 | 0.79 |
 
-Level overall. Better in November and December, where the shade is deepest: over those 50 days the error fell from 1.37 to 1.15 kWh and the grid was nearer on 34 of them. They are days the grid was built from, which flatters it: on days it was not built from (test 3) the fall is from 1.37 to 1.23. On the 22 of those days forecast at 6 kWh or more, which are the clear ones, the forecast had been 1.5 kWh too high on average and is now 1.1 too high. Some of those days, as forecast then, with the grid, and as made: 12 November 14.7, 13.1, 11.7; 16 November 13.7, 11.9, 11.1; 21 November 10.7, 9.3, 8.3; 2 December 7.6, 6.5, 5.8; 3 December 7.0, 6.0, 5.1.
+Level overall. Better in November and December, where the shade is deepest: over those 50 days the error fell from 1.37 to 1.15 kWh and the grid was nearer on 34 of them. They are days the grid was built from, which flatters it: on days it was not built from (test 3) the fall is from 1.37 to 1.23. The meter also reads short on a day when the inverter turned sun away, 36 of the 129. With those days counted as "at least this much", the whole record is 2.34 as the plugin ran and 2.39 with the grid, which is level again (95% range 0.14 better to 0.26 worse). On the 22 of those days forecast at 6 kWh or more, which are the clear ones, the forecast had been 1.5 kWh too high on average and is now 1.1 too high. Some of those days, as forecast then, with the grid, and as made: 12 November 14.7, 13.1, 11.7; 16 November 13.7, 11.9, 11.1; 21 November 10.7, 9.3, 8.3; 2 December 7.6, 6.5, 5.8; 3 December 7.0, 6.0, 5.1.
 
 Worse in September, by 0.47 kWh a day on days that made about 29. The cause is not the shade, which the hours test shows is real in September too. It is the scaling, and the figure first given here for it was wrong: see "Bright days and dull days" below.
 
@@ -125,7 +128,7 @@ The evening figure for tomorrow, which is graded at midnight, is taken again if 
 
 A reply that lacks the direct beam or the diffuse light cannot be shaded, and is treated as a failed fetch. One sunny hour without them is a gap, as an hour with no figure at all is. Neither is passed on unshaded with the shaded mark on it.
 
-`intraday_pv_tracking.json`, the hourly record of forecast against actual, carries no mark. Its rows from before 5.153.0 was installed (21 December 2026) are on the open-sky scale, and the replay owed before mid-February should leave them out.
+`intraday_pv_tracking.json`, the hourly record of forecast against actual, carries no mark. Its rows from before 5.153.0 was installed (21 December 2026) are on the open-sky scale, so leave them out of any test of the forecast with the grid in it.
 
 The table of hourly factors under **Show Solar Time-of-Day Table** is learnt from the last 28 days of the hourly record, so for four weeks after the grid arrives it is learnt from a mixture. It is shown and not applied, so nothing acts on it.
 
@@ -167,7 +170,28 @@ Ways of scaling that were tried against this, each run as the plugin runs, on ea
 | Scaling only on days the inverter was not holding back | September 4.29 to 5.10 | Worse. Held-back days are not the cause. |
 | No scaling at all, the plain mean of the three models | 2.38 | The best on this record, and not because the grid was fitted to the same days: with a grid built from the other half it is 2.43 against 2.60. Left alone because the gain could still be nothing (95% range 0.48 better to 0.10 worse), and because it is worse in November (1.51 against 1.44) and December (1.06 against 0.91), when it reads 1.1 and 0.7 kWh too high. |
 
-Nothing here is good enough to change how a live forecast is scaled on the strength of one autumn. The thing to look at again, once February to April are on record, is the shorter window and whether the models still need scaling at all with the grid in. `tools/shade_mask.py backtest` now prints the lean by what the forecast said, so the days cannot be picked by outcome again.
+These errors are against the meter, which reads short on a day when the inverter turned sun away, and so favours a way that forecasts less. Counted as "at least this much" on those 36 days, the 45-day scale is out by 2.39 kWh a day, the 30-day one by 2.30 and no scaling by 2.00 (0.39 nearer than now, 95% range 0.08 to 0.77). Leaving the held-back days out altogether is no cure: what is left are the dull ones. Where nearly every day is held back the two ways of counting disagree and nothing is settled: on 11 May to 12 August 2026 the 30-day scale is 0.16 nearer by the meter and 0.14 further out as a floor, and no scaling is 1.28 further out and 0.73 nearer.
+
+Nothing here is good enough to change how a live forecast is scaled on the strength of one autumn. The shorter window, and whether the models still need scaling at all with the grid in, will be tested again on 6 May 2027, on February to April. The rule for a change was fixed on 22 December 2026: at least 0.10 kWh a day nearer the meter, clear of chance, more than 0.20 worse in no month, and ahead too with held-back days counted as "at least this much" and on the plugin's own record of its forecasts. `tools/shade_mask.py backtest` now prints the lean by what the forecast said, so the days cannot be picked by outcome again.
+
+## The build tool, mended
+
+Faults in `tools/shade_mask.py` came to light on 22 December 2026, while the rebuilds were being planned. Version 1.5 has them mended, with tests in `tests/tools/`.
+
+- It took the daily 4pm to 7pm battery sale for the inverter holding the panels back, because the export is at its limit. The sale runs in the mode that uses the panels first and makes up the rest from the battery, so the panels run free. That threw away about 6,200 minutes with the sun low in the west, which is why most of that sky was filled in and not measured.
+- Two of the inverter's modes do switch the panels off: selling from the battery first, and charging from the grid first. Those spells are read from the event log and left out. A listed clear day also drops any minute darker than its own sky would leave a roof in full shade.
+- One impossible string reading lost the whole day. Now it loses the minutes within five of it.
+- At high sun, a cell that two differently facing arrays both read as less than lit is cloud or the inverter. It used to need both under 70% of the beam. Now it needs both under 85%.
+
+A grid built again from the same days has 1,345 measured cells against 1,208, and the cells both hold differ by 0.01 on average. Most of the new ones are that western sky, where the filled-in figures had let too little sun through (on the West array with the sun under 20 degrees up, 68% of the beam where the measured cells say 88%). On the 127 days above, each scored with a grid from the other half, the two are level: the energy in the wrong hour is the same (95% range 0.02 kWh a day less to 0.01 more) and so is the day's total. That is no reason to change a live forecast, so the grid that shipped stays in until the May rebuild, which will use the mended tool.
+
+## Last spring and summer
+
+Each string has been on record only since 13 August 2026, but the solar total goes back to 26 March, so any grid can be scored on last spring even though none can be built from it. The grid carries the shade it saw upward to a sun it never saw. On a clear day in May that takes about 6 kWh off the South array.
+
+On the real day-ahead forecasts of 6 April to 12 August 2026, 129 days no grid has seen, it did neither harm nor good: against open sky the energy in the wrong hour is 0.02 kWh a day more (95% range 0.13 less to 0.15 more), and the day's total 0.02 further out (0.18 nearer to 0.22 further). Four softer versions were tried on the same days. The best, with all the higher morning shade at half strength, put 0.15 kWh a day less in the wrong hour and left the total level. None went in: four tries on one season prove little, that one would undo what the strings did measure from August to October, and the May rebuild will measure the sky in question.
+
+The same record hints at a tree. On the sun paths that April shares with late August, the four arrays together made more in spring on every patch of morning sky with enough days, by 10% to 26% depending on how strictly clear minutes are picked. The afternoons went from 5% less to 10% more, and colder, clearer spring air can explain that much on its own. Only string readings from the spring of 2027 can settle it.
 
 ## The limits of this evidence
 
@@ -175,5 +199,5 @@ Nothing here is good enough to change how a live forecast is scaled on the stren
 - 129 days is one autumn. The grid has not been tested on a spring or a summer, and from the end of April to mid-August the sun is higher than anything it has seen.
 - The spring sun retraces the autumn's path, so February to April should behave as October back to August did: better hours, and a day's total that is level or a little worse on sunny days.
 - The clear-sky model used to measure the cells is a simple one. Its errors go into the cells, and the plugin's scaling then takes out what is the same every day.
-- Trees were in leaf for the first half of the record and bare for the second, and one grid covers both.
+- Trees were in leaf for the first half of the record and bare for the second, and one grid covers both. The sun took different paths in the two halves, so they cannot be told apart yet. In spring it takes the autumn's path again with the trees bare, and the May rebuild will compare the two. If a tree shows, it will build one grid for each half of the year.
 - The Ecowitt station's own solar sensor is shaded in winter too (20 to 90 W/m2 at clear middays in November), so it cannot stand in as a check.
