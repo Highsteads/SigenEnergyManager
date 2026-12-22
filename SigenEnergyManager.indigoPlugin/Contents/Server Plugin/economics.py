@@ -818,7 +818,8 @@ class Economics:
 
         if about_gas:
             for key in ("yesterday", "day_before", "today"):
-                if out.get(key):
+                # a standing charge alone turns no m3 into kWh
+                if out.get(key) and (out[key].get("gas_unit_gbp") or 0) > 0:
                     out[key]["gas_estimated_factor"] = True
 
         # ---- Month to date (settled rows this month) ----

@@ -627,7 +627,7 @@ class TestADayOctopusNeverCompletes(unittest.TestCase):
 class TestGasIsMarkedAsAbout(unittest.TestCase):
     """F-068: a meter that reads in m3 is converted by a fixed factor."""
 
-    def _cards(self, unit):
+    def _cards(self, unit, burned=True):
         p = _priced_plugin()
         p.octopus = MagicMock()
         p.octopus.gas_mprn = p.octopus.gas_serial = "X"
@@ -636,8 +636,10 @@ class TestGasIsMarkedAsAbout(unittest.TestCase):
             "elec": {"standing_p": 50.0, "unit_p": 20.0},
             "gas": {"standing_p": 30.0, "unit_p": 7.0}}
         with open(os.path.join(p.data_dir, "daily_history.json"), "w", encoding="utf-8") as fh:
-            json.dump([{"date": "2026-09-13", "rate_today_p": 20.0, "grid_import_kwh": 1.0,
-                        "grid_export_kwh": 0.0}], fh)
+            # an older settled day with a gas figure, which later days borrow
+            gas = [{"date": "2026-09-12", "cost_settled": True, "gas_kwh": 5.0}] if burned else []
+            json.dump(gas + [{"date": "2026-09-13", "rate_today_p": 20.0, "grid_import_kwh": 1.0,
+                              "grid_export_kwh": 0.0}], fh)
         with patch.object(plugin, "_london_now",
                           return_value=datetime(2026, 9, 14, 12, 0, tzinfo=LONDON)):
             out = p._econ._whole_house_summary(20.0, 15.0, 1.0, 0.0)
@@ -648,6 +650,11 @@ class TestGasIsMarkedAsAbout(unittest.TestCase):
 
     def test_a_kwh_meter_does_not(self):
         self.assertEqual([c.get("gas_estimated_factor") for c in self._cards("kwh")], [None, None])
+
+    def test_a_standing_charge_alone_estimates_nothing(self):
+        cards = self._cards("m3", burned=False)
+        self.assertEqual([c["gas_gbp"] for c in cards], [0.3, 0.3])
+        self.assertEqual([c.get("gas_estimated_factor") for c in cards], [None, None])
 
 
 class TestPennies(unittest.TestCase):
