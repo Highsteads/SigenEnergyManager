@@ -789,7 +789,7 @@ class AccountingMixin:
         except (TypeError, ValueError):
             pv_w = None
         now = time.monotonic()
-        # "In a row" is judged by the poll setting, which can be up to 120 s.
+        # "In a row" is judged by the poll setting, which can be up to 600 s.
         near_s = max(60.0, 2.0 * float(getattr(self, "modbus_poll_s", 0) or 0))
         last = getattr(self, "_last_solar_reading", None)
         self._last_solar_reading = None if pv_w is None else (pv_w, now)
