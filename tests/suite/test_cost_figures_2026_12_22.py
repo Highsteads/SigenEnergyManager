@@ -527,6 +527,36 @@ class TestADayIsPricedOnlyFromItsOwnRow(unittest.TestCase):
         with open(os.path.join(p.data_dir, "daily_history.json"), encoding="utf-8") as fh:
             self.assertEqual(json.load(fh)[-1]["rate_today_p"], 21.0)
 
+    def test_off_flux_the_next_rates_refresh_fills_a_price_not_had_at_midnight(self):
+        from test_review_2026_10_02 import _mk
+        day = "2026-10-01"
+        p = _mk()
+        p.latest_rates_data = {"tariff_info": {"tariff_key": "tracker"}}
+        a = datetime(2026, 10, 1, tzinfo=LONDON)
+        p.octopus = MagicMock()
+        p.octopus.get_current_tariff.return_value = {"tariff_key": "tracker",
+                                                     "detected_key": "tracker"}
+        p.octopus.get_all_monitored_rates.return_value = {"tracker": {"today_p": 16.0}}
+        p.octopus.get_agile_rates.return_value = []
+        p.octopus.get_account_financials.return_value = None
+        p.octopus.get_import_prices_for_day.return_value = None     # midnight: no answer
+        path = os.path.join(p.data_dir, "daily_history.json")
+
+        def row():
+            with open(path, encoding="utf-8") as fh:
+                return json.load(fh)[-1]
+
+        with patch.object(plugin, "log"), \
+             patch.object(p, "_update_tariff_device"), \
+             patch.object(p, "_write_tariff_schedule_variables"):
+            p._write_daily_history(day)
+            self.assertIsNone(row()["rate_today_p"])
+            p.octopus.get_import_prices_for_day.return_value = [
+                (a, a + timedelta(days=1), 21.0)]
+            p._refresh_octopus_rates()
+        self.assertEqual((row()["rate_today_p"], row()["import_rate_basis"]),
+                         (21.0, "agreement"))
+
 
 class TestADayOctopusNeverCompletes(unittest.TestCase):
     """F-067."""
