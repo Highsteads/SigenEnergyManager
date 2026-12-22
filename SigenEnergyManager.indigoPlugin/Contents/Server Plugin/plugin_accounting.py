@@ -2305,18 +2305,19 @@ class AccountingMixin:
             # The import side, only where the row carries its own rate: the settle
             # fell back to the ledger rate for a row without one, and that stands.
             unit_cost = float(rec.get("import_kwh_octo")) * float(rec.get("rate_today_p")) / 100.0
-            bill = (unit_cost + float(rec.get("elec_standing_gbp") or 0.0)
-                    + float(rec.get("gas_unit_cost_gbp") or 0.0)
-                    + float(rec.get("gas_standing_gbp") or 0.0))
+            bill = sum(Economics._pence(v) for v in (
+                unit_cost, rec.get("elec_standing_gbp"), rec.get("gas_unit_cost_gbp"),
+                rec.get("gas_standing_gbp"))) / 100
             update["elec_unit_cost_gbp"]   = round(unit_cost, 2)
-            update["whole_house_bill_gbp"] = round(bill, 2)
+            update["whole_house_bill_gbp"] = bill
         except (TypeError, ValueError):
             pass
-        revenue = exp_kwh * exp_p / 100.0
+        revenue = Economics._pence(exp_kwh * exp_p / 100.0)
+        net     = revenue - Economics._pence(bill)
         update.update({
-            "export_revenue_gbp": round(revenue, 2),
-            "wh_net_gbp":         round(revenue - bill, 2),
-            "covered":            bool(revenue >= bill),
+            "export_revenue_gbp": revenue / 100,
+            "wh_net_gbp":         net / 100,
+            "covered":            net >= 0,
         })
         rec.update(update)
 

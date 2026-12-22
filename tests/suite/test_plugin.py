@@ -770,9 +770,11 @@ class TestWholeHouseCard(unittest.TestCase):
         c = plugin.Plugin._wh_card_from_row(self.SETTLED)
         self.assertEqual(c["electric_gbp"], 0.64)     # 0.02 + 0.62
         self.assertEqual(c["gas_gbp"], 0.82)          # 0.53 + 0.29
-        self.assertEqual(c["bill_gbp"], 1.45)
+        # The saved 1.45 was added up from unrounded parts. The parts on show
+        # make 1.46, so that is the bill.
+        self.assertEqual(c["bill_gbp"], 1.46)
         self.assertEqual(c["export_gbp"], 4.42)
-        self.assertEqual(c["net_gbp"], 2.97)
+        self.assertEqual(c["net_gbp"], 2.96)
         self.assertTrue(c["covered"])
         self.assertFalse(c["provisional"])
         self.assertFalse(c["gas_estimated"])
@@ -962,7 +964,7 @@ class TestWholeHouseSummary(unittest.TestCase):
         return {"date": date, "month": date[:7], "cost_settled": True,
                 "whole_house_bill_gbp": bill, "export_revenue_gbp": exp,
                 "wh_net_gbp": round(exp - bill, 2), "covered": covered, "gas_kwh": 8.0,
-                "elec_unit_cost_gbp": 0.02, "elec_standing_gbp": 0.62,
+                "elec_unit_cost_gbp": 0.02, "elec_standing_gbp": round(bill - 0.84, 2),
                 "gas_unit_cost_gbp": 0.53, "gas_standing_gbp": 0.29}
 
     def test_today_provisional_balance_and_yesterday(self):

@@ -505,3 +505,63 @@ class TestGasIsMarkedAsAbout(unittest.TestCase):
 
     def test_a_kwh_meter_does_not(self):
         self.assertEqual([c.get("gas_estimated_factor") for c in self._cards("kwh")], [None, None])
+
+
+class TestPennies(unittest.TestCase):
+    """F-071: each part to pennies first, and every total a sum of those."""
+
+    # 1.004 + 0.604 + 2.004 + 0.29 is 3.902, but the four figures on show make 3.89.
+    PARTS = (1.004, 0.604, 2.004, 0.29)
+
+    def test_a_card_adds_up(self):
+        a, b, c, d = self.PARTS
+        card = economics.Economics._wh_build_card(10.0, 20.0, a * 10, 19.45,
+                                                  b * 100, 10.0, c * 10, d * 100,
+                                                  provisional=True, gas_estimated=False)
+        self.assertEqual((card["electric_gbp"], card["gas_gbp"], card["bill_gbp"]),
+                         (1.60, 2.29, 3.89))
+        self.assertEqual((card["export_gbp"], card["net_gbp"], card["covered"]),
+                         (3.89, 0.0, True))
+        self.assertEqual(str(card["net_gbp"]), "0.0")
+
+    def test_a_saved_row_is_added_up_again(self):
+        card = economics.Economics._wh_card_from_row(
+            {"cost_settled": True, "elec_unit_cost_gbp": 1.0, "elec_standing_gbp": 0.6,
+             "gas_unit_cost_gbp": 2.0, "gas_standing_gbp": 0.29,
+             "whole_house_bill_gbp": 3.90, "export_revenue_gbp": 1.0, "wh_net_gbp": -2.90,
+             "covered": False})
+        self.assertEqual((card["bill_gbp"], card["net_gbp"]), (3.89, -2.89))
+
+    def test_settling_saves_totals_that_are_the_sum_of_the_parts(self):
+        a, b, c, d = self.PARTS
+        ledger = {"elec_standing_p": b * 100, "gas_unit_p": c * 10, "gas_standing_p": d * 100,
+                  "export_p": 15.0}
+        got = economics.Economics._settled_cost_fields(
+            {"date": "2026-09-13", "rate_today_p": a * 10, "grid_export_kwh": 0.0},
+            10.0, 10.0, None, ledger)
+        self.assertEqual((got["whole_house_bill_gbp"], got["wh_net_gbp"]), (3.89, -3.89))
+        rec = dict(got, rate_today_p=a * 10, export_rate_p=15.0, grid_export_kwh=0.0,
+                   whole_house_bill_gbp=9.0)
+        plugin.Plugin._resettle_day_money(rec)
+        self.assertEqual((rec["whole_house_bill_gbp"], rec["wh_net_gbp"]), (3.89, -3.89))
+
+    def test_todays_net_and_benefit_are_made_of_the_figures_shown(self):
+        got = economics.Economics._compute_daily_economics(
+            1.0, 1.0, 1.0, 1.004 * 100, 2.008 * 100, grid_only_rate_p=3.004 * 100)
+        self.assertEqual((got["net_today_gbp"], got["solar_benefit_gbp"]), (1.01, 4.01))
+        got = economics.Economics._compute_daily_economics(
+            1.0, 1.0, 1.0, 100.4, 100.6, grid_only_rate_p=100.4)
+        # 1.01 - 1.00, not 1.006 - 1.004 rounded
+        self.assertEqual(got["net_today_gbp"], 0.01)
+
+    def test_a_tables_net_is_export_less_import_as_shown(self):
+        econ = object.__new__(plugin.Plugin)
+        econ.data_dir, econ.octopus, econ.logger, econ.pluginPrefs = (
+            _priced_plugin().data_dir, None, MagicMock(), {})
+        econ.store = {}
+        out = econ._econ._aggregate_days(
+            [{"date": "2026-09-13", "rate_today_p": 100.4, "export_rate_p": 100.6,
+              "grid_import_kwh": 1.0, "grid_export_kwh": 1.0, "home_kwh": 1.0}], 15.0, None, 0.0)
+        self.assertEqual(out["net_total_gbp"],
+                         round(out["export_total_gbp"] - out["import_total_gbp"], 2))
+        self.assertEqual(out["net_total_gbp"], 0.01)

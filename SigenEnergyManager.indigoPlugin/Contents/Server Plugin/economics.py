@@ -193,6 +193,12 @@ class Economics:
         return g if g > 0 else import_rate_p
 
     @staticmethod
+    def _pence(gbp):
+        """Pounds as whole pence. Every total is added up from these, so that the
+        figures on show always make the total beside them."""
+        return int(round(round(float(gbp or 0.0), 2) * 100))
+
+    @staticmethod
     def _compute_daily_economics(home_kwh, import_kwh, export_kwh,
                                  import_rate_p, export_rate_p,
                                  grid_only_rate_p=None):
@@ -231,10 +237,12 @@ class Economics:
         import_cost_p   = import_kwh * import_rate_p
         export_rev_p    = export_kwh * export_rate_p
         no_solar_cost_p = home_kwh   * grid_only_p
-        net_p           = export_rev_p - import_cost_p
-        benefit_p       = no_solar_cost_p - import_cost_p + export_rev_p
         def _gbp(p):
             return round(p / 100.0, 2)
+        cost, earned, grid_only_cost = (
+            Economics._pence(_gbp(v)) for v in (import_cost_p, export_rev_p, no_solar_cost_p))
+        net_p           = earned - cost
+        benefit_p       = grid_only_cost - cost + earned
         return {
             "import_rate_p":      round(float(import_rate_p), 2),
             "export_rate_p":      round(float(export_rate_p), 2),
@@ -332,27 +340,28 @@ class Economics:
         es = (elec_standing_p / 100.0) if elec_standing_p is not None else 0.0
         gu = (gas_kwh * gas_unit_p / 100.0) if (gas_kwh is not None and gas_unit_p is not None) else 0.0
         gs = (gas_standing_p / 100.0) if gas_standing_p is not None else 0.0
-        bill = eu + es + gu + gs
+        eu_p, es_p, gu_p, gs_p = (Economics._pence(v) for v in (eu, es, gu, gs))
+        bill_p = eu_p + es_p + gu_p + gs_p
         # `is None` not truthiness — a genuine 0p export rate is a real rate,
         # and the old test silently swapped it for 12p.
         er   = export_rate_p if export_rate_p is not None else DEFAULT_EXPORT_RATE_P
-        exp  = (export_kwh or 0.0) * er / 100.0
+        exp_p = Economics._pence((export_kwh or 0.0) * er / 100.0)
         return {
             # The kWh these costs were computed FROM, carried alongside them so
             # a consumer cannot pair a live cost with a stale volume.
             "import_kwh":            import_kwh,
             "export_kwh":            export_kwh,
             "gas_kwh":               gas_kwh,
-            "electric_unit_gbp":     None if rate_missing else round(eu, 2),
-            "electric_standing_gbp": round(es, 2),
-            "electric_gbp":          None if rate_missing else round(eu + es, 2),
-            "gas_unit_gbp":          round(gu, 2),
-            "gas_standing_gbp":      round(gs, 2),
-            "gas_gbp":               round(gu + gs, 2),
-            "bill_gbp":              None if rate_missing else round(bill, 2),
-            "export_gbp":            round(exp, 2),
-            "net_gbp":               None if rate_missing else round(exp - bill, 2),
-            "covered":               None if rate_missing else bool(exp >= bill),
+            "electric_unit_gbp":     None if rate_missing else eu_p / 100,
+            "electric_standing_gbp": es_p / 100,
+            "electric_gbp":          None if rate_missing else (eu_p + es_p) / 100,
+            "gas_unit_gbp":          gu_p / 100,
+            "gas_standing_gbp":      gs_p / 100,
+            "gas_gbp":               (gu_p + gs_p) / 100,
+            "bill_gbp":              None if rate_missing else bill_p / 100,
+            "export_gbp":            exp_p / 100,
+            "net_gbp":               None if rate_missing else (exp_p - bill_p) / 100,
+            "covered":               None if rate_missing else exp_p >= bill_p,
             "rate_missing":          rate_missing,
             "provisional":           provisional,
             "gas_estimated":         gas_estimated,
@@ -387,6 +396,17 @@ class Economics:
         es = rec.get("elec_standing_gbp")  or 0.0
         gu = rec.get("gas_unit_cost_gbp")  or 0.0
         gs = rec.get("gas_standing_gbp")   or 0.0
+        eu_p, es_p, gu_p, gs_p = (Economics._pence(v) for v in (eu, es, gu, gs))
+        bill = (eu_p + es_p + gu_p + gs_p) / 100
+        if all(rec.get(k) is None for k in ("elec_unit_cost_gbp", "elec_standing_gbp",
+                                            "gas_unit_cost_gbp", "gas_standing_gbp")):
+            bill = rec.get("whole_house_bill_gbp")    # no parts to add up: unknown stays so
+        export = rec.get("export_revenue_gbp")
+        if export is None or bill is None:
+            net, covered = None, rec.get("covered")
+        else:
+            net = (Economics._pence(export) - Economics._pence(bill)) / 100
+            covered = net >= 0
         return {
             # The kWh the settle step actually PRICED — import_kwh_octo, not
             # grid_import_kwh.  Publishing any other figure beside these costs
@@ -395,18 +415,17 @@ class Economics:
             "import_kwh":            rec.get("import_kwh_octo"),
             "export_kwh":            rec.get("grid_export_kwh"),
             "gas_kwh":               rec.get("gas_kwh"),
-            "electric_unit_gbp":     round(eu, 2),
-            "electric_standing_gbp": round(es, 2),
-            "electric_gbp":          round(eu + es, 2),
-            "gas_unit_gbp":          round(gu, 2),
-            "gas_standing_gbp":      round(gs, 2),
-            "gas_gbp":               round(gu + gs, 2),
-            "bill_gbp":              rec.get("whole_house_bill_gbp"),
-            "export_gbp":            rec.get("export_revenue_gbp"),
-            "net_gbp":               rec.get("wh_net_gbp"),
-            "covered":               rec.get("covered"),
-            **Economics._with_free(rec.get("export_revenue_gbp"),
-                                   rec.get("whole_house_bill_gbp"), free),
+            "electric_unit_gbp":     eu_p / 100,
+            "electric_standing_gbp": es_p / 100,
+            "electric_gbp":          (eu_p + es_p) / 100,
+            "gas_unit_gbp":          gu_p / 100,
+            "gas_standing_gbp":      gs_p / 100,
+            "gas_gbp":               (gu_p + gs_p) / 100,
+            "bill_gbp":              bill,
+            "export_gbp":            export,
+            "net_gbp":               net,
+            "covered":               covered,
+            **Economics._with_free(export, bill, free),
             "provisional":           False,
             "gas_estimated":         False,
         }
@@ -1009,13 +1028,24 @@ class Economics:
         def _ga(p):
             return round(p / 100.0 / counted, 2)
 
+        # Net and benefit are made of the totals as they are shown.
+        def _shown(p):
+            return self._pence(_g(p))
+
+        imported = _shown(total_imp_p)
+        earned   = _shown(total_exp_p + unk_exp_p)
+        credit   = _shown(free_p + unk_free_p)
+        net      = earned - imported + credit
+        benefit  = (_shown(total_no_solar_p + unk_st_p) - _shown(total_st_p + unk_st_p)
+                    + net)
+
         out = {
             "days":                counted,
             "import_total_gbp":    _g(total_imp_p),
             "export_total_gbp":    _g(total_exp_p + unk_exp_p),
             "no_solar_total_gbp":  _g(total_no_solar_p + unk_st_p),
-            "net_total_gbp":       _g(total_net_p + unk_exp_p + free_p + unk_free_p),
-            "benefit_total_gbp":   _g(total_benefit_p + unk_exp_p + free_p + unk_free_p),
+            "net_total_gbp":       net / 100,
+            "benefit_total_gbp":   benefit / 100,
             "free_total_gbp":      _g(free_p + unk_free_p) if free_p + unk_free_p else None,
             "elec_whole_house_total_gbp": round(total_elec_wh_gbp + unk_st_p / 100.0, 2),
             # The averages are a day's figure, over the fully priced days only.
@@ -1471,9 +1501,9 @@ class Economics:
         elec_standing  = day_elec_standing_p / 100.0
         gas_unit_cost  = gas_kwh * day_gas_unit_p / 100.0
         gas_standing   = day_gas_standing_p / 100.0
-        bill           = elec_unit_cost + elec_standing + gas_unit_cost + gas_standing
-        export_rev     = export_kwh * export_rate_p / 100.0
-        net            = export_rev - bill
+        bill_p         = sum(Economics._pence(v) for v in
+                             (elec_unit_cost, elec_standing, gas_unit_cost, gas_standing))
+        export_p       = Economics._pence(export_kwh * export_rate_p / 100.0)
 
         return {
             "import_kwh_octo":      round(import_kwh, 3),
@@ -1483,9 +1513,9 @@ class Economics:
             "elec_standing_gbp":    round(elec_standing, 2),
             "gas_unit_cost_gbp":    round(gas_unit_cost, 2),
             "gas_standing_gbp":     round(gas_standing, 2),
-            "whole_house_bill_gbp": round(bill, 2),
-            "export_revenue_gbp":   round(export_rev, 2),
-            "wh_net_gbp":           round(net, 2),
-            "covered":              bool(export_rev >= bill),
+            "whole_house_bill_gbp": bill_p / 100,
+            "export_revenue_gbp":   export_p / 100,
+            "wh_net_gbp":           (export_p - bill_p) / 100,
+            "covered":              export_p >= bill_p,
             "cost_settled":         True,
         }
