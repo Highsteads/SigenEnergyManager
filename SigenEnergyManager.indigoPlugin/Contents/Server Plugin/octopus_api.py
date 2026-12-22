@@ -196,11 +196,11 @@ SAVING_SESSIONS_NEG_CACHE_TTL = 300   # 5 min - debounce failures (this is a non
 # Gas volume (m3) -> kWh conversion.  Octopus bills gas in kWh but the
 # consumption API returns m3 for metric SMETS meters.  kWh = m3 * VCF * CV / 3.6.
 # CV (calorific value, MJ/m3) varies slightly by region/day and is printed on each
-# bill; default 39.5 gives ~11.19 kWh/m3.  Override via the gas_kwh_per_m3 ctor arg
+# bill; default 39.5 gives ~11.22 kWh/m3.  Override via the gas_kwh_per_m3 ctor arg
 # to match your bill exactly.
 GAS_VCF          = 1.02264
 GAS_CALORIFIC_MJ = 39.5
-GAS_KWH_PER_M3   = GAS_VCF * GAS_CALORIFIC_MJ / 3.6   # ~11.19
+GAS_KWH_PER_M3   = GAS_VCF * GAS_CALORIFIC_MJ / 3.6   # ~11.22
 
 # Tariff key constants
 TARIFF_TRACKER  = "tracker"
@@ -603,7 +603,7 @@ class OctopusAPI:
             gas_serial:     Gas meter serial number (optional)
             export_mpan:    Electricity export meter point number (optional)
             export_serial:  Electricity export meter serial number (optional)
-            gas_kwh_per_m3: m3->kWh calorific factor (default ~11.19)
+            gas_kwh_per_m3: m3->kWh calorific factor (default ~11.22)
             tariff_override: Force the active tariff instead of detecting it. One of
                             TARIFF_OVERRIDE_CHOICES, or "" / "auto" to detect normally.
                             Rehearses a tariff you have not switched to yet; it does not

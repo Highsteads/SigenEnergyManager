@@ -61,7 +61,7 @@ Needed for the plugin to know your tariff and prices, and for the costs. You can
 | **Electricity MPAN** and **Electricity meter serial** | Your electricity meter's 13-digit MPAN and serial number, from your bill. |
 | **Export MPAN** and **Export meter serial** | Optional. The MPAN of your export meter, which is different from the import one. With these, the plugin compares what the inverter says it sold each day with what Octopus recorded, for the last seven days Octopus have settled, and flags any day more than 5% apart. My [Dashboards plugin](https://github.com/Highsteads/Dashboards) shows this on its Export Sync card. |
 | **Gas MPRN** and **Gas meter serial** | Optional. With these, the costs include your gas. Gas figures come through about a day late, so today's gas is an estimate until then. |
-| **Gas calorific factor** | Optional. The kWh in each cubic metre of gas, used to turn a metric gas meter's reading into kWh. Blank uses about 11.19. For costs to the penny, use the figure on your Octopus bill. |
+| **Gas calorific factor** | Optional. The kWh in each cubic metre of gas, used to turn a metric gas meter's reading into kWh. Blank uses about 11.22. It changes a little on every bill, so gas costs are about right until Octopus bills them. For the closest, divide the kWh on your latest gas bill by its cubic metres. |
 | **Gas meter reports in** | **Cubic metres** for most metric meters, or **kWh** for the smart meters that report kWh directly. |
 | **Grid region** | Your electricity region, which sets the prices Octopus charge you and the Saving Sessions open to you. North East England to start with. |
 

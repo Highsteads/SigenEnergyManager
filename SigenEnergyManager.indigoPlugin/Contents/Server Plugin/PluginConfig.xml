@@ -111,7 +111,7 @@
         <Label>Gas calorific factor (kWh per m3, optional):</Label>
     </Field>
     <Field id="label_gasKwhPerM3_info" type="label">
-        <Label>Defaults to about 11.19. Set it to the exact figure on your Octopus bill if you want gas costs accurate to the penny.</Label>
+        <Label>Defaults to about 11.22. It changes a little on every bill, so gas costs are about right until Octopus bills them. For the closest, divide the kWh on your latest gas bill by its cubic metres.</Label>
     </Field>
     <Field id="gasMeterUnit" type="menu" defaultValue="m3">
         <Label>Gas meter reports in:</Label>
