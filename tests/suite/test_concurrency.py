@@ -11,6 +11,7 @@
 # Date:        22-12-2026
 # Version:     1.1
 
+import atexit
 import shutil
 import sys
 import tempfile
@@ -62,6 +63,15 @@ def setUpModule():
     unittest.addModuleCleanup(shutil.rmtree, DATA["dir"], ignore_errors=True)
 
 
+def _data_dir():
+    """That folder, or one of its own for a file that borrows _mk_plugin without
+    running this one first."""
+    if "dir" not in DATA:
+        DATA["dir"] = tempfile.mkdtemp(prefix="sem_concurrency_")
+        atexit.register(shutil.rmtree, DATA["dir"], True)
+    return DATA["dir"]
+
+
 def _mk_plugin():
     """Minimal Plugin instance able to run _tick with every stage idle."""
     p = plugin.Plugin.__new__(plugin.Plugin)
@@ -69,7 +79,7 @@ def _mk_plugin():
     p.logger = MagicMock()
     p.debug = False
     p.pluginPrefs = {}
-    p.data_dir = DATA["dir"]
+    p.data_dir = _data_dir()
     p.modbus = None
     p.octopus = None
     p.forecast = None

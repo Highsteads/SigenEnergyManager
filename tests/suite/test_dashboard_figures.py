@@ -449,6 +449,19 @@ class TestPlanAtSunrise(unittest.TestCase):
         self.assertEqual(found["soc_pct"], 60.0)
         self.assertFalse(found["viable"])
 
+    def test_stopping_at_the_half_held_back_after_a_power_cut_is_not_running_out(self):
+        """22-12-2026: a cut at 11:32am lifted the plan's floor to 50% for four hours. The
+        evening came down to it, and the page said the battery would not last."""
+        sunrise = self.NOW + timedelta(minutes=80)
+        held = _payload(self.NOW, [52.0, 50.0, 60.0, 60.0], {1: 4.0},
+                        reservePct=50.0, ownReservePct=15.0)
+        self.assertIs(fp.at_sunrise(held, self.NOW, sunrise)["viable"], True)
+        self.assertIs(fp.at_sunrise(dict(held, ownReservePct=50.0), self.NOW, sunrise)["viable"], False)
+        # a plan file from an older version has only the one figure
+        older = dict(held)
+        del older["ownReservePct"]
+        self.assertIs(fp.at_sunrise(older, self.NOW, sunrise)["viable"], False)
+
     def test_a_plan_that_cannot_answer_gives_nothing(self):
         sunrise = self.NOW + timedelta(minutes=40)
         good = _payload(self.NOW, [50.0, 60.0, 70.0])

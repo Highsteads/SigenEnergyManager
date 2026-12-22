@@ -2,7 +2,7 @@
 
 **Runs a Sigenergy solar battery from Indigo, so the house buys as little from the grid as it can.**
 
-**Version:** 5.154.1 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
+**Version:** 5.154.2 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
 
 **[Read the full guide](https://highsteads.github.io/SigenEnergyManager/)** — setting up, how it decides what the battery does, and what to do when something goes wrong.
 
@@ -54,6 +54,8 @@ My [Dashboards plugin](https://github.com/Highsteads/Dashboards) reads this plug
 The [full guide](https://highsteads.github.io/SigenEnergyManager/) goes through each step, explains every setting, and covers what to do if something does not work.
 
 ## What's new
+
+**5.154.2 (22 December 2026)** - The plan ahead no longer stops short each morning. Octopus sends the next day's prices late in the morning, so from sunrise until then the plan ended at 2am, before the night's charge, and the page could not say how full the battery would be at the next sunrise. It now carries on with today's Flux prices until the new ones arrive, and says so. "Lasts until sunrise" no longer says No after a power cut or in a storm warning just because the battery comes down to the half that is being held back. It is judged against the battery's own reserve. Nothing about when the battery charges or sells has changed.
 
 **5.154.1 (22 December 2026)** - The Event Log no longer repeats itself while the battery is charging or during the evening peak. The plugin logs what it is doing when that changes, and it compared each line only with the one before. On 22 December the amount it could not buy before 4:58am sat right on the half kilowatt-hour at which the log mentions it, so that sentence came and went and the line was written 17 times in seven minutes. Between 4pm and 7pm two reasons for not selling took turns in the same way, about every nine minutes. The plugin now remembers what it has already logged for as long as the battery is doing the same thing, and logs an earlier line again only when the last one in the log has been out of date for a quarter of an hour. A new line, and every start and stop of a sale, is still logged at once. From 1 December to the morning of the 22nd there would have been 142 of these lines where there were 260. When the battery charges and sells has not changed.
 

@@ -548,11 +548,11 @@ header h1{
       <div id="action-badge" class="action-badge action-unknown" data-help-title="Current action" data-help="Self Consumption = standard mode. Solar overflow = exporting daytime PV surplus. Night Export = flood-prevention pre-drain before a sunny day. Starting Import = grid charging now (rare on Tracker). Import Scheduled = will charge at the next cheap window.">&#8212;</div>
       <div class="dl">
         <div class="dl-item">
-          <span class="dk" data-help-title="Lasts until sunrise" data-help="Will the battery stay above its reserve until the sun next comes up? When the plan ahead reaches that sunrise, the answer counts any charge it means to buy. When it does not, usually from sunrise until Octopus sends tomorrow&#8217;s prices, this says it is not known yet. Once the evening sale is over it can still say Yes, if the battery would last with nothing bought tonight.">Lasts until sunrise</span>
+          <span class="dk" data-help-title="Lasts until sunrise" data-help="Will the battery stay above its reserve until the sun next comes up? The answer comes from the plan ahead and counts any charge it means to buy. Until Octopus sends tomorrow&#8217;s prices, late in the morning, the plan goes by today&#8217;s. With no fresh plan, as just after a restart, this says it is not known yet. Once the evening sale is over it can still say Yes, if the battery would last with nothing bought tonight.">Lasts until sunrise</span>
           <span class="dv" id="dec-dawn">&#8212;</span>
         </div>
         <div class="dl-item">
-          <span class="dk" data-help-title="Battery at sunrise" data-help="What the battery should hold when the sun next comes up, from the plan ahead, with any charge it means to buy counted. When the plan does not reach that sunrise, usually from this one until Octopus sends tomorrow&#8217;s prices, it is not known yet. Once the evening sale is over the manager&#8217;s own sum stands in, which leaves tonight&#8217;s charge out, and the line underneath says so.">Battery at sunrise</span>
+          <span class="dk" data-help-title="Battery at sunrise" data-help="What the battery should hold when the sun next comes up, from the plan ahead, with any charge it means to buy counted. Until Octopus sends tomorrow&#8217;s prices, late in the morning, the plan goes by today&#8217;s. With no fresh plan it is not known yet. Once the evening sale is over the manager&#8217;s own sum stands in, which leaves tonight&#8217;s charge out, and the line underneath says so.">Battery at sunrise</span>
           <span class="dv" id="dec-soc-dawn">&#8212;</span>
         </div>
         <div class="dl-note" id="dec-dawn-when" hidden></div>

@@ -3,9 +3,9 @@
 # Filename:    forward_plan.py
 # Description: The plan ahead: what the battery is expected to do in each half hour
 #              from now, and why. Pure functions, no network and no Indigo.
-# Author:      CliveS & Claude Fable 5.2
-# Date:        10-12-2026 15:30
-# Version:     1.0
+# Author:      CliveS & Claude Fable 5.2 (1.0); Claude Opus 5.6 (1.1)
+# Date:        22-12-2026 12:30
+# Version:     1.1
 #
 # ONE PLANNER. Every half hour of the plan is decided by flux_strategy.plan(), the
 # same function the supervisor acts on, given the same inputs with the clock moved
@@ -23,8 +23,10 @@
 # own, but the plan steps in half hours and the supervisor every minute, so a
 # sale that ends at ten past is shown ending on the half hour; the plan assumes
 # every decision reaches the inverter at once, with no stand-down and nothing
-# else holding it; and the slots after the first read the forecast with the days
-# after tomorrow added (see build()).
+# else holding it; the slots after the first read the forecast with the days
+# after tomorrow added (see build()); and where Octopus has not sent the next
+# prices yet the plan goes on with today's, while the supervisor waits for the
+# real ones (see _prices_ahead()).
 #
 # WHAT THE PLAN DOES NOT KNOW (said in the plan itself, see NOT_IN_PLAN):
 #   * the daytime manager's own moves outside the 2am and 4pm windows: exporting
@@ -36,7 +38,7 @@
 
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
-from typing import List
+from typing import List, Optional
 
 import flux_strategy as fs
 from solar_shade import sun_position
@@ -101,6 +103,12 @@ class Plan:
     # whole of what was asked.
     stopped:     str = ""
     reserve_pct: float = fs.DEFAULT_RESERVE_PCT
+    # The battery's own reserve. reserve_pct is what the plan may not go below, and
+    # a power cut, a storm or a flood warning lifts that for a while (to 50%).
+    own_reserve_pct: float = fs.DEFAULT_RESERVE_PCT
+    # Where the published prices end, when the plan goes on past them on today's.
+    # None when the prices reach the end of the plan.
+    assumed_from: Optional[datetime] = None
 
     @property
     def available(self):
@@ -216,6 +224,26 @@ def _next_edge(moment):
     return base + timedelta(hours=1)
 
 
+def _prices_ahead(bands, horizon):
+    """(the bands for the slots after the first, where the published prices end).
+
+    The plan prices every slot from today's six Flux prices, tomorrow's slots too.
+    All that stopped it was how far Octopus had published. The next day's prices
+    come late in the morning, so from sunrise until then the plan ended at 2am,
+    before the charge, and could not say what the battery would hold at the next
+    sunrise. CliveS, 22-12-2026: let it run on today's prices until they arrive.
+
+    Only the plan does this. The supervisor and the plan's first slot go by the
+    bands they were given, so with neither side of tomorrow's prices out the battery
+    still waits for them. (With one side out the supervisor goes on with the last
+    known prices for the other: plugin_flux._flux_planning_spans, 5.129.1.) The
+    second value is None when the prices reach `horizon`.
+    """
+    if bands is None or bands.covers_until >= horizon:
+        return bands, None
+    return replace(bands, covers_until=horizon + timedelta(days=1)), bands.covers_until
+
+
 def build(inputs, hours=DEFAULT_HOURS, later_pv=None):
     """The plan from `inputs.now` for up to `hours` hours. Never raises.
 
@@ -229,6 +257,9 @@ def build(inputs, hours=DEFAULT_HOURS, later_pv=None):
     stops at the end of tomorrow, which is all it needs today. Asked about 2am
     tomorrow, the planner looks a day past that, so without the further days
     every plan made after 2am would stop at 2am tomorrow, before the charge.
+
+    Past the last price Octopus has published, the slots after the first go on
+    with today's prices: see _prices_ahead().
     """
     try:
         return _build(inputs, hours, later_pv)
@@ -252,6 +283,7 @@ def _build(inputs, hours, later_pv=None):
     today    = now.astimezone(tz).date()
     paused   = inputs.sale_paused_at
     pv_later = later_pv if later_pv is not None else inputs.pv
+    bands_later, published_to = _prices_ahead(inputs.bands, horizon)
     slots    = []
     stopped  = ""
     cursor   = now
@@ -264,7 +296,7 @@ def _build(inputs, hours, later_pv=None):
             pv_w    = pv_later.kwh_between(cursor, end) / span_h * 1000.0
             house_w = inputs.house.kwh_between(cursor, end) / span_h * 1000.0
             decision = fs.plan(replace(
-                inputs, now=cursor, soc_pct=soc, pv=pv_later,
+                inputs, now=cursor, soc_pct=soc, pv=pv_later, bands=bands_later,
                 flows=fs.FluxFlows(pv_w=pv_w, house_w=house_w,
                                    grid_w=house_w - pv_w),
                 telemetry_age_s=0.0, flows_age_s=0.0,
@@ -302,8 +334,11 @@ def _build(inputs, hours, later_pv=None):
             import_kwh=round(imported, 3), export_kwh=round(exported, 3),
             battery_kwh=round(energy - before, 3), event_kwh=round(for_event, 3)))
         cursor = end
+    ran_on = published_to is not None and bool(slots) and slots[-1].end > published_to
     return Plan(made_at=now, slots=slots, stopped=stopped,
-                reserve_pct=fs.reserve_floor_pct(site))
+                reserve_pct=fs.reserve_floor_pct(site),
+                own_reserve_pct=float(site.reserve_pct),
+                assumed_from=published_to if ran_on else None)
 
 
 def _why(reason):
@@ -319,6 +354,11 @@ def _why(reason):
 
 SUNRISE_HEIGHT_DEG  = -0.833    # the sun's top edge on the horizon
 DAWN_PLAN_MAX_AGE_S = 900       # three missed five-minute plans: too old to quote
+# The plan runs 24 hours. From the middle of June to the end of December each sunrise
+# comes up to two minutes later than the last, and a plan is up to five minutes old,
+# so for a few minutes after sunrise it ends just short of the next one. Its last
+# level is the level then, to within about half a percent.
+DAWN_PAST_END       = timedelta(minutes=10)
 # The cheap hours by the house's clock, as each half hour's "local" writes it.
 NIGHT_CHARGE_FROM   = f"{fs.FLUX_CHEAP_START:%H:%M}"
 NIGHT_CHARGE_TO     = f"{fs.FLUX_CHEAP_END:%H:%M}"
@@ -350,10 +390,10 @@ def at_sunrise(payload, now, sunrise, max_age_s=DAWN_PLAN_MAX_AGE_S):
     """What the published plan (to_dict) says about the battery at `sunrise`.
 
     None when the plan cannot answer: none, held over from an earlier pass, too
-    old, or not reaching that far. Otherwise {"soc_pct": the level at sunrise,
+    old, or not reaching that far (to within DAWN_PAST_END). Otherwise {"soc_pct": the level at sunrise,
     "after_charge": True when the plan fills the battery from the grid in the
     cheap hours of the night between now and then,
-    "viable": True when the level stays above the reserve all the way there,
+    "viable": True when the level stays above the battery's own reserve all the way there,
     None when the plan names no reserve}.
     """
     if not isinstance(payload, dict) or not payload.get("available") \
@@ -366,7 +406,20 @@ def at_sunrise(payload, now, sunrise, max_age_s=DAWN_PLAN_MAX_AGE_S):
     try:
         if not -60.0 <= (now - _when(payload["madeAt"])).total_seconds() <= max_age_s:
             return None
-        levels, charged = [], 0.0
+        levels, charged, ends = [], 0.0, None
+
+        def _answer(level):
+            levels.append(level)
+            # Its own reserve: coming down to what is held back after a power cut
+            # or in a storm is not running out.
+            reserve = payload.get("ownReservePct", payload.get("reservePct"))
+            return {
+                "soc_pct":      level,
+                "after_charge": charged > NOTHING_KWH,
+                "viable":       (None if reserve is None
+                                 else min(levels) > float(reserve)),
+            }
+
         for slot in payload["slots"]:
             start, end = _when(slot["start"]), _when(slot["end"])
             if end <= now:
@@ -385,16 +438,11 @@ def at_sunrise(payload, now, sunrise, max_age_s=DAWN_PLAN_MAX_AGE_S):
             if end >= sunrise:
                 if start > sunrise:
                     return None
-                level = _level(sunrise)
-                levels.append(level)
-                reserve = payload.get("reservePct")
-                return {
-                    "soc_pct":      level,
-                    "after_charge": charged > NOTHING_KWH,
-                    "viable":       (None if reserve is None
-                                     else min(levels) > float(reserve)),
-                }
+                return _answer(_level(sunrise))
             levels.append(last)
+            ends = end
+        if ends is not None and sunrise - ends < DAWN_PAST_END:
+            return _answer(levels[-1])
     except (KeyError, TypeError, ValueError, ZeroDivisionError):
         return None
     return None
@@ -617,6 +665,10 @@ def sentences(plan, tz):
     lines.append(f"Over the whole plan the house uses {_about(head['house_kwh'])}, "
                  f"{sun}, {_about(head['import_kwh'])} comes from the grid and "
                  f"{_about(head['export_kwh'])} goes to it.")
+    if plan.assumed_from is not None:
+        lines.append(f"No prices have come from Octopus beyond "
+                     f"{spoken_time(plan.assumed_from, tz, made)} yet, so from then on "
+                     f"the plan uses today's.")
     if plan.stopped:
         lines.append(f"The plan stops at {spoken_time(head['to'], tz, made)} because "
                      f"{plan.stopped}.")
@@ -685,7 +737,11 @@ def to_dict(plan, tz):
         "madeAt":      _iso(plan.made_at),
         "available":   plan.available,
         "stopped":     plan.stopped,
+        # Where the published prices end, when the plan goes on past them on today's.
+        "pricesAssumedFrom": _iso(plan.assumed_from) if plan.assumed_from else None,
         "reservePct":  plan.reserve_pct,
+        # The battery's own reserve, where a power cut or a storm has lifted the plan's.
+        "ownReservePct": plan.own_reserve_pct,
         "slotMinutes": SLOT_MINUTES,
         "notInPlan":   list(NOT_IN_PLAN),
         "sentences":   sentences(plan, tz),

@@ -149,9 +149,10 @@
 #              Claude Opus 5.6 (5.153.2 - the last plan ahead stays on show through a restart);
 #              Claude Opus 5.6 (5.154.0 - today's saving counts the battery, and the figure
 #              at sunrise comes from the plan ahead);
-#              Claude Opus 5.6 (5.154.1 - a log line is not written in and out)
+#              Claude Opus 5.6 (5.154.1 - a log line is not written in and out);
+#              Claude Opus 5.6 (5.154.2 - the plan ahead runs on today's Flux prices until tomorrow's arrive)
 # Date:        22-12-2026 UK
-# Version:     5.154.1
+# Version:     5.154.2
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of

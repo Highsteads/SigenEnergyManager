@@ -21,6 +21,16 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.154.2 - 22 December 2026
+
+`forward_plan._build` gives the slots after the first the same six Flux prices with `covers_until` moved past the end of the plan (`_prices_ahead`), so a plan made between sunrise and the arrival of the next day's prices runs its whole 24 hours instead of stopping at 2am. The first slot and the supervisor still go by the bands they were given, so no decision changes: with neither side of tomorrow's prices out the supervisor still waits for them, and with one side out it still goes on with the last known prices for the other (5.129.1). `Plan.assumed_from` holds where the published prices end (None when they reach the end of the plan); `to_dict` carries it as `pricesAssumedFrom` and the sentences say it.
+
+`at_sunrise` judges "viable" against the battery's own reserve, new in the plan as `ownReservePct`, where it used `reservePct`. That is the plan's floor, which a power cut (for four hours), a yellow or amber storm and a flood warning lift to 50% or more. On 22 December a cut of 67 seconds at 11:32am lifted it, the evening came down to exactly 50% at 2am, and the page said the battery would not last. A plan file with no `ownReservePct` is judged as before.
+
+`at_sunrise` also answers when the plan ends less than ten minutes before the sunrise (`DAWN_PAST_END`): from the middle of June to the end of December each sunrise is up to two minutes more than 24 hours after the last, so for a few minutes after sunrise the plan ended just short of the next one.
+
+Checked on 120 rebuilt moments from 12 to 21 December: the half hours before the published prices end are the ones the old code gave, and a plan on carried prices is the plan the real prices give. Checked independently: no old half hour differed in about 9,700 made-up cases, and the inputs the supervisor holds were never changed. Twelve new tests.
+
 ## v5.154.1 - 22 December 2026
 
 `flux_strategy.note_to_log(decision, before, now)` (2.22) now chooses which plan notes `_flux_log_decision` logs. It used to compare `note_key()` with the last key only, so when two notes took turns a line went out at every change. The charging note went out 17 times from 02:59:01 to 03:06:03 on 22-Dec, 11 times on 3-Dec and 9 on 4-Dec and 11-Dec, and the peak window's two or three reasons for not selling took turns about every nine minutes on 14 of the first 21 evenings of December. In the charging note it was the `late_kwh` sentence, which is there from `MIN_TRADE_KWH` up: the battery is read in steps of 0.1% (0.035 kWh), so a shortfall that grows more slowly than that crosses the threshold and back many times.

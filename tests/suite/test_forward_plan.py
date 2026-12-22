@@ -4,9 +4,9 @@
 # Description: The plan ahead (5.152.0): every half hour decided by the planner the
 #              supervisor acts on, the energy carried as that planner carries it,
 #              the words a person reads, and how the plugin publishes it.
-# Author:      CliveS & Claude Fable 5.2
-# Date:        10-12-2026 16:30
-# Version:     1.0
+# Author:      CliveS & Claude Fable 5.2 (1.0); Claude Opus 5.6 (1.1)
+# Date:        22-12-2026 12:30
+# Version:     1.1
 #
 # The inputs are test_flux_strategy's own fixtures: made-up prices in the shape of a
 # published Flux day, a flat house and a block of sun. Nothing here is a reading.
@@ -164,6 +164,148 @@ class TestOnePlanner(unittest.TestCase):
         today = inputs.now.astimezone(LONDON).date()
         for now, flag in seen:
             self.assertEqual(flag, now.astimezone(LONDON).date() == today, now)
+
+
+class TestThePlanRunsOnTodaysPrices(unittest.TestCase):
+    """5.154.2. Octopus sends the next day's Flux prices late in the morning. Until
+    then the plan goes on with today's; the decision for now never does."""
+
+    PUBLISHED_TO = datetime(2026, 9, 17, 2, 0, tzinfo=LONDON).astimezone(timezone.utc)
+
+    def _pv(self):
+        return FS._pv(datetime(*DAY, tzinfo=LONDON).date(), 20.0, days=5)
+
+    def _short(self, hhmm, soc=50.0, **over):
+        """The inputs before tomorrow's prices are out: covered to 2am tomorrow."""
+        inputs = _inputs(hhmm, soc, **over)
+        return replace(inputs, bands=replace(inputs.bands, covers_until=self.PUBLISHED_TO))
+
+    def test_it_no_longer_ends_where_the_published_prices_do(self):
+        for hhmm in ((5, 10), (6, 45), (8, 31), (10, 10), (15, 30)):
+            inputs = self._short(hhmm)
+            plan = fp.build(inputs, 24, later_pv=self._pv())
+            self.assertEqual(plan.stopped, "", hhmm)
+            self.assertEqual(plan.slots[-1].end, inputs.now + timedelta(hours=24), hhmm)
+            self.assertEqual(plan.assumed_from, self.PUBLISHED_TO, hhmm)
+            self.assertIn(fp.ACTION_CHARGE, {s.action for s in plan.slots
+                                             if s.start >= self.PUBLISHED_TO}, hhmm)
+
+    def test_it_is_the_plan_the_same_prices_give_once_they_are_out(self):
+        for hhmm, soc in (((8, 31), 88.0), ((10, 10), 60.0), ((15, 30), 95.0), ((21, 0), 40.0)):
+            before = fp.build(self._short(hhmm, soc), 24, later_pv=self._pv())
+            after  = fp.build(_inputs(hhmm, soc), 24, later_pv=self._pv())
+            self.assertGreater(len(before.slots), 40)
+            self.assertEqual(before.slots, after.slots, hhmm)
+            self.assertIsNone(after.assumed_from, hhmm)
+
+    def test_the_decision_for_now_sees_only_what_octopus_has_published(self):
+        inputs, seen, real = self._short((10, 10), 60.0), [], fs.plan
+
+        def spy(i):
+            seen.append(i.bands)
+            return real(i)
+        with patch.object(fp.fs, "plan", side_effect=spy):
+            fp.build(inputs, 24, later_pv=self._pv())
+        self.assertIs(seen[0], inputs.bands)
+        self.assertEqual(seen[0].covers_until, self.PUBLISHED_TO)
+        self.assertGreater(len(seen), 40)
+        for bands in seen[1:]:                  # the same six prices, further on
+            self.assertGreater(bands.covers_until, inputs.now + timedelta(hours=24))
+            self.assertEqual(replace(bands, covers_until=self.PUBLISHED_TO), inputs.bands)
+
+    def test_the_supervisor_still_waits_for_the_real_prices(self):
+        """The planner itself is unchanged: past the published prices it refuses."""
+        late = replace(self._short((10, 10)), now=self.PUBLISHED_TO)
+        decision = fs.plan(late)
+        self.assertTrue(decision.deferred)
+        self.assertIn("do not reach the present moment", decision.reason)
+
+    def test_with_no_price_for_now_there_is_no_plan(self):
+        inputs = _inputs((10, 10))
+        run_out = replace(inputs, bands=replace(inputs.bands, covers_until=inputs.now))
+        for case, words in ((run_out, "do not reach the present moment"),
+                            (replace(inputs, bands=None, bands_problem="no Flux prices yet"),
+                             "no Flux prices yet")):
+            plan = fp.build(case, 24, later_pv=self._pv())
+            self.assertFalse(plan.available)
+            self.assertIn(words, plan.stopped)
+            self.assertIsNone(plan.assumed_from)
+
+    def test_a_plan_inside_the_published_prices_assumes_nothing(self):
+        plan = fp.build(self._short((0, 10)), 24, later_pv=self._pv())   # ends 12:10am
+        self.assertEqual(plan.stopped, "")
+        self.assertIsNone(plan.assumed_from)
+        stops = fp.build(self._short((10, 10), pv=FS._pv(datetime(*DAY).date(), 20.0, days=1)), 24)
+        self.assertIn("solar forecast", stops.stopped)
+        self.assertLessEqual(stops.slots[-1].end, self.PUBLISHED_TO)
+        self.assertIsNone(stops.assumed_from)
+
+    def test_one_that_runs_on_and_then_stops_for_something_else_says_both(self):
+        """Prices to midnight, as on 1 October, and a forecast that ends before the charge."""
+        midnight = datetime(2026, 9, 17, tzinfo=LONDON).astimezone(timezone.utc)
+        inputs   = _inputs((10, 10))
+        inputs   = replace(inputs, bands=replace(inputs.bands, covers_until=midnight))
+        plan = fp.build(inputs, 24, later_pv=FS._pv(datetime(*DAY).date(), 20.0, days=1))
+        self.assertIn("solar forecast", plan.stopped)
+        self.assertEqual(plan.slots[-1].end, midnight + timedelta(hours=2))
+        self.assertEqual(plan.assumed_from, midnight)
+        words = fp.to_dict(plan, LONDON)["sentences"]
+        self.assertTrue(any("have come from Octopus" in line for line in words))
+        self.assertTrue(any("The plan stops" in line for line in words))
+
+    def test_it_says_so_in_words_and_in_the_data(self):
+        said = "No prices have come from Octopus beyond 2am tomorrow yet, so from then on the plan uses today's."
+        plan = fp.build(self._short((10, 10)), 24, later_pv=self._pv())
+        data = json.loads(json.dumps(fp.to_dict(plan, LONDON)))
+        self.assertEqual(data["sentences"].count(said), 1)
+        self.assertTrue(said.isascii())
+        self.assertEqual(data["pricesAssumedFrom"], "2026-09-17T01:00:00Z")
+        self.assertFalse(any("The plan stops" in line for line in data["sentences"]))
+        whole = fp.to_dict(fp.build(_inputs((10, 10)), 24, later_pv=self._pv()), LONDON)
+        self.assertIsNone(whole["pricesAssumedFrom"])
+        self.assertFalse(any("have come from Octopus" in line for line in whole["sentences"]))
+        none = fp.to_dict(fp.Plan(made_at=plan.made_at, stopped="x"), LONDON)
+        self.assertIsNone(none["pricesAssumedFrom"])
+
+    def test_the_next_sunrise_is_answered_all_morning(self):
+        """What the page asks: at 10:10am, how full at the next sunrise?"""
+        plan = fp.build(self._short((10, 10), 60.0), 24, later_pv=self._pv())
+        data = dict(fp.to_dict(plan, LONDON), heldBecause="")
+        now  = plan.made_at + timedelta(minutes=2)
+        sunrise = datetime(2026, 9, 17, 6, 47, tzinfo=LONDON).astimezone(timezone.utc)
+        found = fp.at_sunrise(data, now, sunrise)
+        slot  = next(s for s in plan.slots if s.start <= sunrise <= s.end)
+        self.assertTrue(found["after_charge"])
+        self.assertTrue(found["viable"])
+        self.assertLessEqual(slot.soc_end_pct, found["soc_pct"])
+        self.assertLessEqual(found["soc_pct"], slot.soc_start_pct)
+
+    def test_a_floor_lifted_for_a_while_is_not_the_battery_s_own_reserve(self):
+        """After a power cut, and in a storm, the plan keeps 50% back."""
+        sunrise = datetime(2026, 9, 17, 6, 47, tzinfo=LONDON).astimezone(timezone.utc)
+        for lifted, floor in ((50.0, 50.0), (0.0, 15.0)):
+            plan = fp.build(_inputs((19, 30), 60.0, site=FS._site(reserve_pct=15.0, policy_floor_pct=lifted)),
+                            24, later_pv=self._pv())
+            data = dict(fp.to_dict(plan, LONDON), heldBecause="")
+            self.assertEqual((data["reservePct"], data["ownReservePct"]), (floor, 15.0))
+            if lifted:                                   # the evening does come down to it
+                self.assertEqual(min(s["socEndPct"] for s in data["slots"]), 50.0)
+            self.assertTrue(fp.at_sunrise(data, plan.made_at, sunrise)["viable"], lifted)
+
+    def test_a_sunrise_just_past_the_end_takes_the_last_level(self):
+        """From late June each sunrise is a minute or two over 24 hours after the last."""
+        plan = fp.build(self._short((6, 45), 50.0), 24, later_pv=self._pv())
+        data = dict(fp.to_dict(plan, LONDON), heldBecause="")
+        now, end = plan.made_at + timedelta(minutes=3), plan.slots[-1].end
+        for minutes in (0, 2, 9):
+            found = fp.at_sunrise(data, now, end + timedelta(minutes=minutes))
+            self.assertEqual(found["soc_pct"], plan.slots[-1].soc_end_pct, minutes)
+            self.assertTrue(found["after_charge"], minutes)
+            self.assertTrue(found["viable"], minutes)
+        self.assertIsNone(fp.at_sunrise(data, now, end + timedelta(minutes=10)))
+        low = dict(data, ownReservePct=99.9)
+        self.assertFalse(fp.at_sunrise(low, now, end + timedelta(minutes=2))["viable"])
+        self.assertIsNone(fp.at_sunrise(dict(data, slots=[]), now, end))
 
 
 class TestTheSlots(unittest.TestCase):
