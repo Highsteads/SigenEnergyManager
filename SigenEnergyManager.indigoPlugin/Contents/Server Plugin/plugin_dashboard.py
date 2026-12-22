@@ -232,12 +232,19 @@ class DashboardMixin:
                 )
             # And what the battery holds that it did not at midnight: without it
             # the 2am charge reads as money lost until the day has used it.
-            today_econ = self._with_today_battery(today_econ, inv.get("batterySoc"),
-                                                  import_rate_p)
+            money_card = today_econ
+            today_econ = self._shown_or_blank(
+                "What the battery has gained or lost today",
+                lambda: self._with_today_battery(money_card, inv.get("batterySoc"),
+                                                 import_rate_p),
+                lambda: Economics.with_battery(money_card, {}))
             yesterday_econ, yesterday_date = self._yesterday_economics(
                 export_rate_p          = export_rate_p,
                 fallback_import_rate_p = import_rate_p,
-                finish                 = self._with_row_battery,
+                finish                 = lambda card, row: self._shown_or_blank(
+                    "What the battery gained or lost yesterday",
+                    lambda: self._with_row_battery(card, row),
+                    lambda: Economics.with_battery(card, {})),
             )
             periods = self._period_economics_summary(
                 export_rate_p          = export_rate_p,
@@ -585,6 +592,24 @@ class DashboardMixin:
         return Economics.with_battery(card, change,
                                       self._money_is_partial(anchor.get("sources")))
 
+    def _shown_or_blank(self, what, work, blank):
+        """`work()`, or `blank()` when it fails: one figure must not take the page down.
+
+        Said in the log once, and again only if it has worked in between.
+        """
+        said = self.__dict__.setdefault("_page_faults_said", set())
+        try:
+            shown = work()
+        except Exception as exc:                            # noqa: BLE001
+            if what not in said:
+                said.add(what)
+                self.logger.warning(
+                    f"[Web page] {what} could not be worked out ({exc!r}), so it is left "
+                    f"blank. Nothing the battery does depends on it.")
+            return blank()
+        said.discard(what)
+        return shown
+
     def _with_row_battery(self, card, row):
         """Yesterday's card, from the figures saved with its row where there are any.
 
@@ -609,11 +634,21 @@ class DashboardMixin:
         old, or not reaching the next sunrise) the manager's figure is given and
         soc_at_dawn_basis says "no-charge". Its verdict is then True when the
         battery stays above its reserve even so, and otherwise None, never
-        False: tonight's charge is not in it. While that sum is still about this
-        morning the basis is "no-charge" with no figure: not known yet, where no
-        basis at all means there is nothing to say. Nothing here is read by a
+        False: tonight's charge is not in it. While that sum cannot be right (an
+        evening sale it leaves out is still to come, or it is about this
+        morning) the basis is "no-charge" with no figure: not known yet. No
+        basis at all means there is nothing to go on. Nothing here is read by a
         decision.
         """
+        return self._shown_or_blank(
+            "The battery at sunrise",
+            lambda: self._dawn_outlook(store, fcast, dawn_dec, decision),
+            lambda: {**decision, "dawn_at": None, "soc_at_dawn_kwh": None,
+                     "soc_at_dawn_pct": None, "soc_at_dawn_basis": None,
+                     "soc_at_dawn_after_charge": None, "dawn_viable": None})
+
+    def _dawn_outlook(self, store, fcast, dawn_dec, decision):
+        """The work of _with_dawn_outlook, which says what the fields mean."""
         now       = datetime.now(timezone.utc)
         capacity  = _as_float(self.pluginPrefs.get("batteryCapacityKwh"), BATTERY_CAPACITY_KWH)
         forecaster = getattr(self, "forecast", None)
@@ -636,10 +671,10 @@ class DashboardMixin:
             out["soc_at_dawn_after_charge"] = found["after_charge"]
             out["dawn_viable"]              = found["viable"]
             return out
-        kwh = decision.get("soc_at_dawn_kwh")
-        still_this_morning = (kwh is not None and sunrise is not None
-                              and not self._manager_dawn_follows(sunrise, now, fcast))
-        if still_this_morning:
+        kwh = decision.get("soc_at_dawn_kwh") if sunrise is not None else None
+        not_yet = kwh is not None and (self._sale_before(sunrise, now)
+                                       or not self._manager_dawn_follows(sunrise, now, fcast))
+        if not_yet:
             kwh = None
         known = kwh is not None
         lasts = known and dawn_dec.soc_at_dawn_kwh > (
@@ -647,11 +682,23 @@ class DashboardMixin:
         out["soc_at_dawn_kwh"]          = kwh
         out["soc_at_dawn_pct"]          = (round(kwh / capacity * 100.0, 1)
                                            if known and capacity > 0 else None)
-        out["soc_at_dawn_basis"]        = ("no-charge" if known or still_this_morning
-                                           else None)
+        out["soc_at_dawn_basis"]        = "no-charge" if known or not_yet else None
         out["soc_at_dawn_after_charge"] = False if known else None
         out["dawn_viable"]              = True if lasts else None
         return out
+
+    def _sale_before(self, sunrise, now):
+        """Whether the 4pm to 7pm sale could still take from the battery before `sunrise`.
+
+        The manager's projection knows nothing of that sale. On 9 December 2026
+        it read 13.6 kWh at 10:05am and 0.4 kWh at 7:05pm, for the same sunrise.
+        """
+        if not self._flux_armed():
+            return False
+        end  = _flux_strategy.FLUX_PEAK_END
+        over = now.astimezone(_london_tz()).replace(hour=end.hour, minute=end.minute,
+                                                    second=0, microsecond=0)
+        return now < over < sunrise
 
     def _manager_dawn_follows(self, sunrise, now, fcast):
         """Whether the manager's projection runs to the dawn after `sunrise`.

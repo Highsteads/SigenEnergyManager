@@ -19,6 +19,7 @@ import time
 import unittest
 from datetime import date, datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
+from zoneinfo import ZoneInfo
 
 import _tmpdirs
 
@@ -39,6 +40,7 @@ CAPACITY  = 40.0                     # a round made-up battery
 PRICE_P   = 20.0                     # one price all day
 STORED_P  = PRICE_P / 0.948          # what a kWh in the battery is worth
 UTC       = timezone.utc
+LONDON    = ZoneInfo("Europe/London")
 
 
 def _anchor(p, day, soc, after_midnight_s=30.0):
@@ -130,10 +132,43 @@ class TestBenefitToday(unittest.TestCase):
                                  (f"{TODAY}T00:32:00", 26.0)])
         self.assertEqual(_status(p)["economics"]["today"]["battery_change_kwh"], 20.0)
 
+    def test_it_is_the_level_the_row_starts_with(self):
+        p = _status_plugin(midnight_soc=None)
+        _half_hours(p.data_dir, [(f"{TODAY}T00:02:00", 25.0)])
+        with sqlite3.connect(os.path.join(p.data_dir, "energy_timeseries.db")) as con:
+            con.execute("UPDATE halfhourly SET battery_soc_end_pct = 60.0")
+        self.assertEqual(_status(p)["economics"]["today"]["battery_change_kwh"], 20.0)
+
     def test_a_half_hour_row_that_starts_late_is_not_used(self):
         p = _status_plugin(midnight_soc=None)
         _half_hours(p.data_dir, [(f"{TODAY}T00:36:00", 25.0)])
         self._unknown(p)
+
+    def test_a_fault_working_out_the_battery_leaves_a_blank_and_the_page_up(self):
+        p = _status_plugin()
+        p.logger = MagicMock()
+        p._midnight_soc_pct = MagicMock(side_effect=RuntimeError("boom"))
+        today = self._unknown(p)
+        self.assertEqual(today["benefit_without_battery_gbp"], -5.00)
+        self.assertIsNone(today["battery_change_kwh"])
+        said = " ".join(c[0][0] for c in p.logger.warning.call_args_list)
+        self.assertIn("today could not be worked out", said)
+
+    def test_a_price_below_nothing_puts_no_value_on_the_battery(self):
+        change = plugin.Economics.battery_change(25.0, 75.0, 40.0, -2.0)
+        self.assertEqual(change["battery_change_kwh"], 20.0)
+        self.assertIsNone(change["battery_change_gbp"])
+        self.assertIsNone(change["battery_change_rate_p"])
+        self.assertEqual(plugin.Economics.battery_change(25.0, 75.0, 40.0, 0.0)
+                         ["battery_change_gbp"], 0.0)
+
+    def test_today_is_priced_as_today(self):
+        # with the published prices not read yet, only today has a price to use
+        p = _status_plugin()
+        p._cheapest_import_rate_p = MagicMock(return_value=PRICE_P)
+        _status(p)
+        asked = [c[0] for c in p._cheapest_import_rate_p.call_args_list if c[0][0] == TODAY]
+        self.assertEqual([a[2] for a in asked], [True])
 
     def test_money_for_part_of_a_day_is_not_added_to_a_whole_days_battery(self):
         p = _status_plugin()
@@ -219,6 +254,10 @@ class TestMidnightReading(unittest.TestCase):
         de.observe({"pv": 100.0}, midnight + 20, TODAY)          # no battery figure
         de.observe({"pv": 100.0}, midnight + 7200, TODAY, soc_pct=90.0)
         self.assertIsNone(de.soc_at_midnight(TODAY))
+        # nor after a restart: the reading's own time is saved with it
+        again = DailyEnergy.from_dict(json.loads(json.dumps(de.to_dict())))
+        self.assertEqual(again.anchors[TODAY]["soc_pct"], 90.0)
+        self.assertIsNone(again.soc_at_midnight(TODAY))
 
 
 class TestYesterdayAndTheSavedDay(unittest.TestCase):
@@ -289,6 +328,19 @@ class TestYesterdayAndTheSavedDay(unittest.TestCase):
         p._cheapest_import_rate_p = MagicMock(return_value=PRICE_P)
         self.assertEqual(self._yesterday(p)["solar_benefit_gbp"], 8.22)
 
+    def test_a_fault_over_yesterdays_battery_leaves_a_blank_and_the_page_up(self):
+        p = _status_plugin()
+        p.logger = MagicMock()
+        with open(os.path.join(p.data_dir, "daily_history.json"), "w", encoding="utf-8") as fh:
+            json.dump([{"date": YESTERDAY, "home_kwh": 20.0, "grid_import_kwh": 0.0,
+                        "grid_export_kwh": 0.0, "rate_today_p": PRICE_P}], fh)
+        p._with_row_battery = MagicMock(side_effect=RuntimeError("boom"))
+        with patch.object(plugin, "_london_today", return_value=date(2026, 12, 10)):
+            card = _status(p)["economics"]["yesterday"]
+        self.assertIsNone(card["solar_benefit_gbp"])
+        self.assertEqual(card["benefit_without_battery_gbp"], 4.00)
+        self.assertIn("yesterday could not be worked out", p.logger.warning.call_args[0][0])
+
     def test_yesterday_is_unknown_without_both_midnights(self):
         p = self._plugin()
         _anchor(p, YESTERDAY, 25.0)
@@ -327,6 +379,7 @@ def _payload(made, levels, buys=None, first=None, **extra):
     for i in range(len(levels) - 1):
         start = first + timedelta(minutes=30 * i)
         slots.append({"start": _z(start), "end": _z(start + timedelta(minutes=30)),
+                      "local": start.astimezone(LONDON).strftime("%Y-%m-%d %H:%M"),
                       "socStartPct": levels[i], "socEndPct": levels[i + 1],
                       "importKwh": (buys or {}).get(i, 0.0)})
     out = {"available": True, "heldBecause": "", "madeAt": _z(made),
@@ -352,6 +405,43 @@ class TestPlanAtSunrise(unittest.TestCase):
                                       self.NOW, sunrise)["after_charge"])
         self.assertFalse(fp.at_sunrise(_payload(self.NOW, levels, {3: 9.0}),
                                        self.NOW, sunrise)["after_charge"])
+
+    def test_only_a_fill_in_the_cheap_hours_is_the_night_charge(self):
+        sunrise = timedelta(hours=16)
+
+        def _charged(made, slot, levels):
+            plan = _payload(made, levels + [levels[-1]] * 40, {slot: 9.0})
+            return fp.at_sunrise(plan, made, made + sunrise)["after_charge"]
+
+        night = datetime(2026, 12, 10, 1, 30, tzinfo=UTC)
+        self.assertFalse(_charged(night, 0, [40.0, 80.0]))              # 1:30am
+        self.assertTrue(_charged(night, 1, [40.0, 40.0, 80.0]))         # 2am
+        self.assertTrue(_charged(night, 6, [40.0] * 7 + [80.0]))        # 4:30am
+        self.assertFalse(_charged(night, 7, [40.0] * 8 + [80.0]))       # 5am
+        # a free hour at lunchtime, and a held battery with the house on the grid
+        self.assertFalse(_charged(datetime(2026, 12, 10, 13, 0, tzinfo=UTC), 0, [40.0, 80.0]))
+        self.assertFalse(_charged(night, 1, [40.0, 40.0, 40.0]))
+        # 2am by the house's clock is 1am UTC in summer
+        self.assertTrue(_charged(datetime(2027, 6, 10, 1, 0, tzinfo=UTC), 0, [40.0, 80.0]))
+        self.assertFalse(_charged(datetime(2027, 6, 10, 4, 0, tzinfo=UTC), 0, [40.0, 80.0]))
+
+    def test_half_hours_already_over_do_not_count(self):
+        # the plan dipped below the reserve half an hour ago; the battery is well above it now
+        plan = _payload(self.NOW - timedelta(minutes=14), [60.0, 10.0, 60.0, 60.0],
+                        first=self.NOW - timedelta(minutes=60))
+        found = fp.at_sunrise(plan, self.NOW, self.NOW + timedelta(minutes=20))
+        self.assertEqual((found["soc_pct"], found["viable"]), (60.0, True))
+
+    def test_the_level_now_counts_towards_the_lowest(self):
+        found = fp.at_sunrise(_payload(self.NOW, [15.0, 60.0, 60.0]), self.NOW,
+                              self.NOW + timedelta(minutes=40))
+        self.assertEqual((found["soc_pct"], found["viable"]), (60.0, False))
+
+    def test_a_gap_in_the_plan_at_sunrise_is_no_answer(self):
+        plan = _payload(self.NOW, [60.0, 60.0, 60.0, 60.0])
+        del plan["slots"][1]
+        self.assertIsNone(fp.at_sunrise(plan, self.NOW, self.NOW + timedelta(minutes=40)))
+        self.assertIsNotNone(fp.at_sunrise(plan, self.NOW, self.NOW + timedelta(minutes=70)))
 
     def test_touching_the_reserve_on_the_way_is_not_viable_even_if_refilled(self):
         found = fp.at_sunrise(_payload(self.NOW, [20.0, 15.0, 60.0], {1: 12.0}),
@@ -401,7 +491,11 @@ class TestDawnOnTheStatusReply(unittest.TestCase):
     def _plan(minutes_old=0.0, level=90.0, **extra):
         made = datetime.now(UTC) - timedelta(minutes=minutes_old)
         made = made.replace(microsecond=0)
-        return _payload(made, [level] * 100, {2: 20.0}, **extra)
+        plan = _payload(made, [level - 30.0] * 3 + [level] * 97, {2: 20.0}, **extra)
+        for slot in plan["slots"]:              # whatever the time of day the suite runs
+            slot["local"] = "2026-12-10 12:00"
+        plan["slots"][2]["local"] = "2026-12-10 02:00"
+        return plan
 
     def setUp(self):
         # Sunrise ten hours off, whatever the time of day the suite runs.
@@ -456,12 +550,68 @@ class TestDawnOnTheStatusReply(unittest.TestCase):
             p._forward_plan_payload = plan
             self._no_charge(p)
 
-    def test_without_coordinates_there_is_no_sunrise_to_read_the_plan_at(self):
+    def test_without_coordinates_there_is_no_sunrise_and_so_no_figure_for_it(self):
         p = self._plugin()
         p.forecast = None
         p._forward_plan_payload = self._plan()
-        self._no_charge(p)
-        self.assertIsNone(self._decision(p)["dawn_at"])
+        self._blank(self._decision(p))
+
+    def _blank(self, got):
+        for key in ("dawn_at", "soc_at_dawn_kwh", "soc_at_dawn_pct", "soc_at_dawn_basis",
+                    "soc_at_dawn_after_charge", "dawn_viable"):
+            self.assertIn(key, got)
+            self.assertIsNone(got[key], key)
+
+    def test_a_fault_working_it_out_leaves_it_blank_and_the_page_up(self):
+        p = self._plugin()
+        p.logger = MagicMock()
+        self.sunrise.side_effect = RuntimeError("boom")
+        self._blank(self._decision(p))
+        self._blank(self._decision(p))
+        self.assertEqual(p.logger.warning.call_count, 1)        # said once
+        self.assertIn("The battery at sunrise", p.logger.warning.call_args[0][0])
+        self.sunrise.side_effect = lambda after, lat, lon: after + timedelta(hours=10)
+        p._forward_plan_payload = self._plan()
+        self.assertEqual(self._decision(p)["soc_at_dawn_basis"], "plan")
+        self.sunrise.side_effect = RuntimeError("boom again")
+        self._blank(self._decision(p))
+        self.assertEqual(p.logger.warning.call_count, 2)        # it had worked in between
+
+    def _on_flux(self, now, sunrise):
+        """_sale_before with the strategy on, at a London clock time."""
+        p = self._plugin()
+        p.pluginPrefs.update(fluxEnabled=True, fluxCommissioned=True)
+        return p._sale_before(sunrise.astimezone(UTC), now.astimezone(UTC))
+
+    def test_the_evening_sale_before_that_sunrise(self):
+        def _at(day, hour, minute=0, month=12, year=2026):
+            return datetime(year, month, day, hour, minute, tzinfo=LONDON)
+
+        tomorrow = _at(11, 8, 20)
+        for hour, minute, sale in ((8, 30, True), (10, 5, True), (15, 59, True),
+                                   (18, 59, True), (19, 0, False), (23, 30, False)):
+            self.assertIs(self._on_flux(_at(10, hour, minute), tomorrow), sale, (hour, minute))
+        # after midnight the next sunrise comes before the next sale
+        self.assertIs(self._on_flux(_at(11, 3), tomorrow), False)
+        # by the house's clock in summer: 6:30pm is 5:30pm UTC
+        self.assertIs(self._on_flux(_at(10, 18, 30, 6, 2027), _at(11, 4, 40, 6, 2027)), True)
+        self.assertIs(self._on_flux(_at(10, 19, 1, 6, 2027), _at(11, 4, 40, 6, 2027)), False)
+        # no strategy, no sale
+        self.assertIs(self._plugin()._sale_before(tomorrow, _at(10, 10)), False)
+
+    def test_with_the_evening_sale_to_come_it_is_not_known_yet(self):
+        # 15 December, 10:05am: the manager said 27% and "yes", and by 7pm it said 1%
+        p = self._plugin(manager_kwh=12.4, manager_viable=True)
+        self.assertIs(self._decision(p)["dawn_viable"], True)
+        with patch.object(type(p), "_sale_before", return_value=True):
+            got = self._decision(p)
+            self.assertEqual(got["soc_at_dawn_basis"], "no-charge")
+            for key in ("soc_at_dawn_kwh", "soc_at_dawn_pct", "soc_at_dawn_after_charge",
+                        "dawn_viable"):
+                self.assertIsNone(got[key], key)
+            # a plan that reaches the sunrise has the sale in it
+            p._forward_plan_payload = self._plan()
+            self.assertEqual(self._decision(p)["soc_at_dawn_kwh"], 36.0)
 
     def _verdict(self, kwh, floor_pct=15.0, manager_viable=True):
         p = self._plugin(manager_kwh=kwh, manager_viable=manager_viable)

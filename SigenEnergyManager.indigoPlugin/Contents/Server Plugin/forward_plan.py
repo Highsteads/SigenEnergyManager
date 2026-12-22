@@ -319,6 +319,9 @@ def _why(reason):
 
 SUNRISE_HEIGHT_DEG  = -0.833    # the sun's top edge on the horizon
 DAWN_PLAN_MAX_AGE_S = 900       # three missed five-minute plans: too old to quote
+# The cheap hours by the house's clock, as each half hour's "local" writes it.
+NIGHT_CHARGE_FROM   = f"{fs.FLUX_CHEAP_START:%H:%M}"
+NIGHT_CHARGE_TO     = f"{fs.FLUX_CHEAP_END:%H:%M}"
 
 
 def next_sunrise(after, latitude, longitude):
@@ -348,7 +351,8 @@ def at_sunrise(payload, now, sunrise, max_age_s=DAWN_PLAN_MAX_AGE_S):
 
     None when the plan cannot answer: none, held over from an earlier pass, too
     old, or not reaching that far. Otherwise {"soc_pct": the level at sunrise,
-    "after_charge": True when the plan buys from the grid between now and then,
+    "after_charge": True when the plan fills the battery from the grid in the
+    cheap hours of the night between now and then,
     "viable": True when the level stays above the reserve all the way there,
     None when the plan names no reserve}.
     """
@@ -362,7 +366,7 @@ def at_sunrise(payload, now, sunrise, max_age_s=DAWN_PLAN_MAX_AGE_S):
     try:
         if not -60.0 <= (now - _when(payload["madeAt"])).total_seconds() <= max_age_s:
             return None
-        levels, bought = [], 0.0
+        levels, charged = [], 0.0
         for slot in payload["slots"]:
             start, end = _when(slot["start"]), _when(slot["end"])
             if end <= now:
@@ -375,7 +379,9 @@ def at_sunrise(payload, now, sunrise, max_age_s=DAWN_PLAN_MAX_AGE_S):
 
             if not levels:
                 levels.append(_level(now))
-            bought += float(slot["importKwh"])
+            clock = str(slot.get("local") or "")[-5:]
+            if NIGHT_CHARGE_FROM <= clock < NIGHT_CHARGE_TO and last > first:
+                charged += float(slot["importKwh"])
             if end >= sunrise:
                 if start > sunrise:
                     return None
@@ -384,7 +390,7 @@ def at_sunrise(payload, now, sunrise, max_age_s=DAWN_PLAN_MAX_AGE_S):
                 reserve = payload.get("reservePct")
                 return {
                     "soc_pct":      level,
-                    "after_charge": bought > NOTHING_KWH,
+                    "after_charge": charged > NOTHING_KWH,
                     "viable":       (None if reserve is None
                                      else min(levels) > float(reserve)),
                 }

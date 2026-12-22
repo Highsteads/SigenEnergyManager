@@ -457,6 +457,8 @@ class TariffsMixin:
         with fixed windows, its cheap price. On a tariff with one price a day,
         that price, which is what `day_rate_p` holds. None when the tariff or
         its prices are not known yet: never a guess from the price in force now.
+        With half-hourly prices it is the day's lowest half hour, so one given
+        away or paid for makes what is in the battery worth nothing, or unknown.
         """
         rates = self.latest_rates_data or {}
         key   = (rates.get("tariff_info") or {}).get("tariff_key", TARIFF_UNKNOWN)
