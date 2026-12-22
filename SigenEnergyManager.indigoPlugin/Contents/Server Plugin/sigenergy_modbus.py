@@ -444,6 +444,27 @@ def decode_pv_strings(regs):
     return out
 
 
+# The plant's solar register reads about 230 W under what the arrays make, and
+# nought in weak light (measured 22-12-2026). Three quarters of the arrays' total
+# sat closest to the half-hour meter records over 60 days.
+SHOWN_SOLAR_ARRAY_SHARE = 0.75
+
+
+def shown_solar_w(pv_w, strings):
+    """The solar watts to SHOW: the plant figure, or three quarters of the arrays'
+    total when that is larger. For display only; no decision reads it.
+
+    None when there is no plant figure. The plant figure when the arrays are not
+    all there to add up.
+    """
+    if pv_w is None:
+        return None
+    watts = [s.get("w") for s in (strings or [])]
+    if not watts or any(w is None for w in watts):
+        return pv_w
+    return max(pv_w, int(SHOWN_SOLAR_ARRAY_SHARE * sum(watts) + 0.5))
+
+
 # --- Read tiering (v1.13, 03-09-2026) --------------------------------------
 # Every register used to be read every cycle. The Sigenergy protocol wants a
 # 1 s gap between requests, so 29 reads made one poll take ~43 s MEASURED

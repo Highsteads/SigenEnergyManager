@@ -104,6 +104,14 @@ class DashboardMixin:
             home_w = _whole_or_none(inv.get("homePowerWatts"))
             soc    = _finite_or_none(inv.get("batterySoc"), 1)
 
+            # For show only: in weak light the plant figure reads low, and the
+            # house figure is worked out from it. Everything else keeps both.
+            shown_pv_w = shown_solar_w(pv_w, inv.get("pvStrings"))
+            from_arrays = shown_pv_w != pv_w
+            shown_home_w = home_w
+            if from_arrays and grid_w is not None and bat_w is not None:
+                shown_home_w = max(0, shown_pv_w + grid_w - bat_w)
+
             # Hourly forecast: {hour_label: kWh}
             # Scaled by today's band factor so the bars (and their per-hour kWh
             # tooltips) sum to the corrected headline forecast rather than the raw
@@ -353,7 +361,8 @@ class DashboardMixin:
                                     else sorted(_alarm_names)),
                 },
                 "solar": {
-                    "power_w":        pv_w,
+                    "power_w":        shown_pv_w,
+                    "from_arrays":    from_arrays,
                     "today_kwh":      round(fcast.get("correctedTodayKwh",     0.0), 1),
                     "tomorrow_kwh":   round(fcast.get("correctedTomorrowKwh",  0.0), 1),
                     "bias_factor":    round(fcast.get("biasFactor",            1.0), 3),
@@ -376,7 +385,7 @@ class DashboardMixin:
                     "status":  inv.get("gridStatus"),
                 },
                 "home": {
-                    "load_w": home_w,
+                    "load_w": shown_home_w,
                 },
                 "decision": self._with_dawn_outlook(store, fcast, dawn_dec, {
                     "action":        dec.action         if dec else "unknown",

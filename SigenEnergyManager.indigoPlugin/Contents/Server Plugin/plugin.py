@@ -334,6 +334,7 @@ except ImportError:                                     # pragma: no cover
 
 # Plugin modules
 from sigenergy_modbus import SigenergyModbus
+from sigenergy_modbus import shown_solar_w  # noqa: F401  (used by the methods in plugin_dashboard.py and plugin_accounting.py)
 from sigenergy_modbus import ENERGY_BLOCK_KEYS  # noqa: F401  (used by the methods in plugin_accounting.py)
 # v5.89.0: the daily figures derive from lifetime counters anchored at local
 # midnight. See docs/daily-energy-revamp.md for why the accumulate-and-reset
