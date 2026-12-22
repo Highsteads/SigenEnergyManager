@@ -448,11 +448,17 @@ def decode_pv_strings(regs):
 # nought in weak light (measured 22-12-2026). Three quarters of the arrays' total
 # sat closest to the half-hour meter records over 60 days.
 SHOWN_SOLAR_ARRAY_SHARE = 0.75
+# The most the arrays may lift the figure above the plant's. The plant reads about
+# 230 W under the arrays (measured 22-12-2026), so a bigger gap means the array
+# reading is old: the arrays are read less often than the plant, and when the sun
+# drops a cached reading stood kilowatts above the fresh one.
+SHOWN_SOLAR_MAX_LIFT_W = 300
 
 
 def shown_solar_w(pv_w, strings):
     """The solar watts to SHOW: the plant figure, or three quarters of the arrays'
-    total when that is larger. For display only; no decision reads it.
+    total when that is larger, but never more than SHOWN_SOLAR_MAX_LIFT_W above
+    the plant figure. For display only; no decision reads it.
 
     None when there is no plant figure. The plant figure when the arrays are not
     all there to add up.
@@ -462,7 +468,8 @@ def shown_solar_w(pv_w, strings):
     watts = [s.get("w") for s in (strings or [])]
     if not watts or any(w is None for w in watts):
         return pv_w
-    return max(pv_w, int(SHOWN_SOLAR_ARRAY_SHARE * sum(watts) + 0.5))
+    from_arrays = int(SHOWN_SOLAR_ARRAY_SHARE * sum(watts) + 0.5)
+    return max(pv_w, min(from_arrays, pv_w + SHOWN_SOLAR_MAX_LIFT_W))
 
 
 # --- Read tiering (v1.13, 03-09-2026) --------------------------------------

@@ -35,6 +35,11 @@ class TestShownSolar(unittest.TestCase):
         self.assertEqual(shown(0, _strings(100, 57)), 118)
         self.assertEqual(shown(100, _strings(400)), 300)
 
+    def test_an_old_array_reading_lifts_the_figure_by_300_w_at_most(self):
+        shown = sigenergy_modbus.shown_solar_w
+        self.assertEqual(shown(823, _strings(6291)), 1123)
+        self.assertEqual(shown(0, _strings(4000)), 300)
+
     def test_the_plant_figure_stands_when_it_is_the_larger(self):
         self.assertEqual(sigenergy_modbus.shown_solar_w(3226, _strings(3531)), 3226)
 
