@@ -41,6 +41,12 @@ import london_time
 
 DEFAULT_EXPORT_RATE_P = 12.0
 
+# kWh that reach the battery for each kWh bought to charge it. Measured here
+# from 851 half-hour records, 5 to 22 December 2026: 0.947 fitted over all of
+# them, 0.949 over the night charges alone. A kWh in the battery is therefore
+# worth the cheapest import price divided by this.
+CHARGE_STORED_SHARE = 0.948
+
 
 def _atomic_write_json(path, data, indent=2):
     """Write JSON atomically: serialise to a sibling temp file, fsync, then
@@ -227,6 +233,55 @@ class Economics:
             "solar_benefit_gbp":  _gbp(benefit_p),
         }
 
+    # What one day publishes about its battery, and saves in its history row.
+    BATTERY_CHANGE_KEYS = ("battery_change_kwh", "battery_change_gbp",
+                           "battery_change_rate_p")
+
+    @staticmethod
+    def battery_change(start_pct, end_pct, capacity_kwh, cheapest_p):
+        """What the battery gained or lost between two levels, and what that is worth.
+
+        Returns the three published fields, each None when it is not known.
+        The kWh and the pounds are signed: negative when the battery ended
+        lower than it started. The rate is pence for each stored kWh.
+        """
+        def _num(value):
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                return None
+            return number if number - number == 0.0 else None
+        start, end = _num(start_pct), _num(end_pct)
+        capacity, cheapest = _num(capacity_kwh), _num(cheapest_p)
+        out = dict.fromkeys(Economics.BATTERY_CHANGE_KEYS)
+        rate_p = None
+        if cheapest is not None and cheapest >= 0:
+            rate_p = cheapest / CHARGE_STORED_SHARE
+            out["battery_change_rate_p"] = round(rate_p, 2)
+        if start is not None and end is not None and capacity is not None and capacity > 0:
+            kwh = (end - start) / 100.0 * capacity
+            out["battery_change_kwh"] = round(kwh, 2)
+            if rate_p is not None:
+                out["battery_change_gbp"] = round(kwh * rate_p / 100.0, 2)
+        return out
+
+    @staticmethod
+    def with_battery(card, change, money_partial=False):
+        """One day's card with the change in the battery counted in its benefit.
+
+        The sum without the battery is kept as benefit_without_battery_gbp. The
+        benefit is unknown when the change is unknown, and when the money only
+        covers part of the day (the change is for the whole of it).
+        """
+        without = card.get("solar_benefit_gbp")
+        card["benefit_without_battery_gbp"] = without
+        for key in Economics.BATTERY_CHANGE_KEYS:
+            card[key] = change.get(key)
+        gbp = card["battery_change_gbp"]
+        card["solar_benefit_gbp"] = (None if without is None or gbp is None or money_partial
+                                     else round(without + gbp, 2))
+        return card
+
     @staticmethod
     def _row_standing_p(rec, fallback_p):
         """Electricity standing charge in pence for one history row.
@@ -385,13 +440,16 @@ class Economics:
         except (TypeError, ValueError):
             return None
 
-    def _yesterday_economics(self, export_rate_p, fallback_import_rate_p):
+    def _yesterday_economics(self, export_rate_p, fallback_import_rate_p, finish=None):
         """Read yesterday's totals from daily_history.json and compute economics.
 
         Returns (economics_dict, date_str) or (None-econ-dict, "").
         Uses the rate_today_p recorded in yesterday's history entry; falls
         back to today's live rate if that field is empty (older entries
         pre-rate-recording).
+
+        `finish(card, row)`, when given, completes the card from the history row
+        it was built from.
         """
         path = os.path.join(self.data_dir, "daily_history.json")
         if not os.path.exists(path):
@@ -444,19 +502,17 @@ class Economics:
             except (TypeError, ValueError):
                 pass
             card["import_price_unknown"] = True
-            return card, date_str
-        return (
-            self._compute_daily_economics(
-                home_kwh      = float(yest.get("home_kwh",       0.0) or 0.0),
-                import_kwh    = float(yest.get("grid_import_kwh", 0.0) or 0.0),
-                export_kwh    = float(yest.get("grid_export_kwh", 0.0) or 0.0),
-                import_rate_p = rate_p,
-                export_rate_p = yest_export_p,
-                grid_only_rate_p = (self._row_grid_only_rate_p(yest, rate_p)
-                                    if rate_p is not None else None),
-            ),
-            date_str,
+            return (finish(card, yest) if finish else card), date_str
+        card = self._compute_daily_economics(
+            home_kwh      = float(yest.get("home_kwh",       0.0) or 0.0),
+            import_kwh    = float(yest.get("grid_import_kwh", 0.0) or 0.0),
+            export_kwh    = float(yest.get("grid_export_kwh", 0.0) or 0.0),
+            import_rate_p = rate_p,
+            export_rate_p = yest_export_p,
+            grid_only_rate_p = (self._row_grid_only_rate_p(yest, rate_p)
+                                if rate_p is not None else None),
         )
+        return (finish(card, yest) if finish else card), date_str
 
     def _whole_house_summary(self, import_rate_p, export_rate_p,
                              today_import_kwh=0.0, today_export_kwh=0.0):

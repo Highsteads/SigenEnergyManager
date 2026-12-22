@@ -1118,6 +1118,60 @@ class AccountingMixin:
         return (str(fc.get("forecastDate") or "") == date_str
                 and not self._forecast_is_whole(fc))
 
+    # The three figures whose late anchor makes a day's money cover only part of it.
+    MONEY_ENERGY_KEYS = ("home", "gridImport", "gridExport")
+
+    def _money_is_partial(self, sources):
+        """True when any figure the day's money is worked from was anchored late."""
+        return any((sources or {}).get(k) == "late"
+                   for k in self.MONEY_ENERGY_KEYS)
+
+    @staticmethod
+    def _day_after(date_str):
+        """The date after `date_str` as text, or "" when it is not a date."""
+        try:
+            return (datetime.strptime(str(date_str), "%Y-%m-%d")
+                    + timedelta(days=1)).strftime("%Y-%m-%d")
+        except ValueError:
+            return ""
+
+    def _midnight_soc_pct(self, date_str):
+        """Battery percentage at the London midnight that starts `date_str`, or None.
+
+        The day's energy anchor first. Failing that, the day's first half-hour
+        row, if it starts within 35 minutes of midnight (the rows are labelled
+        by the London clock).
+        """
+        de = getattr(self, "daily_energy", None)
+        if de is not None:
+            soc = de.soc_at_midnight(date_str)
+            if soc is not None:
+                return soc
+        db_path = os.path.join(self.data_dir, "energy_timeseries.db")
+        if not date_str or not os.path.exists(db_path):
+            return None
+        con = None
+        try:
+            con = sqlite3.connect(db_path, timeout=5.0)
+            row = con.execute(
+                "SELECT battery_soc_start_pct FROM halfhourly "
+                "WHERE slot_start >= ? AND slot_start <= ? ORDER BY slot_start LIMIT 1",
+                (f"{date_str}T00:00:00", f"{date_str}T00:35:00")).fetchone()
+        except sqlite3.Error as exc:
+            self.logger.debug(f"[Economics] battery at midnight {date_str}: {exc}")
+            return None
+        finally:
+            if con is not None:
+                con.close()
+        return _finite_or_none(row[0], 2) if row else None
+
+    def _day_battery_change(self, date_str, end_pct, day_rate_p, is_today):
+        """Economics.battery_change for one day, from its midnight to `end_pct`."""
+        return Economics.battery_change(
+            self._midnight_soc_pct(date_str), end_pct,
+            _as_float(self.pluginPrefs.get("batteryCapacityKwh"), BATTERY_CAPACITY_KWH),
+            self._cheapest_import_rate_p(date_str, day_rate_p, is_today))
+
     def _write_daily_history(self, date_str, prefetched=None):
         """Append today's totals to the all-time daily history.
 
@@ -1296,6 +1350,18 @@ class AccountingMixin:
                 "measured_peak_surplus_kw": round(float(self.store.get("bank_first_peak_surplus_kw", 0.0)), 2),
             },
         }
+
+        # What the battery gained or lost over the day, so yesterday reads the
+        # same as it did at 23:59. Saved only; no total is worked from it.
+        try:
+            end_pct = self._midnight_soc_pct(self._day_after(date_str))
+            record.update(self._day_battery_change(
+                date_str, end_pct, record.get("rate_today_p"), is_today=False))
+            record["battery_start_pct"] = self._midnight_soc_pct(date_str)
+            record["battery_end_pct"]   = end_pct
+        except Exception as exc:                            # noqa: BLE001
+            log(f"[Energy] The battery's change for {date_str} could not be worked out "
+                f"({exc!r}). The rest of the day is saved.", level="WARNING")
 
         path = os.path.join(self.data_dir, "daily_history.json")
         # Under the history lock (review 06-12-2026): the Octopus worker rewrites

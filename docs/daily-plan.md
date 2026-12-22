@@ -69,6 +69,10 @@ You can read it three ways:
 
 The plan is a forecast, and it says what it leaves out: the daytime manager's own moves outside the two Flux windows, such as selling ahead of a sunny afternoon; grid events and free hours that have not been announced; and tomorrow's prices where they differ from today's. While something else has the inverter — an Axle event, a free hour, a power cut — the plan says so, and shows what the Flux controller does once that ends. If the plugin cannot make a plan because the inverter has not been read, say, or the forecast is too old, it says why, and keeps the last good plan for up to half an hour. The same goes for a restart: the plugin reads its last plan back and shows it until it can make a new one, which takes a minute or two. With the Flux strategy switched off, or on any tariff but Flux, there is no plan.
 
+## What today was worth
+
+The plugin's figure for today and for yesterday starts with what the house would have paid with no panels and no battery, takes off what it did pay, and adds what it sold. It then counts what the battery holds that it did not hold at midnight (or takes off what it has lost), valued at the cheap rate with a little added for what is lost in charging. Without that, the 2am charge reads as money lost until the day has used it. If the battery level at midnight is not known, the figure is left blank. The week, month and year totals are money in and out only, as before: over many days the battery's ups and downs cancel out.
+
 ## Keeping the inverter right
 
 The plugin takes over the inverter only when it needs to — to charge, to sell or to hold — and hands it back to run the house as normal afterwards. Each minute it also reads back the limits it has set on the inverter, and puts right any that have changed.

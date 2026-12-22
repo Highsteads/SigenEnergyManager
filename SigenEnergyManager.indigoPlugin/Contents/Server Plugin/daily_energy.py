@@ -109,6 +109,10 @@ RESET_CONFIRM_READS = 2
 # MAX_PLAUSIBLE_LIFETIME_KWH cannot catch). Used to vet anchor recovery.
 MAX_PLAUSIBLE_DAILY_KWH = 200.0
 
+# The furthest from local midnight a battery reading may be and still be called
+# the level at midnight.
+MIDNIGHT_SOC_WINDOW_S = 35 * 60
+
 
 def _number_or(value, fallback):
     """`value` as a finite float, or `fallback` when it is absent or is not one.
@@ -178,7 +182,7 @@ class DailyEnergy:
     def __init__(self):
         self.today_date = None      # YYYY-MM-DD the object believes is current
         # date_str -> {"values": {key: kwh}, "sources": {key: str}, "soc_pct": float|None,
-        #              "captured_at": epoch, "provisional": bool}
+        #              "soc_read_at": epoch|None, "captured_at": epoch, "provisional": bool}
         self.anchors    = {}
         # key -> {"kwh": float, "read_at": epoch}
         self.latest     = {}
@@ -351,7 +355,8 @@ class DailyEnergy:
                 anchor["provisional"] = False
                 anchor["captured_at"] = float(read_at)
             if anchor.get("soc_pct") is None and soc_pct is not None:
-                anchor["soc_pct"] = float(soc_pct)
+                anchor["soc_pct"]     = float(soc_pct)
+                anchor["soc_read_at"] = float(read_at)
 
         # A key that had no anchor (register absent at the boundary, or a meter
         # reset above) gets one now, recovered from the device's daily counter
@@ -366,7 +371,8 @@ class DailyEnergy:
                 anchor["values"][key]  = reanchor_at.get(key, kwh)
                 anchor["sources"][key] = "late"
         if anchor.get("soc_pct") is None and soc_pct is not None:
-            anchor["soc_pct"] = float(soc_pct)
+            anchor["soc_pct"]     = float(soc_pct)
+            anchor["soc_read_at"] = float(read_at)
 
     def _new_anchor(self, readings, recovery, read_at, soc_pct, today=None):
         """First anchor for a day the object has no boundary reading for.
@@ -396,6 +402,7 @@ class DailyEnergy:
             "values":      values,
             "sources":     sources,
             "soc_pct":     float(soc_pct) if soc_pct is not None else None,
+            "soc_read_at": float(read_at) if soc_pct is not None else None,
             "captured_at": float(read_at),
             "provisional": False,
         }
@@ -553,6 +560,25 @@ class DailyEnergy:
             "implausible":   tuple(implausible),
         }
 
+    def soc_at_midnight(self, date_str):
+        """The battery percentage at the local midnight that starts `date_str`, or None.
+
+        The anchor's battery reading counts only when it was read near that
+        midnight: a late anchor, or a reading filled in hours afterwards, is
+        the level then and not the level at midnight. An anchor saved before
+        the reading carried its own time is judged by the anchor's time.
+        """
+        anchor   = self.anchors.get(date_str)
+        midnight = local_midnight_epoch(date_str)
+        if anchor is None or midnight is None:
+            return None
+        soc     = _number_or(anchor.get("soc_pct"), None)
+        read_at = _number_or(anchor.get("soc_read_at"),
+                             _number_or(anchor.get("captured_at"), None))
+        if soc is None or read_at is None or not 0.0 <= soc <= 100.0:
+            return None
+        return soc if abs(read_at - midnight) <= MIDNIGHT_SOC_WINDOW_S else None
+
     def residual(self, date_str=None):
         """The identity residual for the day, or None if any term is missing.
 
@@ -588,7 +614,8 @@ class DailyEnergy:
             "version":    1,
             "today_date": self.today_date,
             "anchors":    {d: {"values": dict(a["values"]), "sources": dict(a["sources"]),
-                               "soc_pct": a.get("soc_pct"), "captured_at": a.get("captured_at"),
+                               "soc_pct": a.get("soc_pct"), "soc_read_at": a.get("soc_read_at"),
+                               "captured_at": a.get("captured_at"),
                                "provisional": bool(a.get("provisional"))}
                            for d, a in self.anchors.items()},
             "latest":     {k: {"kwh": v["kwh"], "read_at": v["read_at"]}
@@ -631,6 +658,7 @@ class DailyEnergy:
                                 if isinstance(a.get("sources"), dict) else "midnight"
                                 for k in values},
                 "soc_pct":     _number_or(a.get("soc_pct"), None),
+                "soc_read_at": _number_or(a.get("soc_read_at"), None),
                 "captured_at": _number_or(a.get("captured_at"), 0.0),
                 "provisional": bool(a.get("provisional")),
             }

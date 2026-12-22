@@ -449,6 +449,43 @@ class TariffsMixin:
             return weighted, "weighted"
         return import_rate_p, ("import-rate" if self._tariff_is_banded("home") else "flat")
 
+    def _cheapest_import_rate_p(self, date_str, day_rate_p, is_today):
+        """The cheapest import price in force on a local day, in pence, or None.
+
+        On a banded tariff, the lowest price published for that day (with the
+        last published day carried forward where it has to be). On a tariff
+        with fixed windows, its cheap price. On a tariff with one price a day,
+        that price, which is what `day_rate_p` holds. None when the tariff or
+        its prices are not known yet: never a guess from the price in force now.
+        """
+        rates = self.latest_rates_data or {}
+        key   = (rates.get("tariff_info") or {}).get("tariff_key", TARIFF_UNKNOWN)
+        if self._import_tariff_is_banded():
+            bounds = self._day_bounds_utc(date_str)
+            if bounds is None:
+                return None
+            for read in (self._flux_rate_spans, self._flux_planning_spans):
+                inside = sorted((s for s in read("flux_import_slots")
+                                 if s.start < bounds[1] and s.end > bounds[0]),
+                                key=lambda s: s.start)
+                reached = bounds[0]
+                for span in inside:             # the whole day, or a price is missing
+                    if span.start <= reached:
+                        reached = max(reached, span.end)
+                if inside and reached >= bounds[1]:
+                    return min(float(s.p) for s in inside)
+        if key in (TARIFF_GO, TARIFF_IGO, TARIFF_FLUX, TARIFF_IFLUX):
+            cheap = _finite_or_none((rates.get(key) or {}).get("cheap_p"), 4)
+            return cheap if is_today else None
+        if key == TARIFF_AGILE:
+            tz = _london_tz()
+            prices = [p for when, p in (rates.get("agile_slots") or [])
+                      if tz is not None and str(when.astimezone(tz).date()) == date_str]
+            return min(prices) if prices else None
+        if key in (TARIFF_TRACKER, TARIFF_FLEXIBLE):
+            return day_rate_p
+        return None
+
     def _past_day_import_spans(self, date_str):
         """The import prices Octopus published for a past day, as spans.
 

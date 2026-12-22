@@ -230,9 +230,14 @@ class DashboardMixin:
                     export_rate_p = today_export_rate_p,
                     grid_only_rate_p = grid_only_rate_p,
                 )
+            # And what the battery holds that it did not at midnight: without it
+            # the 2am charge reads as money lost until the day has used it.
+            today_econ = self._with_today_battery(today_econ, inv.get("batterySoc"),
+                                                  import_rate_p)
             yesterday_econ, yesterday_date = self._yesterday_economics(
                 export_rate_p          = export_rate_p,
                 fallback_import_rate_p = import_rate_p,
+                finish                 = self._with_row_battery,
             )
             periods = self._period_economics_summary(
                 export_rate_p          = export_rate_p,
@@ -516,9 +521,9 @@ class DashboardMixin:
         return self._econ._calendar_months_summary(
             export_rate_p, fallback_import_rate_p, year)
 
-    def _yesterday_economics(self, export_rate_p, fallback_import_rate_p):
+    def _yesterday_economics(self, export_rate_p, fallback_import_rate_p, finish=None):
         """Delegates to economics.Economics — see that module."""
-        return self._econ._yesterday_economics(export_rate_p, fallback_import_rate_p)
+        return self._econ._yesterday_economics(export_rate_p, fallback_import_rate_p, finish)
 
     def get_dashboard_calendar(self, year):
         """Return calendar_months summary for a specific year.
@@ -573,6 +578,30 @@ class DashboardMixin:
         years = sorted({(r.get("date") or "")[:4] for r in records
                         if (r.get("date") or "")[:4].isdigit()})
         return {"years": years}
+
+    def _with_today_battery(self, card, soc_now_pct, day_rate_p):
+        """Today's card with the battery's change since midnight counted in."""
+        today  = _local_today_str()
+        change = self._day_battery_change(today, soc_now_pct, day_rate_p, is_today=True)
+        de     = getattr(self, "daily_energy", None)
+        anchor = (de.anchors.get(today) if de is not None else None) or {}
+        return Economics.with_battery(card, change,
+                                      self._money_is_partial(anchor.get("sources")))
+
+    def _with_row_battery(self, card, row):
+        """Yesterday's card, from the figures saved with its row where there are any.
+
+        A row without them (written before they were saved, or a midnight that
+        could not read the battery) is worked out from the two midnights.
+        """
+        change = {key: row.get(key) for key in Economics.BATTERY_CHANGE_KEYS}
+        if change["battery_change_gbp"] is None:
+            date_str = str(row.get("date") or "")
+            change = self._day_battery_change(
+                date_str, self._midnight_soc_pct(self._day_after(date_str)),
+                card.get("import_rate_p"), is_today=False)
+        return Economics.with_battery(card, change,
+                                      self._money_is_partial(row.get("energy_sources")))
 
     def get_dashboard_history(self, hours=24):
         """Return half-hourly slots for the last N hours from the SQLite store.
