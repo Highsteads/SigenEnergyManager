@@ -126,7 +126,13 @@ class Economics:
     COST_SETTLE_MIN_SLOTS   = 46   # require a (near-)complete electricity day (of 48)
     COST_SETTLE_MAX_MISSING = 2    # ...i.e. at most 2 half-hours short of the real day
 
-    def __init__(self, data_dir, octopus=None, logger=None, now_fn=None):
+    def __init__(self, data_dir, octopus=None, logger=None, now_fn=None,
+                 price_readings=None, export_day=None):
+        # price_readings(side, date, [(start, end, kWh)]) -> pence a kWh or None;
+        # export_day(date) -> Octopus's export readings for the day, or None.
+        # Both come from the plugin, which knows the tariff. None: not done.
+        self._price_readings = price_readings
+        self._export_day     = export_day
         self.data_dir  = data_dir
         self.octopus   = octopus
         self.logger    = logger or logging.getLogger("SigenEnergyManager.Economics")
@@ -420,6 +426,37 @@ class Economics:
                                    es_p, gas_est_kwh, gu_p, gs_p,
                                    provisional=True,
                                    gas_estimated=(gas_est_kwh is not None and has_gas))
+
+    def _metered_fields(self, date_str, import_readings):
+        """The day's two rates from Octopus's own half hours, each at its own
+        price: {} where that cannot be done, and the export pair only when the
+        export readings are all in. The kWh the money is worked on do not change."""
+        out = {}
+        if self._price_readings is None:
+            return out
+        rate = self._price_readings("import", date_str, import_readings)
+        if rate is not None:
+            out.update(rate_today_p=rate, import_rate_basis="metered")
+        try:
+            export = self._export_day(date_str) if self._export_day else None
+        except Exception as exc:                            # noqa: BLE001
+            self.logger.debug(f"[CostSettle] export readings for {date_str}: {exc!r}")
+            export = None
+        if (export and export.get("readings") and export.get("complete") is not False
+                and export.get("slots", 0) >= self._settle_min_slots(date_str)):
+            rate = self._price_readings("export", date_str, export["readings"])
+            if rate is not None:
+                out.update(export_rate_p=rate, export_rate_basis="metered")
+        return out
+
+    def _metered_fields_for_settled(self, date_str, rec):
+        """_metered_fields for a day already settled: its import readings are
+        asked for again, and must be all in."""
+        imp = self.octopus.get_import_kwh_for_date(date_str)
+        if (not imp or imp.get("complete") is False
+                or imp.get("slots", 0) < self._settle_min_slots(date_str)):
+            return {}
+        return self._metered_fields(date_str, imp.get("readings"))
 
     def _current_elec_standing_p(self):
         """Today's electricity standing charge in pence/day, or None.
@@ -1039,7 +1076,7 @@ class Economics:
         self._settle_cycle = getattr(self, "_settle_cycle", 0) + 1
         waiting.sort(key=lambda d: asked.get(d, 0))            # stable: newest first within a turn
 
-        fetched = []                                           # (date, import kWh, gas kWh, gas m3)
+        fetched = []                               # (date, import kWh, gas kWh, gas m3, rates)
         for date_str in waiting[:self.COST_SETTLE_MAX_DAYS_PER_CYCLE]:
             try:
                 imp = self.octopus.get_import_kwh_for_date(date_str)
@@ -1112,7 +1149,8 @@ class Economics:
             else:
                 gas_kwh = 0.0
                 gas_m3  = None
-            fetched.append((date_str, import_kwh, gas_kwh, gas_m3))
+            fetched.append((date_str, import_kwh, gas_kwh, gas_m3,
+                            self._metered_fields(date_str, imp.get("readings"))))
 
         if not fetched:
             return
@@ -1121,13 +1159,15 @@ class Economics:
             rows = {r.get("date"): r for r in fresh
                     if isinstance(r, dict) and r.get("date")}
             done = 0
-            for date_str, import_kwh, gas_kwh, gas_m3 in fetched:
+            for date_str, import_kwh, gas_kwh, gas_m3, rates in fetched:
                 rec = rows.get(date_str)
                 if rec is None or rec.get("cost_settled"):
                     continue
-                fields = self._settled_cost_fields(rec, import_kwh, gas_kwh, gas_m3, ledger)
+                priced = dict(rec, **rates)
+                fields = self._settled_cost_fields(priced, import_kwh, gas_kwh, gas_m3, ledger)
                 if fields is None:
                     continue
+                rec.update(rates)
                 rec.update(fields)
                 done += 1
             return done

@@ -1,0 +1,263 @@
+#! /usr/bin/env python
+# -*- coding: utf-8 -*-
+# Filename:    test_cost_figures_2026_12_22.py
+# Description: The money figures put right on 22-12-2026: a half hour that straddles a
+#              price change, today's half hour still open, days with no price of their
+#              own, a day Octopus never completes, free-hour credits and pennies.
+#              All names and figures are made up.
+# Author:      CliveS & Claude Sonnet 5.6
+# Date:        22-12-2026
+# Version:     1.0
+
+import json
+import os
+import sqlite3
+import unittest
+from datetime import datetime, timedelta, timezone
+from unittest.mock import MagicMock, patch
+
+import test_flux_supervisor as tfs   # its indigo stub and fixtures
+from test_flux_supervisor import LONDON, _seed_flux_day, _mk_plugin, _evidence
+
+import economics
+import plugin
+
+UTC = timezone.utc
+DAY = "2026-09-18"
+
+
+def _priced_plugin():
+    """Flux prices for 17 and 18 September, both agreements begun before."""
+    p = _mk_plugin()
+    _seed_flux_day(p, datetime(2026, 9, 17, 17, 0, tzinfo=LONDON))
+    ev = _evidence()
+    ev["export_valid_from"] = "2026-09-16T23:00:00Z"
+    ev["import_valid_from"] = "2026-09-16T23:00:00Z"
+    p.store["flux_account_evidence"] = ev
+    return p
+
+
+def _price_at(p, side, hour, minute=0):
+    at = datetime(2026, 9, 18, hour, minute, tzinfo=LONDON)
+    for span in p._flux_rate_spans(f"flux_{side}_slots"):
+        if span.start <= at < span.end:
+            return float(span.p)
+    raise AssertionError("no price")
+
+
+def _halfhours(p, rows):
+    """rows: (start 'HH:MM:SS', end, import kWh, export kWh, home kWh)."""
+    con = sqlite3.connect(os.path.join(p.data_dir, "energy_timeseries.db"))
+    con.execute("CREATE TABLE IF NOT EXISTS halfhourly (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+                "slot_start TEXT, slot_end TEXT, grid_import_kwh REAL, grid_export_kwh REAL, "
+                "home_kwh REAL)")
+    con.executemany("INSERT INTO halfhourly (slot_start, slot_end, grid_import_kwh, "
+                    "grid_export_kwh, home_kwh) VALUES (?,?,?,?,?)",
+                    [(f"{DAY}T{a}", f"{DAY}T{b}", i, e, h) for a, b, i, e, h in rows])
+    con.commit()
+    con.close()
+
+
+def _epoch(hour, minute, second=0, day=18):
+    return datetime(2026, 9, day, hour, minute, second, tzinfo=LONDON).timestamp()
+
+
+def _readings(p, rows):
+    """rows: (epoch, import counter, export counter, home counter)."""
+    p._init_money_readings()
+    con = sqlite3.connect(os.path.join(p.data_dir, "energy_timeseries.db"))
+    con.executemany("INSERT OR REPLACE INTO money_readings VALUES (?,?,?,?)", rows)
+    con.commit()
+    con.close()
+
+
+class TestPriceChangeInsideAHalfHour(unittest.TestCase):
+
+    def test_the_counter_readings_beat_a_row_that_straddles_the_change(self):
+        p = _priced_plugin()
+        # The half-hour row began at 01:45, so half of the cheap charge looks dear.
+        _halfhours(p, [("01:45:00", "02:15:00", 4.0, 0.0, 0.0)])
+        _readings(p, [(_epoch(0, 0, 20), 100.0, 0.0, 0.0),
+                      (_epoch(1, 30, 20), 100.0, 0.0, 0.0),
+                      (_epoch(2, 0, 20), 100.0, 0.0, 0.0),
+                      (_epoch(2, 30, 20), 104.0, 0.0, 0.0),
+                      (_epoch(0, 0, 20, day=19), 104.0, 0.0, 0.0)])
+        with patch.object(plugin, "log"):
+            rate = p._import_rate_for_day_p(DAY)
+        self.assertAlmostEqual(rate, _price_at(p, "import", 2, 15), places=2)
+
+    def test_without_readings_the_half_hour_record_still_answers(self):
+        p = _priced_plugin()
+        _halfhours(p, [("01:45:00", "02:15:00", 4.0, 0.0, 0.0)])
+        with patch.object(plugin, "log"):
+            rate = p._import_rate_for_day_p(DAY)
+        mean = (_price_at(p, "import", 1, 45) + _price_at(p, "import", 2, 5)) / 2.0
+        self.assertAlmostEqual(rate, mean, places=2)
+
+    def test_a_counter_that_goes_backwards_falls_back(self):
+        p = _priced_plugin()
+        _halfhours(p, [("12:00:00", "12:30:00", 4.0, 0.0, 0.0)])
+        _readings(p, [(_epoch(0, 0, 20), 100.0, 0.0, 0.0),
+                      (_epoch(2, 30, 20), 50.0, 0.0, 0.0),
+                      (_epoch(0, 0, 20, day=19), 60.0, 0.0, 0.0)])
+        with patch.object(plugin, "log"):
+            rate = p._import_rate_for_day_p(DAY)
+        self.assertAlmostEqual(rate, _price_at(p, "import", 12), places=2)
+
+    def test_a_reading_is_kept_once_for_each_half_hour(self):
+        p = _priced_plugin()
+        de = MagicMock()
+        p.daily_energy = de
+
+        def at(hour, minute, second=0, imp=1.0):
+            when = _epoch(hour, minute, second)
+            de.latest = {k: {"kwh": imp, "read_at": when}
+                         for k in ("gridImport", "gridExport", "home")}
+            p._note_money_reading()
+
+        p._init_money_readings()
+        at(1, 0, 5)
+        at(1, 10)                 # same half hour: not kept
+        at(1, 30, 40, imp=2.0)
+        de.latest["home"]["read_at"] = _epoch(1, 40)
+        de.latest["gridImport"]["read_at"] = _epoch(2, 1)
+        p._note_money_reading()   # the house figure is from the old half hour
+        con = sqlite3.connect(os.path.join(p.data_dir, "energy_timeseries.db"))
+        n = con.execute("SELECT COUNT(*) FROM money_readings").fetchone()[0]
+        con.close()
+        self.assertEqual(n, 2)
+
+
+class TestTodaysOpenHalfHour(unittest.TestCase):
+
+    def _plugin_for_today(self):
+        p = _priced_plugin()
+        _halfhours(p, [("12:00:00", "12:30:00", 0.0, 1.0, 0.0)])
+        de = MagicMock()
+        de.latest = {"gridExport": {"kwh": 13.0, "read_at": _epoch(16, 30)}}
+        p.daily_energy = de
+        p.store["hh_anchor_lifetime"] = {"gridExport": 11.0}
+        p.store["hh_anchor_epoch"] = _epoch(16, 0)
+        p.store["hh_anchor_at"] = f"{DAY}T16:00:00"
+        return p
+
+    def test_the_part_still_open_is_priced(self):
+        p = self._plugin_for_today()
+        with patch.object(plugin, "log"), \
+             patch.object(plugin, "_local_today_str", return_value=DAY):
+            rate = p._export_rate_for_day_p(DAY)
+        day, peak = _price_at(p, "export", 12), _price_at(p, "export", 16, 15)
+        self.assertNotAlmostEqual(day, peak, places=1)
+        self.assertAlmostEqual(rate, (day + 2.0 * peak) / 3.0, places=2)
+
+    def test_a_past_day_has_no_open_part(self):
+        p = self._plugin_for_today()
+        with patch.object(plugin, "log"), \
+             patch.object(plugin, "_local_today_str", return_value="2026-09-19"):
+            rate = p._export_rate_for_day_p(DAY)
+        self.assertAlmostEqual(rate, _price_at(p, "export", 12), places=2)
+
+
+def _meter(day_hours):
+    """[(start_utc, end_utc, kWh)] for (hour, minute, kWh) London times on 18 Sep."""
+    out = []
+    for hour, minute, kwh in day_hours:
+        a = datetime(2026, 9, 18, hour, minute, tzinfo=LONDON).astimezone(UTC)
+        out.append((a, a + timedelta(minutes=30), kwh))
+    return out
+
+
+class TestSettledDaysFromOctopusReadings(unittest.TestCase):
+
+    def _plugin(self):
+        p = _priced_plugin()
+        o = p.octopus = MagicMock()
+        o.gas_mprn = o.gas_serial = ""
+        o.get_account_financials.return_value = {"elec": {"standing_p": 50.0, "unit_p": 99.0}}
+        spans = [(s.start, s.end, s.p) for s in p._flux_rate_spans("flux_import_slots")]
+        o.get_import_prices_for_day.return_value = spans
+        readings = _meter([(1, 30, 0.5), (2, 0, 8.0)])
+        o.get_import_kwh_for_date.return_value = {
+            "kwh": 8.5, "slots": 48, "complete": True, "readings": readings}
+        p.export_mpan = p.export_serial = ""
+        return p
+
+    def _history(self, p, rows):
+        with open(os.path.join(p.data_dir, "daily_history.json"), "w", encoding="utf-8") as fh:
+            json.dump(rows, fh)
+
+    def _read(self, p):
+        with open(os.path.join(p.data_dir, "daily_history.json"), encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def _row(self, **more):
+        row = {"date": DAY, "grid_import_kwh": 8.5, "grid_export_kwh": 3.0,
+               "rate_today_p": 20.0, "import_rate_basis": "weighted",
+               "export_rate_p": 11.0, "export_rate_basis": "weighted",
+               "elec_standing_p_day": 50.0}
+        row.update(more)
+        return row
+
+    def _expected(self, p):
+        return (0.5 * _price_at(p, "import", 1, 30) + 8.0 * _price_at(p, "import", 2, 0)) / 8.5
+
+    def test_a_day_settles_at_the_price_of_each_half_hour_bought(self):
+        p = self._plugin()
+        self._history(p, [self._row()])
+        with patch.object(plugin, "log"), \
+             patch.object(plugin, "_london_now",
+                   return_value=datetime(2026, 9, 21, 12, 0, tzinfo=LONDON)):
+            p._settle_whole_house_costs()
+        row = self._read(p)[0]
+        self.assertTrue(row["cost_settled"])
+        self.assertEqual(row["import_rate_basis"], "metered")
+        self.assertAlmostEqual(row["rate_today_p"], self._expected(p), places=3)
+        self.assertEqual(row["elec_unit_cost_gbp"], round(8.5 * self._expected(p) / 100.0, 2))
+        # no export meter: the export side is left as it was
+        self.assertEqual((row["export_rate_p"], row["export_rate_basis"]), (11.0, "weighted"))
+
+    def test_export_is_priced_when_all_its_readings_are_in(self):
+        p = self._plugin()
+        p.export_mpan, p.export_serial = "X", "Y"
+        p.octopus.get_export_kwh_for_date.return_value = {
+            "kwh": 2.0, "slots": 48, "complete": True, "readings": _meter([(17, 0, 2.0)])}
+        export = p._flux_rate_spans("flux_export_slots")
+        p._past_day_export_spans = lambda d: export
+        self._history(p, [self._row()])
+        with patch.object(plugin, "log"), \
+             patch.object(plugin, "_london_now",
+                   return_value=datetime(2026, 9, 21, 12, 0, tzinfo=LONDON)):
+            p._settle_whole_house_costs()
+        row = self._read(p)[0]
+        self.assertEqual(row["export_rate_basis"], "metered")
+        self.assertAlmostEqual(row["export_rate_p"], _price_at(p, "export", 17), places=3)
+        # the money is still the inverter's kWh at that price
+        self.assertEqual(row["export_revenue_gbp"],
+                         round(3.0 * _price_at(p, "export", 17) / 100.0, 2))
+
+    def test_no_prices_keeps_our_own_rate(self):
+        p = self._plugin()
+        p.octopus.get_import_prices_for_day.return_value = None
+        self._history(p, [self._row()])
+        with patch.object(plugin, "log"), \
+             patch.object(plugin, "_london_now",
+                   return_value=datetime(2026, 9, 21, 12, 0, tzinfo=LONDON)):
+            p._settle_whole_house_costs()
+        row = self._read(p)[0]
+        self.assertEqual((row["rate_today_p"], row["import_rate_basis"]), (20.0, "weighted"))
+
+    def test_days_already_settled_are_priced_again_a_few_at_a_time(self):
+        p = self._plugin()
+        old = self._row(cost_settled=True, import_kwh_octo=8.5, elec_unit_cost_gbp=1.7,
+                        elec_standing_gbp=0.5, gas_unit_cost_gbp=0.0, gas_standing_gbp=0.0,
+                        whole_house_bill_gbp=2.2, export_revenue_gbp=0.33,
+                        wh_net_gbp=-1.87, covered=False)
+        self._history(p, [old])
+        with patch.object(plugin, "log"), \
+             patch.object(plugin, "_local_today_str", return_value="2026-12-01"):
+            self.assertEqual(p._price_settled_days_from_readings(), 1)
+            self.assertEqual(p._price_settled_days_from_readings(), 0)
+        row = self._read(p)[0]
+        self.assertEqual(row["import_rate_basis"], "metered")
+        self.assertEqual(row["elec_unit_cost_gbp"], round(8.5 * self._expected(p) / 100.0, 2))
+        self.assertEqual(p.octopus.get_import_kwh_for_date.call_count, 1)

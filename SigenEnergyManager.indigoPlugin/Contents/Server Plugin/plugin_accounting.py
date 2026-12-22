@@ -41,7 +41,10 @@ class AccountingMixin:
         if econ is None or econ.data_dir != data_dir or econ.octopus is not octo:
             econ = Economics(getattr(self, "data_dir", None),
                              octopus=octo, logger=self.logger,
-                             now_fn=lambda: _london_now())
+                             now_fn=lambda: _london_now(),
+                             price_readings=lambda side, day, readings:
+                                 self._metered_rate_p(side, day, readings),
+                             export_day=lambda day: self._export_day_readings(day))
             self._economics_impl = econ
         return econ
 
@@ -444,6 +447,10 @@ class AccountingMixin:
                 except Exception as exc:
                     self.logger.debug(f"[Energy] could not mark the energy blocks due: {exc}")
         de.observe(readings, read_at, today, soc_pct=soc, recovery=recovery, fresh=fresh)
+        try:
+            self._note_money_reading()
+        except Exception as exc:                            # noqa: BLE001
+            self.logger.debug(f"[Economics] meter reading not kept: {exc!r}")
         if de.last_backwards:
             log(f"[Energy] Lifetime counter went BACKWARDS for {', '.join(de.last_backwards)} "
                 f"- the plant re-based it; re-anchored from here, so today's figure for it "
@@ -1577,6 +1584,52 @@ class AccountingMixin:
                     con.close()
                 except sqlite3.Error:
                     pass
+
+    def _init_money_readings(self):
+        """The lifetime counters as they stood at each clock half hour, so that
+        money can be priced between them. For show: no decision reads it."""
+        con = None
+        try:
+            con = sqlite3.connect(os.path.join(self.data_dir, "energy_timeseries.db"),
+                                  timeout=5.0)
+            con.execute("CREATE TABLE IF NOT EXISTS money_readings (read_at REAL PRIMARY KEY, "
+                        "grid_import REAL, grid_export REAL, home REAL)")
+            con.commit()
+        finally:
+            if con is not None:
+                con.close()
+
+    def _note_money_reading(self):
+        """Keep the first reading of all three counters in each half hour."""
+        latest = getattr(getattr(self, "daily_energy", None), "latest", None) or {}
+        keys = ("gridImport", "gridExport", "home")
+        if any(k not in latest for k in keys):
+            return
+        read = {k: (float(latest[k]["read_at"]), float(latest[k]["kwh"])) for k in keys}
+        bucket = int(min(t for t, _v in read.values()) // 1800)
+        last = self.store.get("money_reading_bucket")
+        if last is not None and bucket <= last:
+            return
+        con = None
+        try:
+            if last is None:
+                self._init_money_readings()
+            con = sqlite3.connect(os.path.join(self.data_dir, "energy_timeseries.db"),
+                                  timeout=5.0)
+            if last is None:
+                row = con.execute("SELECT read_at FROM money_readings "
+                                  "ORDER BY read_at DESC LIMIT 1").fetchone()
+                if row and bucket <= int(row[0] // 1800):
+                    self.store["money_reading_bucket"] = int(row[0] // 1800)
+                    return
+            con.execute("INSERT OR REPLACE INTO money_readings VALUES (?,?,?,?)",
+                        (read["gridImport"][0], read["gridImport"][1],
+                         read["gridExport"][1], read["home"][1]))
+            con.commit()
+            self.store["money_reading_bucket"] = bucket
+        finally:
+            if con is not None:
+                con.close()
 
     def _log_halfhourly_to_db(self):
         # v5.45.0: reads/advances store anchors — locked (local sqlite, fast).
