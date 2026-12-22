@@ -1,10 +1,11 @@
 #! /usr/bin/env python
 # -*- coding: utf-8 -*-
 # Filename:    test_no_stray_artefacts.py
-# Description: The suite must not leave directories behind inside the plugin bundle.
-# Author:      CliveS & Claude Opus 5
-# Date:        20-09-2026
-# Version:     1.0
+# Description: The suite must not leave directories behind inside the plugin bundle,
+#              nor use the shared temporary folder itself as a data folder.
+# Author:      CliveS & Claude Opus 5, Claude Opus 5.6
+# Date:        22-12-2026
+# Version:     1.1
 #
 # WHY THIS EXISTS.
 #
@@ -84,6 +85,23 @@ class NoStrayArtefacts(unittest.TestCase):
         finally:
             shutil.rmtree(root, ignore_errors=True)
         self.assertFalse(os.path.exists(root), "the probe was not cleaned up")
+
+    def test_no_test_uses_the_shared_temporary_folder_itself(self):
+        """A data folder of /tmp drops the plugin's files there on every run: forward_plan.json
+        was found in it on 22-12-2026. Other programs on the same Mac watch that folder.
+        tempfile gives a test a folder of its own."""
+        shared = re.compile(r"""["'](/private)?/tmp/?["']""")
+        for folder in ("tmp", "private/tmp", "tmp/"):              # not written whole: this file is read too
+            self.assertTrue(shared.search(f"p.data_dir = '/{folder}'"), "the pattern no longer finds the fault")
+        self.assertFalse(shared.search(f"open('/{'tmp'}/x.lock')"), "a file with its own name there is another matter")
+        tests = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        found = []
+        for root, _dirs, names in os.walk(tests):
+            for name in sorted(names):
+                if name.endswith(".py"):
+                    with open(os.path.join(root, name), encoding="utf-8") as handle:
+                        found += [f"{name}:{n}" for n, line in enumerate(handle, 1) if shared.search(line)]
+        self.assertEqual(found, [], f"use tempfile, not the shared folder: {found}")
 
 
 if __name__ == "__main__":

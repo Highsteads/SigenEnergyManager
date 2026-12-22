@@ -7,11 +7,13 @@
 #              behind a poll. The manager evaluate/verify/act path must STAY
 #              fully locked (hardware decisions serialise with the locked
 #              action callbacks). These tests pin both sides of that contract.
-# Author:      CliveS & Claude Fable 5
-# Date:        02-07-2026
-# Version:     1.0
+# Author:      CliveS & Claude Fable 5, Claude Opus 5.6
+# Date:        22-12-2026
+# Version:     1.1
 
+import shutil
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -50,6 +52,15 @@ sys.modules.setdefault("requests", MagicMock())
 
 import plugin  # noqa: E402
 
+DATA = {}
+
+
+def setUpModule():
+    """A data folder of its own. It was /tmp itself until 22-12-2026, so every run of the
+    suite left the plugin's forward_plan.json in a folder other programs watch."""
+    DATA["dir"] = tempfile.mkdtemp(prefix="sem_concurrency_")
+    unittest.addModuleCleanup(shutil.rmtree, DATA["dir"], ignore_errors=True)
+
 
 def _mk_plugin():
     """Minimal Plugin instance able to run _tick with every stage idle."""
@@ -58,7 +69,7 @@ def _mk_plugin():
     p.logger = MagicMock()
     p.debug = False
     p.pluginPrefs = {}
-    p.data_dir = "/tmp"
+    p.data_dir = DATA["dir"]
     p.modbus = None
     p.octopus = None
     p.forecast = None
