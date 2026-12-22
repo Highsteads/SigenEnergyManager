@@ -81,6 +81,16 @@ class TestStatusInWeakLight(unittest.TestCase):
         self.assertEqual(out["solar"]["power_w"], 118)
         self.assertEqual(out["home"]["load_w"], 933)
 
+    def test_the_house_figure_never_goes_below_nought(self):
+        out = self._ask(pvPowerWatts=0, gridPowerWatts=0, batteryPowerWatts=500,
+                        homePowerWatts=40, pvStrings=_strings(157))
+        self.assertEqual(out["home"]["load_w"], 0)
+
+    def test_the_plants_house_figure_stands_when_the_arrays_are_not_used(self):
+        out = self._ask(pvPowerWatts=893, gridPowerWatts=0, batteryPowerWatts=244,
+                        homePowerWatts=700, pvStrings=_strings(900))
+        self.assertEqual(out["home"]["load_w"], 700)
+
     def test_nothing_read_is_still_nothing(self):
         out = self._ask(pvStrings=_strings(157))
         self.assertIsNone(out["solar"]["power_w"])
@@ -133,6 +143,21 @@ class TestTheDaysSolarPeak(unittest.TestCase):
 
     def test_the_peak_is_the_figure_now_shows(self):
         self.assertEqual(self._feed(self._plugin(), [0, 0], strings=_strings(400)), 300)
+
+    def test_one_cached_array_reading_cannot_set_the_peak_far_above_the_plant(self):
+        # The cache hands the same array reading to poll after poll.
+        self.assertEqual(self._feed(self._plugin(), [0] * 9, strings=_strings(4000)), 300)
+
+    def test_readings_under_a_minute_apart_pair_however_short_the_poll(self):
+        self.assertEqual(self._feed(self._plugin(poll_s=5), [900, 900], apart_s=45.0), 900)
+
+    def test_an_equal_reading_later_does_not_move_the_time_of_the_peak(self):
+        p = self._plugin()
+        for hour in (11, 14):
+            at = plugin.datetime(2026, 12, 10, hour, 0)
+            with patch.object(plugin, "_london_wall_clock", return_value=at):
+                self._feed(p, [900, 900])
+        self.assertEqual(p.store["peak_pv_time"], "11:00")
 
     def test_a_saved_peak_is_not_lowered(self):
         p = self._plugin()
