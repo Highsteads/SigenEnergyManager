@@ -135,7 +135,7 @@ The 2am charge buys for these as well as the normal day, and a booked Happy Hour
 
 ## WEB DASHBOARD
 
-The plugin has a small web page of its own, on port 8179 of the Mac that runs Indigo, showing the flow of power, the battery, what the plugin is doing and why, and today's totals. It is useful when the rest of your dashboards are down. My [Dashboards plugin](https://github.com/Highsteads/Dashboards) reads the same figures for its Energy and Cost pages.
+The plugin has a small web page of its own, on port 8179 of the Mac that runs Indigo, showing the flow of power, the battery, what the plugin is doing and why, and today's totals. In weak light the inverter's own solar figure reads low, so this page shows three quarters of what the arrays add up to when that is more, and works out the house's use from it. The day's solar peak is the highest level two readings in a row both reached. The devices and the records keep the inverter's figures. It is useful when the rest of your dashboards are down. My [Dashboards plugin](https://github.com/Highsteads/Dashboards) reads the same figures for its Energy and Cost pages.
 
 | Setting | What it does |
 |---|---|

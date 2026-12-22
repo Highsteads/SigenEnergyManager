@@ -663,6 +663,13 @@ class TestThePlanInWords(unittest.TestCase):
                 self.assertNotRegex(line, r"\d:\d\d(?![ap]m)")    # "2am", never "02:00"
                 self.assertNotRegex(line, r"\d\.\d\d")           # no pennies of a kWh
 
+    def test_the_time_it_fills_is_said_as_about(self):
+        plan = fp.build(_inputs((21, 0), 40.0, pv_kwh=2.0), 12)
+        self.assertIsNotNone(fp.summary(plan)["full_at"])
+        text = " ".join(fp.sentences(plan, LONDON))
+        self.assertIn("The battery is about full by ", text)
+        self.assertNotIn("The battery is full at", text)
+
     def test_internal_names_never_reach_the_reader(self):
         text = " ".join(self._lines((1, 40), 30.0, 30))
         for word in ("supply_house", "solar ", "defer", "MODE_", "EMS", "soc"):

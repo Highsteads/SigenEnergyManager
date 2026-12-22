@@ -685,7 +685,7 @@ def sentences(plan, tz):
     if head["full_now"]:
         full = "The battery is full now."
     elif head["full_at"] is not None:
-        full = f"The battery is full at about {spoken_time(head['full_at'], tz, made)}."
+        full = f"The battery is about full by {spoken_time(head['full_at'], tz, made)}."
     elif head["highest_is_now"]:
         full = (f"The battery does not fill in this plan: it is at its highest now, "
                 f"at {_pct(head['highest_pct'])}.")
