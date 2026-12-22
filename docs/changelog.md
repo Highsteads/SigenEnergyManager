@@ -7,6 +7,10 @@ nav_order: 9
 
 The newest version is at the top. A fuller, technical record of the recent versions is in the [developer changelog](plugin-changelog.md).
 
+## 5.154.3 - 22 December 2026
+
+After a power cut the plan ahead now knows when the hold on selling ends. For four hours after the grid comes back the Flux controller sells nothing and the planner keeps half the battery back. The plan went on keeping that half back for its whole 24 hours, so a cut of about a minute in the morning could take that evening's sale out of it, and where the four hours ran past 4pm it showed a sale that could not start yet. It now shows no sale until the four hours are up, and the sale from then on. The power-cut message is put right as well. It could say selling should restart within the minute when the sum was a dead heat, and it told a battery already over 85% to wait until it reached 85%. During a storm warning it said the clock or the sun would let selling start again, when only a fuller battery does. On Octopus Flux it now also says what the cut means for that evening's sale. Nothing about when the battery charges or sells has changed.
+
 ## 5.154.2 - 22 December 2026
 
 The plan ahead no longer stops short each morning. Octopus sends the next day's prices late in the morning, so from sunrise until then the plan ended at 2am, before the night's charge, and the page could not say how full the battery would be at the next sunrise. It now carries on with today's Flux prices until the new ones arrive, and says so. "Lasts until sunrise" no longer says No after a power cut or in a storm warning just because the battery comes down to the half that is being held back. It is judged against the battery's own reserve. Nothing about when the battery charges or sells has changed.

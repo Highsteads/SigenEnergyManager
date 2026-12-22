@@ -150,9 +150,10 @@
 #              Claude Opus 5.6 (5.154.0 - today's saving counts the battery, and the figure
 #              at sunrise comes from the plan ahead);
 #              Claude Opus 5.6 (5.154.1 - a log line is not written in and out);
-#              Claude Opus 5.6 (5.154.2 - the plan ahead runs on today's Flux prices until tomorrow's arrive)
+#              Claude Opus 5.6 (5.154.2 - the plan ahead runs on today's Flux prices until tomorrow's arrive);
+#              Claude Opus 5.6 (5.154.3 - the plan ahead ends a power cut's hold when it ends)
 # Date:        22-12-2026 UK
-# Version:     5.154.2
+# Version:     5.154.3
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of
@@ -649,6 +650,7 @@ VPP_CARRY_GRACE_S             = 30
 # Stamping the stand-down while it held the inverter cost the first five minutes
 # of every peak (live 17-Sep and 21-Sep-2026: export started ~16:05).
 FLUX_OWNER_PRE_PEAK_OVERFLOW = "solar overflow is running"
+FLUX_OWNER_POWER_CUT         = "a power-cut lockout is in force"
 # 5.146.1: a weather warning writes nothing to the inverter. It is a reason for Flux
 # to wait, not a writer Flux must give time to finish, so it owes no stand-down.
 FLUX_OWNER_WARNING_PREFIX    = "a storm warning ("
@@ -1529,7 +1531,33 @@ def _format_runtime(hours):
     return f"{h / 24:.1f} days"
 
 
-def _lockout_message(export_enabled, lockout_end_local, soc_floor_pct, outlook=None):
+def _flux_sale_after_cut(end, now, storm=False):
+    """Pure: one sentence on what a power cut's hold does to today's Flux sale, or ""
+    when that sale is over. Both are London times.
+
+    The supervisor stands aside until the hold ends whatever the battery holds
+    (_flux_other_owner) and for the stand-down after it, so what matters is where
+    that falls. It stands aside for a storm warning too (`storm`), and nobody knows
+    when that will be lifted.
+    """
+    end = end + timedelta(seconds=FLUX_PREEMPT_COOLDOWN_S)
+    opens, closes = (now.replace(hour=wall.hour, minute=wall.minute, second=0, microsecond=0)
+                     for wall in (_flux_strategy.FLUX_PEAK_START, _flux_strategy.FLUX_PEAK_END))
+    if now >= closes:
+        return ""
+    if end >= closes:
+        return (f"There will be no more Flux selling today, because its hours end at "
+                f"{_clock_words(closes)}.")
+    if storm:
+        return "This evening's Flux sale has to wait for the storm warning to end as well."
+    if end <= opens:
+        return "This evening's Flux sale is not affected."
+    return (f"This evening's Flux sale cannot start before {_clock_words(end)}, "
+            f"however full the battery is.")
+
+
+def _lockout_message(export_enabled, lockout_end_local, soc_floor_pct, outlook=None,
+                     flux_sale="", min_soc_pct=None, storm_release_pct=None):
     """Pure: one plain sentence on what the export lockout is doing after a restore.
 
     Must name BOTH ways the lockout ends, or an early resume on the solar rule
@@ -1544,6 +1572,16 @@ def _lockout_message(export_enabled, lockout_end_local, soc_floor_pct, outlook=N
     which of the two rules will apply to them. It is still a forecast, so it is
     phrased as what the plugin thinks now and re-checks every minute — never as a
     promise. Without an outlook it falls back to naming both rules and no more.
+
+    5.154.3: it did promise, though. On 22-12-2026 it said export "should restart
+    within the minute" on 0.6 kWh spare against 0.6 needed, and the next check said
+    no. Only spare solar can go sooner. `flux_sale` is the sentence on the Flux sale,
+    which waits for the whole window (_flux_sale_after_cut), or "". It also said
+    export "stands until the battery reaches 85%" of a battery at 92%, where nothing
+    is held off, and called enough solar too little when the battery was under
+    `min_soc_pct`, below which the solar rule never applies. With a storm warning in
+    force the day's sun ends nothing (_apply_storm_override), only the battery's
+    level does: `storm_release_pct`, or None with no warning.
     """
     if not export_enabled:
         return "Export is switched off in the plugin settings, so nothing is being held back."
@@ -1551,26 +1589,42 @@ def _lockout_message(export_enabled, lockout_end_local, soc_floor_pct, outlook=N
         return None
 
     head = f"Export is held off until {lockout_end_local} as a precaution."
+    sale = f" {flux_sale}" if flux_sale else ""
+    if storm_release_pct is not None:
+        level = max(soc_floor_pct, storm_release_pct)
+        return (f"Until {lockout_end_local}, and for as long as the storm warning lasts, spare "
+                f"solar is sold only while the battery is at {level:.0f}% or more.{sale}")
     if not outlook:
         return (f"{head} It restarts early if the battery reaches {soc_floor_pct:.0f}%, "
-                f"or if today's solar can refill that reserve on its own.")
+                f"or if today's solar can refill it to that on its own.{sale}")
 
     surplus = outlook.get("surplus_kwh")
     needed  = outlook.get("needed_kwh")
     figures = ""
+    enough  = False
     if surplus is not None and needed is not None:
         figures = f" ({surplus:.1f} kWh spare against the {needed:.1f} kWh needed)"
+        enough  = surplus >= needed
+        if needed <= 0:             # at the floor or over it (_export_locked_out)
+            return (f"With the battery at {soc_floor_pct:.0f}% or more, spare solar can still "
+                    f"be sold. If it drops below that, export is held off until "
+                    f"{lockout_end_local} as a precaution.{sale}")
 
     if outlook.get("releases"):
-        return (f"{head} But today's solar covers that reserve on its own{figures}, so "
-                f"export should restart within the minute. It re-checks every minute.")
+        return (f"{head} But today's solar should refill the battery to {soc_floor_pct:.0f}% "
+                f"on its own{figures}, so selling spare solar may restart sooner. It "
+                f"re-checks every minute.{sale}")
     if not outlook.get("is_daytime"):
-        return (f"{head} There is no solar left today to refill the reserve any sooner, "
-                f"so it stands until the battery reaches {soc_floor_pct:.0f}% or the "
-                f"window ends.")
-    return (f"{head} Today's solar does not cover that reserve yet{figures}, so it stands "
-            f"until the battery reaches {soc_floor_pct:.0f}%, the forecast improves, or "
-            f"the window ends. It re-checks every minute.")
+        return (f"{head} There is no solar left today to refill the battery any sooner, "
+                f"so that stands unless the battery reaches {soc_floor_pct:.0f}% "
+                f"first.{sale}")
+    if enough and min_soc_pct is not None:
+        return (f"{head} Today's solar should refill the battery to {soc_floor_pct:.0f}% on "
+                f"its own{figures}, but the plugin does not go by that until the battery "
+                f"reaches {min_soc_pct:.0f}%. It re-checks every minute.{sale}")
+    return (f"{head} Today's solar is not enough to refill the battery to "
+            f"{soc_floor_pct:.0f}% yet{figures}, so that stands unless the battery gets "
+            f"there first or the forecast improves. It re-checks every minute.{sale}")
 
 
 # VPP state machine values
@@ -4625,7 +4679,8 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
                     f"[PowerCut] Grid restored after outage - export locked for "
                     f"{POWER_CUT_LOCKOUT_HOURS:.0f} hours as precaution (export resumes "
                     f"early if SOC reaches {self._power_cut_lockout_soc_floor():.0f}%, or "
-                    f"if today's solar can refill that reserve on its own)",
+                    f"if today's solar can refill that reserve on its own"
+                    f"{'; the Flux sale waits for all of it' if self._flux_enabled() else ''})",
                     level="WARNING",
                 )
                 # Record what the solar rule thinks RIGHT NOW, with its figures.

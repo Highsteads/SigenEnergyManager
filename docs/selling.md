@@ -47,8 +47,8 @@ On Octopus Flux, the price paid for exports between 4pm and 7pm is the highest o
 
 ## When the plugin does not sell
 
-- **During a storm warning**, until the battery reaches 85% — see [Power cuts and storms](power-cuts-and-storms.md).
-- **After a power cut**, for up to four hours while the battery refills — see the same page.
+- **During a storm warning**, until the battery reaches 85%. On Octopus Flux there is no 4pm to 7pm sale while the warning stands — see [Power cuts and storms](power-cuts-and-storms.md).
+- **After a power cut**, for up to four hours while the battery refills. On Octopus Flux the 4pm to 7pm sale waits for all four — see the same page.
 - **When the battery is needed for tomorrow.** The plugin never sells energy the house will need before the sun or the cheap hours come back.
 
 ## Trying out a different target

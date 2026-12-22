@@ -48,6 +48,16 @@ class ResilienceMixin:
         return _as_float(self.pluginPrefs.get("stormExportReleasePct"),
                          STORM_EXPORT_RELEASE_PCT)
 
+    def _storm_release_now_pct(self):
+        """The level from which export runs under the storm warning in force, or None
+        with no warning. For what is shown: _apply_storm_override decides by the same
+        sum, and a test holds the two together (5.154.3)."""
+        level = self.store.get("storm_level")
+        if level not in ("yellow", "amber", "red"):
+            return None
+        return max(self._storm_export_release_pct(),
+                   STORM_SOC_YELLOW if level == "yellow" else STORM_SOC_AMBER)
+
     def _power_cut_window_active(self):
         """True while inside the POWER_CUT_LOCKOUT_HOURS window after a restore.
 
@@ -240,24 +250,33 @@ class ResilienceMixin:
         Returns '' when neither is set (email is then skipped)."""
         return (POWERCUT_EMAIL or self.pluginPrefs.get("powerCutEmailRecipient", "") or "").strip()
 
-    def _power_cut_lockout_end_local(self):
-        """Local clock time the export lockout expires, or "" if none is armed.
+    def _power_cut_lockout_end(self):
+        """When the export lockout expires (UTC), or None if none is armed.
 
         Read from the SAME pluginPrefs["powerRestoredTime"] the lockout window
-        itself uses, so the time quoted in the alert cannot drift from the time
-        export actually resumes. The caller arms the lockout (and writes that
-        pref) before sending the restore alert, so it is already there.
+        itself uses, so the time quoted in the alert and in the plan ahead cannot
+        drift from the time export actually resumes.
         """
         prt_str = self.pluginPrefs.get("powerRestoredTime", "")
         if not prt_str:
-            return ""
+            return None
         try:
             restored = datetime.fromisoformat(prt_str)
             if restored.tzinfo is None:
                 restored = restored.replace(tzinfo=timezone.utc)
-            return _local_time(restored + timedelta(hours=POWER_CUT_LOCKOUT_HOURS))
-        except (ValueError, TypeError, AttributeError):
-            return ""
+            return restored.astimezone(timezone.utc) + timedelta(hours=POWER_CUT_LOCKOUT_HOURS)
+        except (ValueError, TypeError, AttributeError, OverflowError):
+            return None
+
+    def _power_cut_lockout_end_local(self):
+        """The time the export lockout expires, as a person says it ("3:33pm"), or ""
+        if none is armed.
+
+        The caller arms the lockout (and writes the pref) before sending the
+        restore alert, so it is already there.
+        """
+        end = self._power_cut_lockout_end()
+        return _clock_words(_to_london(end)) if end is not None else ""
 
     def _power_cut_status_lines(self, kind):
         """Build the detail paragraphs for a power-cut alert. Returns a list.
@@ -301,11 +320,18 @@ class ResilienceMixin:
         # is currently pointing. Worked out here rather than left as a conditional
         # — the reader wants to know whether it applies to them today.
         if kind != "lost":
+            end     = self._power_cut_lockout_end()
             lockout = _lockout_message(
                 export_enabled    = bool(self.pluginPrefs.get("exportEnabled", False)),
                 lockout_end_local = self._power_cut_lockout_end_local(),
                 soc_floor_pct     = self._power_cut_lockout_soc_floor(),
                 outlook           = self._solar_refill_outlook(soc),
+                flux_sale         = (_flux_sale_after_cut(
+                                         _to_london(end), _london_now(),
+                                         _storm_level_active(self.store.get("storm_level")))
+                                     if end and self._flux_enabled() else ""),
+                min_soc_pct       = self._power_cut_lockout_min_soc(),
+                storm_release_pct = self._storm_release_now_pct(),
             )
             if lockout:
                 lines.append(lockout)

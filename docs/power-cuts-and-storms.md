@@ -21,7 +21,9 @@ The **Grid Online** state on the **Sigenergy Inverter** device is 0 during a pow
 
 As a precaution, when the grid comes back the plugin holds off selling to the grid for up to four hours while the battery refills. It holds off only while the battery is below **Export lockout SOC floor**, 85% to start with. At or above that, selling carries on as normal, so a nearly full battery does not fill to the top and waste solar.
 
-It also lets selling start again early when the rest of the day's solar forecast will refill the battery to that floor on its own, with plenty to spare — on a bright summer morning, holding back banks nothing the sun was not going to deliver anyway. That early release never applies while the battery is below **Lockout solar-refill minimum SOC**, 50% to start with.
+It also lets selling start again early when the rest of the day's solar forecast will refill the battery to that floor on its own, with plenty to spare — on a bright summer morning, holding back banks nothing the sun was not going to deliver anyway. That early release never applies while the battery is below **Lockout solar-refill minimum SOC**, 50% to start with, or while a storm warning is in force.
+
+On Octopus Flux neither of those lets the 4pm to 7pm sale start early. It waits for the full four hours, however full the battery is. So if the power comes back before about midday that evening's sale is not affected, between then and about 3pm it starts late, and after that there is no more of it that evening. [The plan ahead](daily-plan.md#the-plan-ahead) shows when.
 
 While this runs, the **Battery Manager** shows **Power Cut Lockout Active** and the minutes left, Axle events and Saving Sessions do not sell, and there are triggers for when it starts and when it ends.
 
@@ -32,7 +34,7 @@ Every two hours the plugin checks the official weather warnings — the Met Offi
 While a yellow, amber or red warning is in force:
 
 - **The overnight reserve rises to 50%,** and the plugin tops the battery up to it in the usual way for your tariff.
-- **Selling is held off until the battery reaches** **Storm export release SOC**, 85% to start with, so the battery fills ahead of a possible power cut. Above that, selling carries on, so the battery does not fill to the top and waste solar.
+- **Selling is held off until the battery reaches** **Storm export release SOC**, 85% to start with, so the battery fills ahead of a possible power cut. Above that, selling carries on, so the battery does not fill to the top and waste solar. On Octopus Flux that means spare solar: there is no 4pm to 7pm sale while the warning stands, however full the battery is.
 - **The daytime charge aims at 100%,** so a battery filling from the sun goes all the way — but the plugin does not buy from the grid to get there.
 
 You get a Pushover message when a warning reaches your area, naming the level. Amber and red warnings go at high priority, so they reach you even in your quiet hours. Another message says when the warning has passed and everything is back to normal.

@@ -3,9 +3,9 @@
 # Filename:    forward_plan.py
 # Description: The plan ahead: what the battery is expected to do in each half hour
 #              from now, and why. Pure functions, no network and no Indigo.
-# Author:      CliveS & Claude Fable 5.2 (1.0); Claude Opus 5.6 (1.1)
-# Date:        22-12-2026 12:30
-# Version:     1.1
+# Author:      CliveS & Claude Fable 5.2 (1.0); Claude Opus 5.6 (1.1, 1.2)
+# Date:        22-12-2026 13:40
+# Version:     1.2
 #
 # ONE PLANNER. Every half hour of the plan is decided by flux_strategy.plan(), the
 # same function the supervisor acts on, given the same inputs with the clock moved
@@ -23,7 +23,9 @@
 # own, but the plan steps in half hours and the supervisor every minute, so a
 # sale that ends at ten past is shown ending on the half hour; the plan assumes
 # every decision reaches the inverter at once, with no stand-down and nothing
-# else holding it; the slots after the first read the forecast with the days
+# else holding it but a power cut's four hours (see Hold; a sale that has to wait
+# for those starts about five minutes after them, once the stand-down is over);
+# the slots after the first read the forecast with the days
 # after tomorrow added (see build()); and where Octopus has not sent the next
 # prices yet the plan goes on with today's, while the supervisor waits for the
 # real ones (see _prices_ahead()).
@@ -69,6 +71,9 @@ NOT_IN_PLAN = (
     "grid events and free hours that have not been announced yet",
     "tomorrow's prices where they differ from today's",
 )
+# Said as well when a power cut's hold covers a charge (Plan.left_out).
+MANAGERS_CHARGE = ("the everyday manager's own sum for a charge it buys while the Flux "
+                   "controller stands aside, which can come to less than is shown")
 
 _MODE_ACTION = {
     fs.MODE_CHARGE:       ACTION_CHARGE,
@@ -109,10 +114,22 @@ class Plan:
     # Where the published prices end, when the plan goes on past them on today's.
     # None when the prices reach the end of the plan.
     assumed_from: Optional[datetime] = None
+    # When the power-cut hold this plan was made with ends (Hold.until), or None.
+    no_sale_until: Optional[datetime] = None
+    # What this plan leaves out because of that hold, beside NOT_IN_PLAN.
+    left_out: tuple = ()
 
     @property
     def available(self):
         return bool(self.slots)
+
+
+@dataclass(frozen=True)
+class Hold:
+    """The supervisor standing aside for a while after a power cut."""
+    until:       datetime   # UTC, to the minute: Flux sells nothing before it
+    floor_pct:   float      # the planner's floor without the power cut's lift
+    release_pct: float      # below this level a grid event sends nothing out either
 
 
 # ============================================================
@@ -244,7 +261,7 @@ def _prices_ahead(bands, horizon):
     return replace(bands, covers_until=horizon + timedelta(days=1)), bands.covers_until
 
 
-def build(inputs, hours=DEFAULT_HOURS, later_pv=None):
+def build(inputs, hours=DEFAULT_HOURS, later_pv=None, hold=None):
     """The plan from `inputs.now` for up to `hours` hours. Never raises.
 
     `inputs` is the FluxInputs the supervisor would plan on right now. The first
@@ -260,15 +277,25 @@ def build(inputs, hours=DEFAULT_HOURS, later_pv=None):
 
     Past the last price Octopus has published, the slots after the first go on
     with today's prices: see _prices_ahead().
+
+    `hold` is the supervisor standing aside after a power cut. Until it ends the
+    manager runs the house and Flux sells nothing, whatever the planner says. The
+    night charge stays in the plan, because the manager buys one when the supervisor
+    cannot, though by its own sum, which leaves out what Flux buys to sell. A half
+    hour is split where the hold ends, as the sale can start there.
     """
+    until = hold.until if hold is not None else None
     try:
-        return _build(inputs, hours, later_pv)
+        return replace(_build(inputs, hours, later_pv, hold), no_sale_until=until)
     except Exception as exc:                                    # noqa: BLE001
         made = getattr(inputs, "now", None) or datetime.now(timezone.utc)
-        return Plan(made_at=made, stopped=f"the plan could not be worked out ({exc})")
+        return Plan(made_at=made, stopped=f"the plan could not be worked out ({exc})",
+                    no_sale_until=until)
 
 
-def _build(inputs, hours, later_pv=None):
+def _build(inputs, hours, later_pv=None, hold=None):
+    if hold is not None:
+        inputs = replace(inputs, site=replace(inputs.site, policy_floor_pct=hold.floor_pct))
     now = inputs.now.astimezone(timezone.utc)
     hours = max(1.0, min(float(hours), float(MAX_HOURS)))
     horizon = now + timedelta(hours=hours)
@@ -285,11 +312,15 @@ def _build(inputs, hours, later_pv=None):
     pv_later = later_pv if later_pv is not None else inputs.pv
     bands_later, published_to = _prices_ahead(inputs.bands, horizon)
     slots    = []
+    left_out = []
     stopped  = ""
     cursor   = now
     decision = first
     while cursor < horizon:
-        end = min(_next_edge(cursor), horizon)
+        end  = min(_next_edge(cursor), horizon)
+        held = hold is not None and cursor < hold.until
+        if held:
+            end = min(end, hold.until)
         if cursor > now:
             soc = max(0.0, min(100.0, energy / capacity * 100.0))
             span_h  = (end - cursor).total_seconds() / 3600.0
@@ -307,6 +338,14 @@ def _build(inputs, hours, later_pv=None):
             if decision.deferred:
                 stopped = _why(decision.reason).replace("the present moment", "that time")
                 break
+        if held and decision.mode not in (fs.MODE_CHARGE, fs.MODE_HOLD):
+            # The manager has the inverter: the battery runs the house, and spare sun
+            # charges it even in the peak, where the supervisor would send it out.
+            decision = replace(
+                decision, mode=fs.MODE_SOLAR, sale_tail=False,
+                reason=f"the Flux controller stands aside until "
+                       f"{spoken_time(hold.until, tz, now)} because of a power cut "
+                       f"earlier, so it sells nothing before then")
         # The supervisor keeps the time a sale stopped for being too small and
         # hands it back, and forgets it once a sale is running again
         # (plugin_flux._flux_supervisor_step). The planner itself checks the time
@@ -321,6 +360,16 @@ def _build(inputs, hours, later_pv=None):
         pv     = (pv_later if cursor > now else inputs.pv).kwh_between(cursor, end)
         event  = fs.commitment_energy_kwh(inputs.commitments, cursor, end, "export")
         free   = fs.commitment_energy_kwh(inputs.commitments, cursor, end, "import")
+        if held and event > 0 and energy < capacity * hold.release_pct / 100.0:
+            # The manager stands a grid event down as well, unless the day's sun has let
+            # selling go early (_solar_refill_releases_lockout), which is not known here.
+            event = 0.0
+            if not any("grid event" in item for item in left_out):
+                left_out.append(f"the grid event from {spoken_time(cursor, tz, now)}, which "
+                                f"may send nothing out so soon after a power cut while the "
+                                f"battery is under {hold.release_pct:.0f}%")
+        if held and decision.mode == fs.MODE_CHARGE and MANAGERS_CHARGE not in left_out:
+            left_out.append(MANAGERS_CHARGE)
         before = energy
         energy, imported, exported, for_event = _slot_energy(
             site, decision, energy, span_h, house, pv, event, free)
@@ -338,7 +387,7 @@ def _build(inputs, hours, later_pv=None):
     return Plan(made_at=now, slots=slots, stopped=stopped,
                 reserve_pct=fs.reserve_floor_pct(site),
                 own_reserve_pct=float(site.reserve_pct),
-                assumed_from=published_to if ran_on else None)
+                assumed_from=published_to if ran_on else None, left_out=tuple(left_out))
 
 
 def _why(reason):
@@ -672,8 +721,10 @@ def sentences(plan, tz):
     if plan.stopped:
         lines.append(f"The plan stops at {spoken_time(head['to'], tz, made)} because "
                      f"{plan.stopped}.")
-    lines.append("This plan leaves out three things.")
-    lines.extend(f"It leaves out {item}." for item in NOT_IN_PLAN)
+    left_out = NOT_IN_PLAN + tuple(plan.left_out)
+    count    = {3: "three", 4: "four", 5: "five"}.get(len(left_out), len(left_out))
+    lines.append(f"This plan leaves out {count} things.")
+    lines.extend(f"It leaves out {item}." for item in left_out)
     return lines
 
 
@@ -739,11 +790,13 @@ def to_dict(plan, tz):
         "stopped":     plan.stopped,
         # Where the published prices end, when the plan goes on past them on today's.
         "pricesAssumedFrom": _iso(plan.assumed_from) if plan.assumed_from else None,
+        # After a power cut: when Flux may sell again. The plan has this in it.
+        "noSaleUntil": _iso(plan.no_sale_until) if plan.no_sale_until else None,
         "reservePct":  plan.reserve_pct,
         # The battery's own reserve, where a power cut or a storm has lifted the plan's.
         "ownReservePct": plan.own_reserve_pct,
         "slotMinutes": SLOT_MINUTES,
-        "notInPlan":   list(NOT_IN_PLAN),
+        "notInPlan":   list(NOT_IN_PLAN) + list(plan.left_out),
         "sentences":   sentences(plan, tz),
         "headline":    headline(plan, tz),
         "summary":     None,

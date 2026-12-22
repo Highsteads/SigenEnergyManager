@@ -52,13 +52,13 @@
     <Event id="powerCutLockoutStarted">
         <Name>Power Cut Lockout Started</Name>
         <TriggerLabel>4-hour export lockout active after grid restoration</TriggerLabel>
-        <Description>Fires when the grid is restored after a power cut. Export is suppressed for up to 4 hours while the battery SOC is below the configured floor (default 85%) — export resumes early once the floor is reached.</Description>
+        <Description>Fires when the grid is restored after a power cut. Spare solar is not sold for up to 4 hours while the battery is below the configured floor (default 85%). On Octopus Flux the 4pm to 7pm sale waits for the full 4 hours.</Description>
     </Event>
 
     <Event id="powerCutLockoutCleared">
         <Name>Power Cut Lockout Cleared</Name>
         <TriggerLabel>Power cut export lockout has expired</TriggerLabel>
-        <Description>Fires when the post-power-cut export lockout ends — the 4-hour window expired or SOC reached the configured floor — and normal export operation resumes.</Description>
+        <Description>Fires when the 4 hours after a power cut are up. It does not fire when selling starts again early because the battery has reached the configured floor.</Description>
     </Event>
 
     <Event id="alarmRaised">

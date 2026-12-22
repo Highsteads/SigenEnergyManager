@@ -349,10 +349,10 @@ class _ReachedTheEnergyCounters(Exception):
 
 class TestTheRestoreAlertIsGivenTheLengthOfTheCut(unittest.TestCase):
 
-    def _poll(self, grid_status, started_ago_s=None, export_enabled=False):
+    def _poll(self, grid_status, started_ago_s=None, export_enabled=False, **prefs):
         p = plugin.Plugin.__new__(plugin.Plugin)
         p.logger      = MagicMock()
-        p.pluginPrefs = {"exportEnabled": export_enabled}
+        p.pluginPrefs = {"exportEnabled": export_enabled, **prefs}
         p.store = {"modbus_consecutive_failures": 0, "power_cut_events": [],
                    "power_cut_started_at": None, "grid_status_prev": "On-grid"}
         if started_ago_s is not None:
@@ -364,9 +364,18 @@ class TestTheRestoreAlertIsGivenTheLengthOfTheCut(unittest.TestCase):
         p._solar_refill_outlook        = MagicMock(return_value=None)
         p._power_cut_lockout_soc_floor = lambda: 50.0
         p._observe_energy_counters     = MagicMock(side_effect=_ReachedTheEnergyCounters)
-        with patch.object(plugin, "log"), self.assertRaises(_ReachedTheEnergyCounters):
+        with patch.object(plugin, "log") as log, self.assertRaises(_ReachedTheEnergyCounters):
             p._apply_modbus_result({"gridStatus": grid_status, "batterySoc": 60.0})
+        p.logged = [call.args[0] for call in log.call_args_list]
         return p
+
+    def test_the_log_says_on_flux_that_the_sale_waits_for_all_four_hours(self):
+        """5.154.3: the line named only the two early releases, and neither lets the sale go."""
+        for prefs, told in (({"fluxEnabled": True, "fluxCommissioned": True}, True), ({}, False)):
+            p = self._poll("On-grid", started_ago_s=67, export_enabled=True, **prefs)
+            line, = [said for said in p.logged if "Grid restored" in said]
+            self.assertTrue(line.endswith("on its own; the Flux sale waits for all of it)" if told
+                                          else "refill that reserve on its own)"), line)
 
     def test_the_length_is_passed_as_a_number_of_seconds(self):
         for export_enabled in (False, True):

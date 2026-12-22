@@ -1570,6 +1570,20 @@ class TestStormExportRelease(unittest.TestCase):
         p._apply_storm_override(s2, 55.0)         # 55 >= 50 -> allowed
         self.assertTrue(s2.export_enabled)
 
+    def test_the_power_cut_message_names_the_level_export_really_waits_for(self):
+        """5.154.3: _storm_release_now_pct is worked out again for the message, so it is
+        held here to the level at which _apply_storm_override lets export go."""
+        for level in ("yellow", "amber", "red"):
+            for pref in ("", "85", "92", "40", "rubbish"):
+                p = self._mk(level, prefs={"stormExportReleasePct": pref})
+                said = p._storm_release_now_pct()
+                for soc, sold in ((said - 0.1, False), (said, True)):
+                    snap = self._snap()
+                    p._apply_storm_override(snap, soc)
+                    self.assertEqual(snap.export_enabled, sold, (level, pref, soc))
+        for level in ("none", "clear", "", None):
+            self.assertIsNone(self._mk(level)._storm_release_now_pct())
+
     def test_bad_soc_fails_safe_to_suppressed(self):
         p = self._mk("red")
         s = self._snap()
@@ -2141,15 +2155,70 @@ class TestLockoutMessage(unittest.TestCase):
     def test_outlook_yes_says_export_restarts(self):
         msg = plugin._lockout_message(True, "12:40", 85.0, {
             "releases": True, "surplus_kwh": 10.6, "needed_kwh": 4.6, "is_daytime": True})
-        self.assertIn("covers that reserve on its own", msg)
+        self.assertIn("should refill the battery to 85% on its own", msg)
         self.assertIn("10.6 kWh spare", msg)
         self.assertIn("4.6 kWh needed", msg)
-        self.assertIn("restart within the minute", msg)
+        self.assertIn("selling spare solar may restart sooner", msg)
+        self.assertNotIn("within the minute", msg)      # the next check may say no
+
+    def test_every_answer_ends_with_what_it_means_for_the_flux_sale(self):
+        seen = set()
+        for outlook in (None, {"releases": True, "is_daytime": True},
+                        {"releases": False, "is_daytime": True},
+                        {"releases": False, "is_daytime": False},
+                        {"releases": False, "is_daytime": True, "surplus_kwh": 9.0, "needed_kwh": 9.0},
+                        {"releases": False, "is_daytime": False, "surplus_kwh": 0.0, "needed_kwh": 0.0}):
+            without = plugin._lockout_message(True, "3:33pm", 85.0, outlook, min_soc_pct=50.0)
+            self.assertTrue(without.endswith("."), without)
+            self.assertEqual(plugin._lockout_message(True, "3:33pm", 85.0, outlook, "The sale.", 50.0),
+                             without + " The sale.")
+            seen.add(without)
+        self.assertEqual(len(seen), 6)      # all six answers
+        self.assertNotIn("The sale", plugin._lockout_message(False, "3:33pm", 85.0, flux_sale="The sale."))
+
+    def test_what_a_cut_does_to_the_evening_sale_depends_on_when_the_grid_came_back(self):
+        """5.154.3: the Flux controller stands aside for all four hours, at any level. A cut
+        after 3pm leaves no sale to wait for, so 'waits until 9:02pm' would be wrong."""
+        fine, none = ("This evening's Flux sale is not affected.",
+                      "There will be no more Flux selling today, because its hours end at 7pm.")
+        late = "This evening's Flux sale cannot start before {}, however full the battery is.".format
+        for day in ((2026, 12, 22), (2026, 7, 26), (2026, 10, 25), (2027, 3, 28)):
+            for (h, m), said in (((0, 0), fine), ((11, 33), fine), ((11, 55), fine), ((11, 56), late("4:01pm")),
+                                 ((13, 12), late("5:17pm")), ((14, 54), late("6:59pm")), ((14, 55), none),
+                                 ((16, 30), none), ((18, 59), none), ((19, 0), ""), ((23, 30), "")):
+                now = datetime(*day, h, m, tzinfo=plugin._london_tz())
+                end = plugin._to_london(now.astimezone(timezone.utc) + timedelta(hours=4))
+                self.assertEqual(plugin._flux_sale_after_cut(end, now), said, (day, h, m))
+                stormy = plugin._flux_sale_after_cut(end, now, storm=True)
+                self.assertEqual(stormy, said if said in (none, "") else
+                                 "This evening's Flux sale has to wait for the storm warning to end as well.")
+
+    def test_the_sale_is_timed_from_when_the_supervisor_can_really_take_over(self):
+        """It waits FLUX_PREEMPT_COOLDOWN_S more after another owner, so a hold that ends at
+        6:57pm leaves no sale, and one that ends at 3:58pm makes it a little late."""
+        now = datetime(2026, 12, 22, 12, 0, tzinfo=plugin._london_tz())
+        said = lambda h, m: plugin._flux_sale_after_cut(now.replace(hour=h, minute=m), now)  # noqa: E731
+        with patch.object(plugin, "FLUX_PREEMPT_COOLDOWN_S", 600):
+            self.assertIn("before 4:08pm,", said(15, 58))
+            self.assertIn("no more Flux selling today", said(18, 50))
+        self.assertIn("before 4:03pm,", said(15, 58))
+        self.assertIn("before 6:55pm,", said(18, 50))
+
+    def test_in_a_storm_neither_the_clock_nor_the_sun_is_said_to_end_it(self):
+        """5.154.3: _apply_storm_override holds export back whatever the sun promises."""
+        for outlook in (None, {"releases": True, "surplus_kwh": 9.0, "needed_kwh": 4.0, "is_daytime": True},
+                        {"releases": False, "surplus_kwh": 0.0, "needed_kwh": 0.0, "is_daytime": False}):
+            for storm, level in ((85.0, 85), (92.0, 92), (60.0, 85)):
+                self.assertEqual(
+                    plugin._lockout_message(True, "1:33pm", 85.0, outlook, "The sale.", 50.0, storm),
+                    f"Until 1:33pm, and for as long as the storm warning lasts, spare solar is sold "
+                    f"only while the battery is at {level}% or more. The sale.")
+        self.assertIn("switched off", plugin._lockout_message(False, "1:33pm", 85.0, storm_release_pct=85.0))
 
     def test_outlook_no_in_daylight_says_not_yet_with_figures(self):
         msg = plugin._lockout_message(True, "12:40", 85.0, {
             "releases": False, "surplus_kwh": 3.1, "needed_kwh": 5.9, "is_daytime": True})
-        self.assertIn("does not cover that reserve yet", msg)
+        self.assertIn("is not enough to refill the battery to 85% yet", msg)
         self.assertIn("3.1 kWh spare", msg)
         self.assertIn("5.9 kWh needed", msg)
         self.assertIn("forecast improves", msg)
@@ -2166,14 +2235,30 @@ class TestLockoutMessage(unittest.TestCase):
         # Unknown must not be dressed up as either answer.
         msg = plugin._lockout_message(True, "12:40", 85.0, None)
         self.assertIn("or if today's solar can refill", msg)
-        self.assertNotIn("does not cover", msg)
-        self.assertNotIn("covers that reserve on its own", msg)
+        self.assertNotIn("not enough", msg)
+        self.assertNotIn("should refill", msg)
 
     def test_missing_figures_still_gives_the_verdict(self):
         msg = plugin._lockout_message(True, "12:40", 85.0,
                                       {"releases": True, "is_daytime": True})
-        self.assertIn("covers that reserve on its own", msg)
+        self.assertIn("should refill the battery to 85% on its own", msg)
         self.assertNotIn("kWh spare", msg)      # no invented numbers
+
+    def test_a_nearly_full_battery_is_not_told_to_wait_until_it_is_nearly_full(self):
+        for day in (True, False):
+            msg = plugin._lockout_message(True, "9:02pm", 85.0, {
+                "releases": day, "surplus_kwh": 0.0, "needed_kwh": 0.0, "is_daytime": day}, min_soc_pct=50.0)
+            self.assertEqual(msg, "With the battery at 85% or more, spare solar can still be sold. If it "
+                                  "drops below that, export is held off until 9:02pm as a precaution.")
+
+    def test_a_low_battery_on_a_sunny_day_is_given_the_real_reason(self):
+        level = {"releases": False, "surplus_kwh": 19.7, "needed_kwh": 19.7, "is_daytime": True}
+        self.assertNotIn("not enough", plugin._lockout_message(True, "12:40pm", 85.0, level, min_soc_pct=50.0))
+        out = {"releases": False, "surplus_kwh": 35.0, "needed_kwh": 19.7, "is_daytime": True}
+        msg = plugin._lockout_message(True, "12:40pm", 85.0, out, min_soc_pct=50.0)
+        self.assertIn("should refill the battery to 85% on its own (35.0 kWh spare against the 19.7 kWh "
+                      "needed), but the plugin does not go by that until the battery reaches 50%.", msg)
+        self.assertNotIn("not enough", msg)
 
 
 class TestPowerCutStatusLines(unittest.TestCase):
@@ -2185,9 +2270,25 @@ class TestPowerCutStatusLines(unittest.TestCase):
             self.pluginPrefs = prefs
             self.latest_inverter_data = data
             self._outlook = outlook
+            self.store = {}
+
+        def _flux_enabled(self):
+            return plugin.Plugin._flux_enabled(self)
+
+        def _storm_export_release_pct(self):
+            return plugin.Plugin._storm_export_release_pct(self)
+
+        def _storm_release_now_pct(self):
+            return plugin.Plugin._storm_release_now_pct(self)
+
+        def _power_cut_lockout_min_soc(self):
+            return plugin.Plugin._power_cut_lockout_min_soc(self)
 
         def _power_cut_lockout_soc_floor(self):
             return plugin.Plugin._power_cut_lockout_soc_floor(self)
+
+        def _power_cut_lockout_end(self):
+            return plugin.Plugin._power_cut_lockout_end(self)
 
         def _power_cut_lockout_end_local(self):
             return plugin.Plugin._power_cut_lockout_end_local(self)
@@ -2197,11 +2298,12 @@ class TestPowerCutStatusLines(unittest.TestCase):
             # Its own arithmetic is covered by TestSolarRefillOutlook.
             return self._outlook
 
-    def _lines(self, kind, prefs=None, data=None, outlook=None):
+    def _lines(self, kind, prefs=None, data=None, outlook=None, storm="none"):
         prefs = dict(prefs or {})
         prefs.setdefault("batteryCapacityKwh", "35.04")
         prefs.setdefault("batteryHealthCutoff", "1")
         stub = self._Stub(prefs, data if data is not None else {}, outlook)
+        stub.store["storm_level"] = storm
         return plugin.Plugin._power_cut_status_lines(stub, kind)
 
     def test_lost_reports_battery_load_and_runtime(self):
@@ -2259,6 +2361,13 @@ class TestPowerCutStatusLines(unittest.TestCase):
         )
         self.assertEqual(len(lines), 1)          # battery line only, no bad time quoted
 
+    def test_the_message_gives_the_minimum_from_the_settings(self):
+        line = self._lines("restored", data={"batterySoc": 40.0}, prefs={
+            "exportEnabled": True, "powerRestoredTime": "2026-12-22T09:33:00+00:00",
+            "powerCutLockoutMinSocPct": "45"}, outlook={
+            "releases": False, "surplus_kwh": 35.0, "needed_kwh": 19.7, "is_daytime": True})[-1]
+        self.assertIn("until the battery reaches 45%", line)
+
     def test_lockout_end_is_four_hours_after_the_restore(self):
         restored = datetime(2026, 7, 26, 7, 40, 52, tzinfo=timezone.utc)
         stub = self._Stub({"powerRestoredTime": restored.isoformat()}, {})
@@ -2266,7 +2375,31 @@ class TestPowerCutStatusLines(unittest.TestCase):
         # resolves Europe/London through stdlib zoneinfo, so there is no longer a
         # pytz-less host to tolerate — and "12:40 or 11:40" would have passed on
         # the silent-UTC bug this release removes.
-        self.assertEqual(plugin.Plugin._power_cut_lockout_end_local(stub), "12:40")
+        self.assertEqual(plugin.Plugin._power_cut_lockout_end_local(stub), "12:40pm")
+
+    def test_the_flux_sale_is_spoken_of_only_on_flux_and_while_one_could_run_today(self):
+        flux = {"fluxEnabled": True, "fluxCommissioned": True}
+        for storm, told in (("yellow", True), ("red", True), ("none", False), ("clear", False)):
+            with patch.object(plugin, "_london_now", return_value=datetime(
+                    2026, 12, 22, 9, 33, tzinfo=plugin._london_tz())):
+                line = self._lines("restored", data={}, storm=storm, prefs={
+                    "exportEnabled": True, "powerRestoredTime": "2026-12-22T09:33:00+00:00", **flux})[-1]
+            self.assertEqual("storm warning to end as well" in line, told, line)
+            self.assertEqual("for as long as the storm warning lasts" in line, told, line)
+        for prefs, hour, said in ((flux, 9, "This evening's Flux sale is not affected."),
+                                  (flux, 13, "Flux sale cannot start before 5:38pm, however full the battery is."),
+                                  (flux, 18, "no more Flux selling today, because its hours end at 7pm."),
+                                  (flux, 19, None), (flux, 23, None),
+                                  ({}, 9, None), ({"fluxEnabled": True}, 9, None)):
+            for month in (12, 7):               # the restore time is kept in UTC
+                now = datetime(2026, month, 22, hour, 33, tzinfo=plugin._london_tz())
+                with patch.object(plugin, "_london_now", return_value=now):
+                    lines = self._lines("restored", data={}, prefs={"exportEnabled": True,
+                        "powerRestoredTime": now.astimezone(timezone.utc).isoformat(), **prefs})
+                if said:
+                    self.assertTrue(lines[-1].endswith(said), lines[-1])
+                else:
+                    self.assertNotIn("Flux", lines[-1], (prefs, hour, month))
 
 
 class TestSolarRefillOutlook(unittest.TestCase):

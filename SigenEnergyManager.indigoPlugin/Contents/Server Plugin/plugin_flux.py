@@ -156,8 +156,11 @@ class FluxMixin:
             ids.add(str(window.get("id") or "session"))
         return ids
 
-    def _flux_planner_floor_pct(self):
+    def _flux_planner_floor_pct(self, power_cut=True):
         """The floor the PLANNER may rely on. Adds storm and power-cut policy.
+
+        `power_cut` False leaves the power cut out, for the plan ahead, which knows
+        when that ends (_forward_plan_hold). Every decision takes it in.
 
         Storm belongs here and not in the hardware floor: holding more back than
         needed is always safe in a plan, and a storm stands Flux down anyway.
@@ -171,7 +174,7 @@ class FluxMixin:
             floor = max(floor, STORM_SOC_AMBER)
         elif storm_level == "yellow":
             floor = max(floor, STORM_SOC_YELLOW)
-        if self._power_cut_window_active():
+        if power_cut and self._power_cut_window_active():
             floor = max(floor, POWER_CUT_LOCKOUT_MIN_SOC_PCT)
         return round(min(100.0, max(0.0, floor)), 1)
 
@@ -412,7 +415,7 @@ class FluxMixin:
         if self.store.get("flood_prev_target_soc"):
             return "flood prevention is holding a discharge floor"
         if self._power_cut_window_active():
-            return "a power-cut lockout is in force"
+            return FLUX_OWNER_POWER_CUT
         if _storm_level_active(self.store.get("storm_level")) and not _flux_cheap_window_open():
             # 5.133.0: inside the cheap window a warning is the reason to charge, so Flux
             # keeps the inverter there. Outside it a storm still hands the inverter back.
@@ -1755,8 +1758,11 @@ class FluxMixin:
             return
         tz = _london_tz()
         with self._state_lock:
-            owner = self.store.get("flux_owner_reason") or ""
+            hold = None
             try:
+                # The hold goes first: one that ends between the two is then simply over,
+                # and the floor it had lifted is not kept for the whole plan.
+                hold = self._forward_plan_hold()
                 inputs, why = self._forward_plan_inputs(), "the inverter has not been read yet"
             except Exception as exc:                    # noqa: BLE001
                 # A passing fault like any other: the last good plan is held, says
@@ -1771,11 +1777,17 @@ class FluxMixin:
                 inputs, why = None, "the planner's inputs could not be put together"
             else:
                 self._forward_plan_inputs_fault = False
+            now   = inputs.now if inputs is not None else datetime.now(timezone.utc)
+            owner = self._forward_plan_owner(hold, tz, now)
+            # For an older plan kept on show that was made without this hold in it.
+            bare  = self._forward_plan_owner(None, tz, now)
             if inputs is None:
-                plan = _forward_plan.Plan(made_at=datetime.now(timezone.utc), stopped=why)
+                plan = _forward_plan.Plan(made_at=now, stopped=why,
+                                          no_sale_until=hold.until if hold else None)
             else:
                 plan = _forward_plan.build(inputs, FORWARD_PLAN_HOURS,
-                                           later_pv=self._forward_plan_later_pv())
+                                           later_pv=self._forward_plan_later_pv(),
+                                           hold=hold)
         payload = _forward_plan.to_dict(plan, tz)
         payload["heldBecause"] = ""
         words = (payload.get("headline") or "", list(payload.get("sentences") or []))
@@ -1796,8 +1808,9 @@ class FluxMixin:
                     # well as in standingAside, so it cannot disagree with itself.
                     held = dict(held)
                     held["heldBecause"] = plan.stopped
+                    same = held.get("noSaleUntil") == payload.get("noSaleUntil")
                     self._forward_plan_aside(held, getattr(self, "_forward_plan_words", None),
-                                             owner)
+                                             owner if same else bare)
                     self._forward_plan_payload = held
                     self._forward_plan_write(held)
                     self._publish_plan_states(held)
@@ -1809,10 +1822,45 @@ class FluxMixin:
             self._forward_plan_write(payload)
             self._publish_plan_states(payload)
 
+    def _forward_plan_hold(self):
+        """The supervisor standing aside after a power cut, for the plan, or None.
+
+        It stands aside for the whole four hours (_flux_other_owner), so the plan sells
+        nothing before they are up. The planner's floor is lifted for the same time. That
+        changes no decision, as the supervisor makes none until then, but a plan of 24
+        hours kept it all night and lost the evening's sale (22-12-2026).
+        """
+        # The end first: it only reads, where _power_cut_window_active clears a bad value.
+        end = self._power_cut_lockout_end()
+        if end is None or not self._power_cut_window_active():
+            return None
+        return _forward_plan.Hold(until=end.replace(second=0, microsecond=0),
+                                  floor_pct=self._flux_planner_floor_pct(power_cut=False),
+                                  release_pct=self._power_cut_lockout_soc_floor())
+
+    def _forward_plan_owner(self, hold, tz, now):
+        """Who has the inverter now, in the plan's words, with the time a power cut's
+        hold ends. A storm warning keeps the supervisor off after that for as long as
+        it stands, and nothing here knows when it ends, so then no time is given."""
+        owner = self.store.get("flux_owner_reason") or ""
+        if hold is None or owner != FLUX_OWNER_POWER_CUT:
+            return owner
+        level = self.store.get("storm_level")
+        if _storm_level_active(level):
+            return f"{owner}, and a storm warning ({level}) stands as well"
+        return f"{owner} until {_forward_plan.spoken_time(hold.until, tz, now)}"
+
     @staticmethod
     def _forward_plan_aside_words(owner):
         """(what goes before the headline, the sentence that goes second) while
         `owner` has the inverter."""
+        known = f"{FLUX_OWNER_POWER_CUT} until "
+        if owner.startswith(known):
+            # The plan has this hold in it, so it is what happens from now on, not
+            # what happens once the hold ends. Short, for the 255 of planSummary.
+            return (f"No Flux sale until {owner[len(known):]}, because of a power cut. ",
+                    f"Right now the Flux controller is standing aside: {owner}. "
+                    f"The plan allows for that.")
         return (f"Standing aside for now: {owner}. Then: ",
                 f"Right now the Flux controller is standing aside: {owner}. "
                 f"The plan is what it does once that ends.")

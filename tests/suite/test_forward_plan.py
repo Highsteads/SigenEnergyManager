@@ -308,6 +308,194 @@ class TestThePlanRunsOnTodaysPrices(unittest.TestCase):
         self.assertIsNone(fp.at_sunrise(dict(data, slots=[]), now, end))
 
 
+class TestAfterAPowerCut(unittest.TestCase):
+    """5.154.3. For four hours after the grid comes back the supervisor stands aside and the
+    planner's floor is lifted to 50%. The plan kept that floor for its whole 24 hours, so on
+    22-12-2026 a 67-second cut at 11:32am took the evening's sale out of it."""
+
+    def _at(self, hour, minute=0, day=0):
+        return (datetime(*DAY, hour, minute, tzinfo=LONDON) + timedelta(days=day)).astimezone(timezone.utc)
+
+    def _plan(self, hhmm, soc, until=None, lifted=50.0, floor=0.0, sun=20.0, **over):
+        """A plan made during the hold. `until` None is the plan as it was: no word of a hold."""
+        inputs = _inputs(hhmm, soc, site=FS._site(reserve_pct=15.0, policy_floor_pct=lifted), **over)
+        return fp.build(inputs, 24, later_pv=FS._pv(datetime(*DAY).date(), sun, days=5),
+                        hold=until and fp.Hold(until=until, floor_pct=floor, release_pct=85.0))
+
+    @staticmethod
+    def _sold(plan):
+        return sum(s.export_kwh for s in plan.slots if s.action == fp.ACTION_SELL)
+
+    def test_a_hold_that_ends_before_the_peak_leaves_the_evening_as_it_was(self):
+        cut  = self._plan((12, 33), 83.5, until=self._at(15, 33))
+        none = self._plan((12, 33), 83.5, lifted=0.0)
+        self.assertGreater(self._sold(none), 5.0)
+        self.assertAlmostEqual(self._sold(cut), self._sold(none), delta=0.05)
+        level = {s.end: s.soc_end_pct for s in none.slots}
+        for slot in cut.slots:
+            if slot.end in level:                       # all but the split at 3:33pm
+                self.assertAlmostEqual(slot.soc_end_pct, level[slot.end], delta=0.11)
+        self.assertEqual(len(cut.slots), len(none.slots) + 1)
+        self.assertEqual((cut.reserve_pct, cut.own_reserve_pct), (15.0, 15.0))
+        # the fault: with no word of when it ends, the lifted floor took the sale away
+        self.assertLess(self._sold(self._plan((12, 33), 83.5)), self._sold(none) - 4.0)
+
+    def test_nothing_is_sold_until_the_minute_the_hold_ends(self):
+        until = self._at(17, 10)
+        plan  = self._plan((13, 10), 90.0, until=until)
+        peak  = [s for s in plan.slots if self._at(16) <= s.start < self._at(19)]
+        self.assertIn(until, {s.start for s in peak})
+        for slot in peak:
+            held = slot.start < until
+            self.assertEqual(slot.action, fp.ACTION_SELF if held else fp.ACTION_SELL, slot.start)
+            self.assertEqual("until 5:10pm" in slot.reason and "power cut" in slot.reason, held, slot.reason)
+            if held:
+                # a full battery lets spare sun out to the grid, which is not a sale
+                spare = max(0.0, slot.pv_kwh - slot.house_kwh)
+                self.assertLessEqual(slot.export_kwh, spare + 0.001)
+                self.assertEqual(slot.import_kwh, 0.0)
+        steps = [(r["action"], r["start"], r["end"]) for r in fp.runs(plan)]
+        self.assertEqual(steps[:2], [(fp.ACTION_SELF, plan.made_at, until),
+                                     (fp.ACTION_SELL, until, self._at(19))])
+        self.assertIn("until 5:10pm because of a power cut", fp.runs(plan)[0]["reason"])
+        self.assertTrue(fp.headline(plan, LONDON).startswith(
+            "Running the house on its own until 5:10pm, then selling to the grid at the peak price."))
+
+    def test_made_in_the_peak_the_first_half_hour_sells_nothing_either(self):
+        plan = self._plan((16, 20), 90.0, until=self._at(18))
+        self.assertEqual((plan.slots[0].action, plan.slots[0].export_kwh), (fp.ACTION_SELF, 0.0))
+        self.assertIn("until 6pm", plan.slots[0].reason)
+        self.assertEqual({s.action for s in plan.slots if self._at(18) <= s.start < self._at(19)},
+                         {fp.ACTION_SELL})
+
+    def test_a_hold_over_the_whole_peak_sells_nothing_that_day(self):
+        plan = self._plan((15, 30), 95.0, until=self._at(19, 30))
+        self.assertFalse([s for s in plan.slots if s.action == fp.ACTION_SELL and s.start < self._at(20)])
+
+    def test_the_house_still_has_the_battery_below_the_lifted_floor(self):
+        plan = self._plan((14, 5), 52.0, until=self._at(18, 5), sun=0.0,
+                          pv=FS._pv(datetime(*DAY).date(), 0.0, days=5))
+        held = [s for s in plan.slots if s.start < self._at(18)]
+        self.assertLess(held[-1].soc_end_pct, 48.0)
+        self.assertEqual(sum(s.import_kwh for s in held), 0.0)
+
+    def test_spare_sun_in_the_hold_charges_the_battery_even_in_the_peak(self):
+        """The supervisor would send it to the grid; the manager puts it in the battery."""
+        plan = self._plan((15, 40), 60.0, until=self._at(19, 40), sun=60.0)
+        slot = next(s for s in plan.slots if s.start == self._at(16))
+        self.assertGreater(slot.pv_kwh, slot.house_kwh)
+        self.assertGreater(slot.soc_end_pct, slot.soc_start_pct)
+        self.assertEqual(slot.export_kwh, 0.0)
+
+    def test_the_night_charge_stays_in_the_plan(self):
+        """The manager buys it when the supervisor cannot (_flux_owns_cheap_window)."""
+        plan = self._plan((23, 10), 40.0, until=self._at(3, 5, day=1))
+        self.assertIn(fp.ACTION_CHARGE, {s.action for s in plan.slots
+                                         if self._at(2, day=1) <= s.start < self._at(3, day=1)})
+
+    def test_a_battery_held_at_the_cheap_rate_stays_held_in_the_plan(self):
+        """The manager holds it too, once it has bought what it wants."""
+        plan = self._plan((1, 10), 76.0, until=self._at(4, 50))
+        held = {s.start: s.action for s in plan.slots if self._at(2) <= s.start < self._at(4, 50)}
+        self.assertIn(fp.ACTION_HOLD, held.values(), held)
+        self.assertNotIn(fp.ACTION_SELF, held.values(), held)
+
+    def test_a_grid_event_in_the_hold_sends_nothing_out_below_the_release_level(self):
+        """battery_manager stands an event down while the lockout holds export off, which
+        is while the battery is under 85%."""
+        def sent(soc, until):
+            event = FS._axle(DAY, 17, 18, kw=4.0)
+            plan = self._plan((15, 40), soc, until=until, commitments=(event,), sun=0.0,
+                              pv=FS._pv(datetime(*DAY).date(), 0.0, days=5))
+            return round(sum(s.event_kwh for s in plan.slots), 1)
+        self.assertEqual(sent(70.0, self._at(19, 30)), 0.0)
+        self.assertEqual(sent(98.0, self._at(19, 30)), 4.0)      # over 85% it may go
+        self.assertEqual(sent(70.0, self._at(16, 50)), 4.0)      # the hold is over by then
+        self.assertEqual(sent(70.0, None), 4.0)
+
+    def test_the_plan_says_what_it_leaves_out_because_of_the_hold(self):
+        event = FS._axle(DAY, 17, 18, kw=4.0)
+        def left(hhmm, soc, until, **over):
+            out = fp.to_dict(self._plan(hhmm, soc, until=until, **over), LONDON)
+            self.assertEqual([s for s in out["sentences"] if s.startswith("It leaves out")],
+                             [f"It leaves out {item}." for item in out["notInPlan"]])
+            count = {3: "three", 4: "four", 5: "five"}[len(out["notInPlan"])]
+            self.assertIn(f"This plan leaves out {count} things.", out["sentences"])
+            self.assertEqual(out["notInPlan"][:3], list(fp.NOT_IN_PLAN))
+            return out["notInPlan"][3:]
+        dark = {"commitments": (event,), "sun": 0.0, "pv": FS._pv(datetime(*DAY).date(), 0.0, days=5)}
+        self.assertEqual(left((15, 40), 70.0, self._at(19, 30), **dark), [
+            "the grid event from 5pm, which may send nothing out so soon after a power cut "
+            "while the battery is under 85%"])
+        self.assertEqual(left((15, 40), 98.0, self._at(19, 30), **dark), [])
+        self.assertEqual(left((23, 5), 60.0, self._at(3, 5, day=1)), [fp.MANAGERS_CHARGE])
+        self.assertEqual(left((12, 33), 83.5, self._at(15, 33)), [])
+        self.assertEqual(left((12, 33), 83.5, None), [])
+
+    def test_the_plan_says_which_hold_it_was_made_with(self):
+        until = self._at(15, 33)
+        self.assertEqual(fp.to_dict(self._plan((12, 33), 83.5, until=until), LONDON)["noSaleUntil"],
+                         "2026-09-16T14:33:00Z")
+        self.assertIsNone(fp.to_dict(self._plan((12, 33), 83.5), LONDON)["noSaleUntil"])
+        with patch.object(fp, "_build", side_effect=ValueError("x")):
+            broken = self._plan((12, 33), 83.5, until=until)
+        self.assertEqual((broken.available, broken.no_sale_until), (False, until))
+
+    def test_a_floor_that_is_there_for_something_else_stays(self):
+        plan = self._plan((12, 33), 83.5, until=self._at(15, 33), floor=50.0)
+        self.assertEqual((plan.reserve_pct, plan.own_reserve_pct), (50.0, 15.0))
+        self.assertAlmostEqual(self._sold(plan), self._sold(self._plan((12, 33), 83.5)), delta=0.05)
+
+    def test_a_hold_that_is_over_changes_nothing_but_the_floor(self):
+        for until in (self._at(12, 33), self._at(12, 0)):
+            self.assertEqual(self._plan((12, 33), 83.5, until=until).slots,
+                             self._plan((12, 33), 83.5, lifted=0.0).slots, until)
+
+    def test_the_slots_still_join_up_and_none_is_empty(self):
+        for hhmm, end in (((12, 33), (15, 33)), ((12, 31), (12, 32)), ((15, 59), (16, 0)), ((13, 0), (17, 0))):
+            plan = self._plan(hhmm, 80.0, until=self._at(*end))
+            for a, b in zip(plan.slots, plan.slots[1:]):
+                self.assertEqual(a.end, b.start)
+                self.assertAlmostEqual(a.soc_end_pct, b.soc_start_pct, delta=0.11)
+            data = fp.to_dict(plan, LONDON)
+            self.assertTrue(all(s["start"] < s["end"] for s in data["slots"]))
+            self.assertEqual(plan.slots[-1].end, plan.made_at + timedelta(hours=24))
+
+    def test_what_the_supervisor_would_plan_on_is_left_alone(self):
+        inputs = _inputs((16, 20), 90.0, site=FS._site(reserve_pct=15.0, policy_floor_pct=50.0))
+        before, kept = repr(inputs), inputs.site
+        fp.build(inputs, 24, hold=fp.Hold(until=self._at(18), floor_pct=0.0, release_pct=85.0))
+        self.assertIs(inputs.site, kept)
+        self.assertEqual((repr(inputs), inputs.site.policy_floor_pct), (before, 50.0))
+
+    def test_a_sale_not_running_does_not_move_the_stopped_sale_rule(self):
+        """Nothing sold in the hold may start or clear the time a sale stopped."""
+        stopped, seen, real = self._at(16, 5), [], fs.plan
+
+        def spy(i):
+            seen.append((i.now, i.sale_paused_at))
+            return real(i)
+        inputs = _inputs((16, 10), 90.0, sale_paused_at=stopped,
+                         site=FS._site(reserve_pct=15.0, policy_floor_pct=50.0))
+        with patch.object(fp.fs, "plan", side_effect=spy):
+            fp.build(inputs, 24, hold=fp.Hold(until=self._at(18), floor_pct=0.0, release_pct=85.0))
+        self.assertEqual({p for now, p in seen if now <= self._at(18)}, {stopped})
+
+    def test_a_sale_too_small_to_run_in_the_hold_is_not_remembered_after_it(self):
+        """The supervisor made no decision then, so the sale needs no 1 kWh to start."""
+        until, seen, real = self._at(17, 10), [], fs.plan
+
+        def too_small(i):
+            seen.append((i.now, i.sale_paused_at))
+            made = real(i)
+            return replace(made, mode=fs.MODE_SUPPLY_HOUSE, sale_tail=True) if i.now < until else made
+        with patch.object(fp.fs, "plan", side_effect=too_small):
+            plan = self._plan((16, 10), 90.0, until=until)
+        self.assertIn(until, {now for now, _ in seen})
+        self.assertEqual({p for now, p in seen if now <= until}, {None})
+        self.assertGreater(self._sold(plan), 1.0)
+
+
 class TestTheSlots(unittest.TestCase):
 
     def test_slots_join_up_and_sit_on_the_half_hours(self):
@@ -716,6 +904,161 @@ class TestThePluginPublishesIt(unittest.TestCase):
         with open(os.path.join(self.p.data_dir, plugin.FORWARD_PLAN_FILE),
                   encoding="utf-8") as fh:
             return json.load(fh)
+
+    def _cut(self, level=None):
+        """The grid came back at 9:43:20am: the hold ends at 1:43pm."""
+        self.p.pluginPrefs["powerRestoredTime"] = "2026-09-16T08:43:20+00:00"
+        self.p._power_cut_window_active = lambda: True
+        self.p.store["flux_owner_reason"] = plugin.FLUX_OWNER_POWER_CUT
+        if level:
+            self.p.store["storm_level"] = level
+
+    def test_after_a_power_cut_the_plan_is_told_when_the_hold_ends(self):
+        self._cut()
+        self.inputs = _inputs((10, 10), 90.0, site=FS._site(reserve_pct=15.0, policy_floor_pct=50.0))
+        seen, real = [], fp.build
+
+        def spy(*args, **kw):
+            seen.append(kw.get("hold"))
+            return real(*args, **kw)
+        with patch.object(plugin._forward_plan, "build", side_effect=spy):
+            self.p._forward_plan_refresh()
+        self.assertEqual(seen, [fp.Hold(until=datetime(2026, 9, 16, 12, 43, tzinfo=timezone.utc),
+                                        floor_pct=1.0, release_pct=85.0)])
+        out = self.p.get_dashboard_plan()
+        self.assertEqual(out["standingAside"], "a power-cut lockout is in force until 1:43pm")
+        self.assertTrue(out["headline"].startswith(
+            "No Flux sale until 1:43pm, because of a power cut. "
+            "Running the house on its own until 4pm, then selling"), out["headline"])
+        self.assertIn("Right now the Flux controller is standing aside: a power-cut lockout "
+                      "is in force until 1:43pm. The plan allows for that.", out["sentences"])
+        self.assertIn("sell", {r["action"] for r in out["runs"]})
+        self.assertEqual((out["reservePct"], out["ownReservePct"]), (15.0, 15.0))
+        # the words come off again, as they must when a saved plan is read back after a restart
+        headline, sentences = self.p._forward_plan_own_words(out)
+        self.assertTrue(headline.startswith("Running the house on its own"))
+        self.assertFalse(any("lockout" in s for s in sentences))
+
+    def test_a_hold_that_ends_after_midnight_says_tomorrow(self):
+        self._cut()
+        self.p.pluginPrefs["powerRestoredTime"] = "2026-09-16T20:13:57+00:00"      # 9:13pm
+        self.inputs = _inputs((21, 20), 60.0)
+        self.p._forward_plan_refresh()
+        out = self.p.get_dashboard_plan()
+        self.assertEqual(out["standingAside"], "a power-cut lockout is in force until 1:13am tomorrow")
+        self.assertIn("until 1:13am tomorrow because of a power cut", out["runs"][0]["reason"])
+
+    def test_a_plan_made_before_the_cut_does_not_claim_to_allow_for_it(self):
+        """The grid comes back and no new plan can be made yet, so the old one stands with
+        its 4pm sale. 'The plan allows for that' would be false."""
+        self.inputs = _inputs((10, 10), 90.0, site=FS._site(reserve_pct=15.0, policy_floor_pct=50.0))
+        self.p._forward_plan_refresh()
+        before = self.p.get_dashboard_plan()
+        self._cut()
+        self.p.pluginPrefs["powerRestoredTime"] = "2026-09-16T14:05:00+00:00"      # to 7:05pm
+        made, self.inputs = self.inputs, None                                      # a stale reading
+        self.p._forward_plan_refresh()
+        out = self.p.get_dashboard_plan()
+        self.assertTrue(out["heldBecause"])
+        self.assertEqual(out["runs"], before["runs"])
+        self.assertEqual(out["standingAside"], "a power-cut lockout is in force")
+        self.assertEqual(out["headline"], "Standing aside for now: a power-cut lockout is in force. "
+                                          "Then: " + before["headline"])
+        self.assertFalse(any("allows for that" in s for s in out["sentences"]))
+        # Once one is made with the hold in it, an older plan does allow for it.
+        self.inputs = made
+        self.p._forward_plan_refresh()
+        self.inputs = None
+        self.p._forward_plan_refresh()
+        out = self.p.get_dashboard_plan()
+        self.assertTrue(out["heldBecause"])
+        self.assertEqual(out["standingAside"], "a power-cut lockout is in force until 7:05pm")
+        self.assertTrue(any("allows for that" in s for s in out["sentences"]))
+        # A second cut: the kept plan was made with the first one's end.
+        self.p.pluginPrefs["powerRestoredTime"] = "2026-09-16T15:30:00+00:00"
+        self.p._forward_plan_refresh()
+        self.assertEqual(self.p.get_dashboard_plan()["standingAside"], "a power-cut lockout is in force")
+
+    def test_nobody_is_named_before_the_supervisor_has_said_who(self):
+        self._cut()
+        self.p.store["flux_owner_reason"] = ""
+        self.p._forward_plan_refresh()
+        out = self.p.get_dashboard_plan()
+        self.assertEqual(out["standingAside"], "")
+        self.assertTrue(out["headline"].startswith("Running the house on its own"), out["headline"])
+
+    def test_a_restore_time_that_cannot_be_read_costs_the_plan_nothing(self):
+        """Nor is it cleared by the plan, which writes nothing: _power_cut_window_active does
+        that for the readers that decide."""
+        self._cut()
+        self.p._forward_plan_refresh()
+        self.assertTrue(self.p.get_dashboard_plan()["noSaleUntil"])
+        for bad in ("rubbish", " ", 7, "9999-12-31T21:00:00+00:00"):
+            self.p.pluginPrefs["powerRestoredTime"] = bad
+            self.p._power_cut_window_active = MagicMock(return_value=True)
+            self.p._forward_plan_refresh()
+            out = self.p.get_dashboard_plan()
+            self.assertTrue(out["available"], (bad, out["headline"]))
+            self.assertEqual((out["heldBecause"], out["noSaleUntil"]), ("", None), bad)
+            self.p._power_cut_window_active.assert_not_called()
+            self.assertEqual(self.p.pluginPrefs["powerRestoredTime"], bad)
+
+    def test_a_hold_that_ends_while_the_plan_is_made_is_over(self):
+        """The window says yes to the first question and no to the next: with the hold
+        asked for last, the plan kept the lifted floor and lost the sale."""
+        self._cut()
+        self.p.pluginPrefs["powerRestoredTime"] = "2026-09-16T05:10:00+00:00"      # ends 10:10am
+        said = [True]
+        self.p._power_cut_window_active = lambda: said.pop() if said else False
+        real = self.p._forward_plan_inputs
+
+        def asked_after():
+            self.assertEqual(said, [], "the hold is asked for before the inputs")
+            return real()
+        self.p._forward_plan_inputs = asked_after
+        self.p._forward_plan_refresh()
+        self.assertIn("sell", {r["action"] for r in self.p.get_dashboard_plan()["runs"]})
+
+    def test_with_a_storm_warning_as_well_no_time_is_promised(self):
+        self._cut(level="amber")
+        self.p._forward_plan_refresh()
+        out = self.p.get_dashboard_plan()
+        self.assertEqual(out["standingAside"],
+                         "a power-cut lockout is in force, and a storm warning (amber) stands as well")
+        self.assertTrue(out["headline"].startswith("Standing aside for now: a power-cut lockout is in force, "
+                                                   "and a storm warning (amber) stands as well. Then: "))
+
+    def test_something_else_with_the_inverter_keeps_its_own_words(self):
+        self._cut()
+        self.p.store["flux_owner_reason"] = "solar overflow is running"
+        self.p._forward_plan_refresh()
+        self.assertEqual(self.p.get_dashboard_plan()["standingAside"], "solar overflow is running")
+
+    def test_with_no_power_cut_there_is_no_hold(self):
+        self.assertIsNone(self.p._forward_plan_hold())
+        self.p.pluginPrefs["powerRestoredTime"] = "2026-09-16T08:43:20+00:00"      # long over
+        self.assertIsNone(self.p._forward_plan_hold())
+        self._cut()
+        self.p.pluginPrefs["powerRestoredTime"] = "rubbish"
+        self.assertIsNone(self.p._forward_plan_hold())
+
+    def test_the_floor_a_decision_goes_by_keeps_the_power_cut_in_it(self):
+        self.assertEqual(self.p._flux_planner_floor_pct(), 1.0)
+        self._cut()
+        self.assertEqual(self.p._flux_planner_floor_pct(), 50.0)
+        self.assertEqual(self.p._flux_planner_floor_pct(power_cut=False), 1.0)
+        for level in ("yellow", "amber", "red"):
+            self.p.store["storm_level"] = level
+            self.assertEqual(self.p._flux_planner_floor_pct(power_cut=False), 50.0)
+        self.p.store.update(storm_level="none", flood_prev_target_soc=62.0)
+        self.assertEqual(self.p._flux_planner_floor_pct(power_cut=False), 62.0)
+
+    def test_the_time_in_the_alert_is_the_same_one_as_a_person_says_it(self):
+        for pref, said in (("2026-09-16T08:43:20+00:00", "1:43pm"), ("2026-12-22T11:33:14", "3:33pm"),
+                           ("2026-07-26T07:40:52", "12:40pm"),      # no zone in it: UTC, not the clock here
+                           ("", ""), ("rubbish", ""), (12, "")):
+            self.p.pluginPrefs["powerRestoredTime"] = pref
+            self.assertEqual(self.p._power_cut_lockout_end_local(), said, pref)
 
     def test_before_the_first_plan_the_answer_says_so(self):
         out = self.p.get_dashboard_plan()

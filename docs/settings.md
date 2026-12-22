@@ -169,7 +169,7 @@ Messages go through the Pushover plugin for Indigo, which must be installed and 
 |---|---|
 | **Notify on grid lost / restored** | Ticked to start with. Sends a message when the power goes and when it comes back. |
 | **Email recipient** | An email address for the same messages, sent through your Email+ mail account. Blank sends Pushover only. |
-| **Export lockout SOC floor** | After a power cut, selling is held off only while the battery is below this. 85% to start with. |
+| **Export lockout SOC floor** | After a power cut, spare solar is held back only while the battery is below this. 85% to start with. On Octopus Flux the 4pm to 7pm sale waits for the full four hours, however full the battery is. |
 | **Lockout solar-refill minimum SOC** | Below this, selling stays held off after a power cut however good the solar forecast looks. 50% to start with. |
 
 ## DAYTIME SOLAR EXPORT
@@ -184,7 +184,7 @@ Messages go through the Pushover plugin for Indigo, which must be installed and 
 | **Hold export until SOC reaches** | The battery level daytime selling waits for on those smaller days. 95% to start with, and never more than 97%, since the battery reaches a true 100% on only a handful of days a year. |
 | **Log-only daytime-target comparison** | Ticked to start with. Records each day what a different charge target would have done. Nothing on the inverter changes. |
 | **Compare the charge target against** | The target to compare with. 90% to start with. It must differ from **Daytime charge target**, or there is nothing to compare. |
-| **Storm export release SOC** | During a storm warning, selling is held off until the battery reaches this. 85% to start with, and never below the storm reserve. |
+| **Storm export release SOC** | During a storm warning, spare solar is held back until the battery reaches this. 85% to start with, and never below the storm reserve. On Octopus Flux there is no 4pm to 7pm sale while the warning stands. |
 
 ## TARIFF OVERRIDE
 
