@@ -650,7 +650,11 @@ function sunriseRows(dec) {
     value: DASH,
     note:  ''
   };
-  if (!basis || kwh === null || kwh === undefined) return rows;
+  if (!basis) return rows;
+  if (kwh === null || kwh === undefined) {
+    rows.value = 'not known yet';
+    return rows;
+  }
   const pct = dec.soc_at_dawn_pct;
   const amount = fmtKwh(kwh) + (typeof pct === 'number' ? ', ' + Math.round(pct) + '%' : '');
   const at = houseTime(dec.dawn_at);

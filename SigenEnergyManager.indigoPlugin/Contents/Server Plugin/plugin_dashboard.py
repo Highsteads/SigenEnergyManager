@@ -609,7 +609,10 @@ class DashboardMixin:
         old, or not reaching the next sunrise) the manager's figure is given and
         soc_at_dawn_basis says "no-charge". Its verdict is then True when the
         battery stays above its reserve even so, and otherwise None, never
-        False: tonight's charge is not in it. Nothing here is read by a decision.
+        False: tonight's charge is not in it. While that sum is still about this
+        morning the basis is "no-charge" with no figure: not known yet, where no
+        basis at all means there is nothing to say. Nothing here is read by a
+        decision.
         """
         now       = datetime.now(timezone.utc)
         capacity  = _as_float(self.pluginPrefs.get("batteryCapacityKwh"), BATTERY_CAPACITY_KWH)
@@ -634,8 +637,9 @@ class DashboardMixin:
             out["dawn_viable"]              = found["viable"]
             return out
         kwh = decision.get("soc_at_dawn_kwh")
-        if kwh is not None and sunrise is not None \
-                and not self._manager_dawn_follows(sunrise, now, fcast):
+        still_this_morning = (kwh is not None and sunrise is not None
+                              and not self._manager_dawn_follows(sunrise, now, fcast))
+        if still_this_morning:
             kwh = None
         known = kwh is not None
         lasts = known and dawn_dec.soc_at_dawn_kwh > (
@@ -643,7 +647,8 @@ class DashboardMixin:
         out["soc_at_dawn_kwh"]          = kwh
         out["soc_at_dawn_pct"]          = (round(kwh / capacity * 100.0, 1)
                                            if known and capacity > 0 else None)
-        out["soc_at_dawn_basis"]        = "no-charge" if known else None
+        out["soc_at_dawn_basis"]        = ("no-charge" if known or still_this_morning
+                                           else None)
         out["soc_at_dawn_after_charge"] = False if known else None
         out["dawn_viable"]              = True if lasts else None
         return out

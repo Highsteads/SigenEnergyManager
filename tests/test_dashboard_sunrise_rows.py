@@ -74,6 +74,13 @@ def test_without_a_plan_or_a_verdict_the_figure_is_not_the_answer():
     assert row["tone"] == ""
 
 
+def test_a_basis_with_no_figure_is_not_known_yet_with_nothing_under_it():
+    # sunrise to the first hour of useful sun: the manager's sum is about this morning
+    row, = _rows(_dec("no-charge", None, None, None, None))
+    assert _shown(row) == ("not known yet", "not known yet", "")
+    assert row["tone"] == ""
+
+
 def test_nothing_known_is_a_dash_and_nothing_under_it():
     nothing = _dec(None, None, None, None, None)
     row, old = _rows(nothing, {})

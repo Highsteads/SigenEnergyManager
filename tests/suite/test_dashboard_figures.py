@@ -492,37 +492,44 @@ class TestDawnOnTheStatusReply(unittest.TestCase):
         self.sunrise.side_effect = lambda after, lat, lon: after + timedelta(hours=22)
         self._first_sun(p, today=1, tomorrow=25)
         got = self._decision(p)
-        for key in ("soc_at_dawn_kwh", "soc_at_dawn_pct", "soc_at_dawn_basis",
+        for key in ("soc_at_dawn_kwh", "soc_at_dawn_pct",
                     "soc_at_dawn_after_charge", "dawn_viable"):
             self.assertIsNone(got[key], key)
+        # a basis with no figure is "not known yet"; no basis would be a dash
+        self.assertEqual(got["soc_at_dawn_basis"], "no-charge")
         self.assertIsNotNone(got["dawn_at"])
         # the plan, when it reaches that sunrise, is still quoted
         p._forward_plan_payload = self._plan()
         self.sunrise.side_effect = lambda after, lat, lon: after + timedelta(hours=10)
         self.assertEqual(self._decision(p)["soc_at_dawn_basis"], "plan")
 
-    def _basis(self, sunrise_h, **first_sun_h):
+    def _quoted(self, sunrise_h, **first_sun_h):
+        """Whether the manager's figure is given for a sunrise that far off."""
         p = self._plugin(manager_kwh=12.4)
         self.sunrise.side_effect = lambda after, lat, lon: after + timedelta(hours=sunrise_h)
         self._first_sun(p, **first_sun_h)
-        return self._decision(p)["soc_at_dawn_basis"]
+        got = self._decision(p)
+        self.assertEqual(got["soc_at_dawn_basis"], "no-charge")
+        return got["soc_at_dawn_kwh"] is not None
 
     def test_the_managers_figure_must_run_to_the_dawn_after_that_sunrise(self):
-        self.assertEqual(self._basis(0.2, today=1.5), "no-charge")        # before sunrise
-        self.assertEqual(self._basis(22, tomorrow=23.5), "no-charge")     # in the evening
-        self.assertIsNone(self._basis(10, two_days_off=35))               # a dull day ahead
+        self.assertTrue(self._quoted(0.2, today=1.5))                    # before sunrise
+        self.assertTrue(self._quoted(22, tomorrow=23.5))                 # in the evening
+        self.assertFalse(self._quoted(10, two_days_off=35))              # a dull day ahead
         # first sun a minute ago: the decision in hand may be from before it
-        self.assertIsNone(self._basis(22, today=-1 / 60, tomorrow=23.5))
-        self.assertEqual(self._basis(22, today=-10 / 60, tomorrow=23.5), "no-charge")
+        self.assertFalse(self._quoted(22, today=-1 / 60, tomorrow=23.5))
+        self.assertTrue(self._quoted(22, today=-10 / 60, tomorrow=23.5))
 
     def test_with_no_forecast_dawn_the_managers_own_fallback_is_judged(self):
         p = self._plugin()
         p.latest_forecast_data = {}
         self.sunrise.side_effect = lambda after, lat, lon: after + timedelta(hours=22)
-        for hours, basis in ((1, None), (21, "no-charge")):
+        for hours, quoted in ((1, False), (21, True)):
             with patch.object(plugin.BatteryManager, "_fallback_dawn",
                               side_effect=lambda now, local: now + timedelta(hours=hours)):
-                self.assertEqual(self._decision(p)["soc_at_dawn_basis"], basis, hours)
+                got = self._decision(p)
+                self.assertEqual(got["soc_at_dawn_kwh"] is not None, quoted, hours)
+                self.assertEqual(got["soc_at_dawn_basis"], "no-charge", hours)
 
     def test_a_paused_manager_shows_nothing_rather_than_an_old_plan(self):
         p = self._plugin()
