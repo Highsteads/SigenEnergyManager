@@ -2,7 +2,7 @@
 
 **Runs a Sigenergy solar battery from Indigo, so the house buys as little from the grid as it can.**
 
-**Version:** 5.154.3 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
+**Version:** 5.154.4 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
 
 **[Read the full guide](https://highsteads.github.io/SigenEnergyManager/)** — setting up, how it decides what the battery does, and what to do when something goes wrong.
 
@@ -54,6 +54,8 @@ My [Dashboards plugin](https://github.com/Highsteads/Dashboards) reads this plug
 The [full guide](https://highsteads.github.io/SigenEnergyManager/) goes through each step, explains every setting, and covers what to do if something does not work.
 
 ## What's new
+
+**5.154.4 (22 December 2026)** - The Event Log line that names your tariff no longer says tomorrow's price is "not published yet" on Octopus Flux, Go, Intelligent or a fixed tariff. Those have no single price for tomorrow, so it said so all day, even with the next day's prices in. It now gives the price in force. Nothing else has changed.
 
 **5.154.3 (22 December 2026)** - After a power cut the plan ahead now knows when the hold on selling ends. For four hours after the grid comes back the Flux controller sells nothing and the planner keeps half the battery back. The plan went on keeping that half back for its whole 24 hours, so a cut of about a minute in the morning could take that evening's sale out of it, and where the four hours ran past 4pm it showed a sale that could not start yet. It now shows no sale until the four hours are up, and the sale from then on. The power-cut message is put right as well. It could say selling should restart within the minute when the sum was a dead heat, and it told a battery already over 85% to wait until it reached 85%. During a storm warning it said the clock or the sun would let selling start again, when only a fuller battery does. On Octopus Flux it now also says what the cut means for that evening's sale. Nothing about when the battery charges or sells has changed.
 

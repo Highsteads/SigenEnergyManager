@@ -250,6 +250,11 @@ class TariffsMixin:
                 if tariff_key == TARIFF_AGILE:
                     _slots = len(monitored.get("agile_slots", []))
                     _tail  = f"now {_now} (this half-hour), {_slots} slots held"
+                elif tariff_key != TARIFF_TRACKER:
+                    # 5.154.4: only Tracker has ONE price for tomorrow
+                    # (_rates_for_tariff). On Flux this line said "tomorrow not
+                    # published yet" at 11pm, with tomorrow's prices in hand.
+                    _tail  = f"now {_now}" if today_rate is not None else "no price read yet"
                 else:
                     _tmrw  = (f"{tomorrow_rate:.3f}p" if tomorrow_rate is not None
                               else "not published yet")

@@ -21,6 +21,10 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.154.4 - 22 December 2026
+
+The `[Octopus] Tariff:` line in `_refresh_octopus_rates` printed `tomorrow not published yet` whenever `_rates_for_tariff` gave no figure for tomorrow, and it gives one for Tracker alone. On Flux that was 25 lines out of 25 in four days, at 11pm as well, with tomorrow's bands already in the store. Tracker keeps both prices, Agile keeps its half hour, and every other tariff now reads `now 25.627p`, or `no price read yet` before the first read. One new test over eight cases; four deliberate breaks, all caught.
+
 ## v5.154.3 - 22 December 2026
 
 `_flux_other_owner` keeps the Flux supervisor off for the whole of `POWER_CUT_LOCKOUT_HOURS` after a restore, and `_flux_planner_floor_pct` lifts the planner's floor to 50% for the same time. The plan ahead took that lifted floor for all of its 24 hours and knew nothing of the supervisor standing aside.

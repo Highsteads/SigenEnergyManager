@@ -151,9 +151,10 @@
 #              at sunrise comes from the plan ahead);
 #              Claude Opus 5.6 (5.154.1 - a log line is not written in and out);
 #              Claude Opus 5.6 (5.154.2 - the plan ahead runs on today's Flux prices until tomorrow's arrive);
-#              Claude Opus 5.6 (5.154.3 - the plan ahead ends a power cut's hold when it ends)
+#              Claude Opus 5.6 (5.154.3 - the plan ahead ends a power cut's hold when it ends);
+#              Claude Opus 5.6 (5.154.4 - log line only: on Flux, Go and fixed tariffs the tariff line gives the price now and no longer says tomorrow's is not published)
 # Date:        22-12-2026 UK
-# Version:     5.154.3
+# Version:     5.154.4
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of

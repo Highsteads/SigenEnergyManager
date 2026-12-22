@@ -7049,6 +7049,39 @@ class TestRatesFollowActiveTariff(unittest.TestCase):
                          "the status line must not read the Tracker bucket directly")
 
 
+class TestTheTariffLineSpeaksOfTomorrowOnlyWhereThereIsOnePrice(unittest.TestCase):
+    """5.154.4: on Flux the line said "tomorrow not published yet" every time it was
+    written, 25 times in four days, with the next day's prices in hand each evening."""
+
+    def _line(self, key, block, agile_slots=()):
+        p = plugin.Plugin.__new__(plugin.Plugin)
+        p.logger, p.debug, p.store, p._state_lock = MagicMock(), False, {}, threading.RLock()
+        p.pluginPrefs, p.latest_rates_data = {"solarOverflowShadowEnabled": False}, {}
+        p.octopus = MagicMock()
+        p.octopus.get_current_tariff.return_value = {
+            "tariff_key": key, "display_name": "The tariff", "product_code": "CODE"}
+        p.octopus.get_all_monitored_rates.return_value = {key: block, "agile_slots": list(agile_slots)}
+        for name in ("_schedule_octopus_retry", "_flux_enabled", "_refresh_flux_rates", "_export_rate_now_p",
+                     "_update_tariff_device", "_write_tariff_schedule_variables"):
+            setattr(p, name, MagicMock(return_value=None))
+        with patch.object(plugin, "log") as log:
+            p._refresh_octopus_rates()
+        return [call.args[0] for call in log.call_args_list]
+
+    def test_each_kind_of_tariff(self):
+        bands = {"cheap_p": 25.627, "standard_p": 25.627, "peak_p": 25.627, "cheap_start": "02:00",
+                 "cheap_end": "05:00", "peak_start": "16:00", "peak_end": "19:00"}
+        head = "[Octopus] Tariff: The tariff (CODE) - "
+        for key, block, tail in (
+                ("flux", bands, "now 25.627p"), ("go", bands, "now 25.627p"),
+                ("flexible", {"today_p": 24.5}, "now 24.500p"),
+                ("flux", {}, "no price read yet"), ("unknown", {}, "no price read yet"),
+                ("agile", {"today_p": 18.543}, "now 18.543p (this half-hour), 0 slots held"),
+                ("tracker", {"today_p": 21.0, "tomorrow_p": 19.5}, "today 21.000p, tomorrow 19.500p"),
+                ("tracker", {"today_p": 21.0}, "today 21.000p, tomorrow not published yet")):
+            self.assertEqual(self._line(key, block), [head + tail], (key, block))
+
+
 class TestAgileStatusLineDoesNotFlood(unittest.TestCase):
     """On Agile the price moves every half hour, so it must not gate the log line."""
 
