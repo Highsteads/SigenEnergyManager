@@ -39,6 +39,7 @@ from datetime import datetime, timedelta, timezone
 from typing import List
 
 import flux_strategy as fs
+from solar_shade import sun_position
 
 SLOT_MINUTES       = 30
 DEFAULT_HOURS      = 24
@@ -310,6 +311,87 @@ def _why(reason):
     text = str(reason or "").strip()
     prefix = "no Flux decision - "
     return text[len(prefix):] if text.startswith(prefix) else text
+
+
+# ============================================================
+# The plan at the next sunrise
+# ============================================================
+
+SUNRISE_HEIGHT_DEG  = -0.833    # the sun's top edge on the horizon
+DAWN_PLAN_MAX_AGE_S = 900       # three missed five-minute plans: too old to quote
+
+
+def next_sunrise(after, latitude, longitude):
+    """The first sunrise after `after` (aware UTC), to the second. None when the
+    sun does not rise in the next 48 hours."""
+    def _up(moment):
+        return sun_position(moment, latitude, longitude)[0] > SUNRISE_HEIGHT_DEG
+
+    low, low_up = after, _up(after)
+    for _ in range(288):
+        high = low + timedelta(minutes=10)
+        high_up = _up(high)
+        if high_up and not low_up:
+            while high - low > timedelta(seconds=1):
+                middle = low + (high - low) / 2
+                if _up(middle):
+                    high = middle
+                else:
+                    low = middle
+            return high.replace(microsecond=0)
+        low, low_up = high, high_up
+    return None
+
+
+def at_sunrise(payload, now, sunrise, max_age_s=DAWN_PLAN_MAX_AGE_S):
+    """What the published plan (to_dict) says about the battery at `sunrise`.
+
+    None when the plan cannot answer: none, held over from an earlier pass, too
+    old, or not reaching that far. Otherwise {"soc_pct": the level at sunrise,
+    "after_charge": True when the plan buys from the grid between now and then,
+    "viable": True when the level stays above the reserve all the way there,
+    None when the plan names no reserve}.
+    """
+    if not isinstance(payload, dict) or not payload.get("available") \
+            or payload.get("heldBecause"):
+        return None
+
+    def _when(text):
+        return datetime.fromisoformat(str(text).replace("Z", "+00:00"))
+
+    try:
+        if not -60.0 <= (now - _when(payload["madeAt"])).total_seconds() <= max_age_s:
+            return None
+        levels, bought = [], 0.0
+        for slot in payload["slots"]:
+            start, end = _when(slot["start"]), _when(slot["end"])
+            if end <= now:
+                continue
+            first, last = float(slot["socStartPct"]), float(slot["socEndPct"])
+
+            def _level(moment):
+                share = (moment - start) / (end - start)
+                return first + (last - first) * max(0.0, min(1.0, share))
+
+            if not levels:
+                levels.append(_level(now))
+            bought += float(slot["importKwh"])
+            if end >= sunrise:
+                if start > sunrise:
+                    return None
+                level = _level(sunrise)
+                levels.append(level)
+                reserve = payload.get("reservePct")
+                return {
+                    "soc_pct":      level,
+                    "after_charge": bought > NOTHING_KWH,
+                    "viable":       (None if reserve is None
+                                     else min(levels) > float(reserve)),
+                }
+            levels.append(last)
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        return None
+    return None
 
 
 # ============================================================

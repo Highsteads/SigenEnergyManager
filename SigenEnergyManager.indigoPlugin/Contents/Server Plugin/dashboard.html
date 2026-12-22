@@ -547,11 +547,11 @@ header h1{
       <div id="action-badge" class="action-badge action-unknown" data-help-title="Current action" data-help="Self Consumption = standard mode. Solar overflow = exporting daytime PV surplus. Night Export = flood-prevention pre-drain before a sunny day. Starting Import = grid charging now (rare on Tracker). Import Scheduled = will charge at the next cheap window.">&#8212;</div>
       <div class="dl">
         <div class="dl-item">
-          <span class="dk" data-help-title="Dawn viable" data-help="Will the battery still hold above the resilience floor (10%/20%) at next sunrise without grid help? True = no overnight import needed. False = battery would fall too low, so an import is scheduled or already running.">Dawn viable</span>
+          <span class="dk" data-help-title="Dawn viable" data-help="Will the battery stay above its reserve until the next sunrise? Read from the plan ahead, which counts any charge it means to buy. When the plan does not reach sunrise, this is the manager&#8217;s own answer, which leaves out tonight&#8217;s charge.">Dawn viable</span>
           <span class="dv" id="dec-dawn">&#8212;</span>
         </div>
         <div class="dl-item">
-          <span class="dk" data-help-title="SOC at dawn" data-help="Projected battery state at next sunrise, in kWh. Calculated by stepping through tonight's hourly consumption profile from the current SOC. Compared to the dawn target to decide whether to import.">SOC at dawn</span>
+          <span class="dk" data-help-title="Battery at sunrise" data-help="What the battery should hold at the next sunrise. Read from the plan ahead, including any charge it means to buy. When the plan does not reach sunrise, this is the manager&#8217;s own estimate, which leaves out tonight&#8217;s charge, and it says so.">Battery at sunrise</span>
           <span class="dv" id="dec-soc-dawn">&#8212;</span>
         </div>
       </div>
@@ -877,7 +877,13 @@ function update(d) {
     dawnEl.className    = 'dv' + (dawnYes ? ' dawn-ok' : dawnNo ? ' dawn-warn' : '');
     // soc_at_dawn_kwh can arrive null (non-finite -> JSON null via _json_safe);
     // fmtKwh is null-safe, so this no longer throws and aborts the whole render.
-    document.getElementById('dec-soc-dawn').textContent = fmtKwh(d.decision.soc_at_dawn_kwh);
+    // The basis says whether a planned charge is in the figure.
+    const dawnKwh  = d.decision.soc_at_dawn_kwh;
+    const basis    = d.decision.soc_at_dawn_basis;
+    const dawnNote = dawnKwh === null || dawnKwh === undefined ? ''
+      : basis === 'no-charge' ? ", not counting tonight's charge"
+      : d.decision.soc_at_dawn_after_charge === true ? ', after the planned charge' : '';
+    document.getElementById('dec-soc-dawn').textContent = fmtKwh(dawnKwh) + dawnNote;
     document.getElementById('dec-reason').textContent   = d.decision.reason || '—';
   }
 

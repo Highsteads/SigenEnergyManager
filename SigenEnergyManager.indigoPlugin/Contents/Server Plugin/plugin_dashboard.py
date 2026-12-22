@@ -371,7 +371,7 @@ class DashboardMixin:
                 "home": {
                     "load_w": home_w,
                 },
-                "decision": {
+                "decision": self._with_dawn_outlook(store, {
                     "action":        dec.action         if dec else "unknown",
                     "reason":        dec.reason         if dec else "",
                     # None (JSON null) when there is no dawn forecast to judge.
@@ -380,7 +380,7 @@ class DashboardMixin:
                     # None (JSON null) when there is no forecast; the page shows a dash.
                     "soc_at_dawn_kwh": (_finite_or_none(dawn_dec.soc_at_dawn_kwh, 1)
                                         if dawn_dec else None),
-                },
+                }),
                 # 5.148.0: the Flux controller's own account of itself, so a
                 # page does not have to read the manager's decision for it.
                 "flux": self._flux_status_payload(),
@@ -602,6 +602,45 @@ class DashboardMixin:
                 card.get("import_rate_p"), is_today=False)
         return Economics.with_battery(card, change,
                                       self._money_is_partial(row.get("energy_sources")))
+
+    def _with_dawn_outlook(self, store, decision):
+        """The decision block with its dawn figures read from the plan ahead.
+
+        The manager's own projection leaves out tonight's planned charge, so it
+        said the battery would be all but empty at dawn on every winter evening.
+        The plan counts the charge. Where the plan cannot answer (none, held,
+        old, or not reaching the next sunrise) the manager's figure stands and
+        soc_at_dawn_basis says "no-charge". Nothing here is read by a decision.
+        """
+        now       = datetime.now(timezone.utc)
+        capacity  = _as_float(self.pluginPrefs.get("batteryCapacityKwh"), BATTERY_CAPACITY_KWH)
+        forecaster = getattr(self, "forecast", None)
+        lat = getattr(forecaster, "latitude", None)
+        lon = getattr(forecaster, "longitude", None)
+        sunrise = None
+        if _forward_plan is not None and isinstance(lat, (int, float)) \
+                and isinstance(lon, (int, float)):
+            sunrise = _forward_plan.next_sunrise(now, lat, lon)
+        found = None
+        if sunrise is not None and not store.get("dawn_forecast_held"):
+            found = _forward_plan.at_sunrise(
+                getattr(self, "_forward_plan_payload", None), now, sunrise)
+        out = dict(decision)
+        out["dawn_at"] = None if sunrise is None else sunrise.strftime("%Y-%m-%dT%H:%M:%SZ")
+        if found is not None:
+            out["soc_at_dawn_kwh"]          = round(found["soc_pct"] / 100.0 * capacity, 1)
+            out["soc_at_dawn_pct"]          = round(found["soc_pct"], 1)
+            out["soc_at_dawn_basis"]        = "plan"
+            out["soc_at_dawn_after_charge"] = found["after_charge"]
+            out["dawn_viable"]              = found["viable"]
+            return out
+        kwh   = decision.get("soc_at_dawn_kwh")
+        known = kwh is not None
+        out["soc_at_dawn_pct"] = (round(kwh / capacity * 100.0, 1)
+                                  if known and capacity > 0 else None)
+        out["soc_at_dawn_basis"]        = "no-charge" if known else None
+        out["soc_at_dawn_after_charge"] = False if known else None
+        return out
 
     def get_dashboard_history(self, hours=24):
         """Return half-hourly slots for the last N hours from the SQLite store.
