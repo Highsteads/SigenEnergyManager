@@ -7,6 +7,10 @@ nav_order: 9
 
 The newest version is at the top. A fuller, technical record of the recent versions is in the [developer changelog](plugin-changelog.md).
 
+## 5.155.0 - 22 December 2026
+
+**Money by the half hour, and live figures in weak light.** The cost of a day is now worked out at the price of each half hour, including the half hour still open, and a settled day uses Octopus's own half-hour readings. A free-hour credit counts on the day of its free hour. A past day with no price of its own shows as unknown instead of borrowing today's price, and a day that Octopus never completes is settled after a week from the plugin's own record. Totals always add up to the pennies on show. In weak light the live solar and house watts no longer read low, because they go by what the solar arrays add up to when the inverter's own figure falls short, and the day's solar peak needs two readings in a row. All of this is what is shown: when the battery charges and sells is decided exactly as before.
+
 ## 5.154.4 - 22 December 2026
 
 The Event Log line that names your tariff no longer says tomorrow's price is "not published yet" on Octopus Flux, Go, Intelligent or a fixed tariff. Those have no single price for tomorrow, so it said so all day, even with the next day's prices in. It now gives the price in force. Nothing else has changed.

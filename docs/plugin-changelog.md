@@ -21,6 +21,22 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.155.0 - 22 December 2026
+
+From the 21 December review of the Dashboards figures. For show only: no decision reads a value changed here.
+
+**Money by the half hour.** A finished day was priced from the `halfhourly` rows, which start at odd minutes, so a row that ran across 2am or 4pm was shared between two prices by time. A settled day is now priced from Octopus's own half hours, each at its own price (`_metered_rate_p`, basis `metered`), and days already settled are priced again, newest first, a few in each run (`_price_settled_days_from_readings`). An unsettled day uses the lifetime counters as they stood at each clock half hour, kept in a new table, `money_readings`, in `energy_timeseries.db` (`_note_money_reading`). The `halfhourly` rows are not touched: the load profile reads them. Today includes the half hour still open, from the last counter reading to now, so the sale no longer reads about half for its first forty minutes.
+
+**Days that were never priced or never settled.** A row with no price of its own is unknown, and is never valued at today's price. The midnight row takes the price published for the day it records, not the one in force a minute later. A day that Octopus never completes (25 October has four half hours missing for good) is settled after seven days, with the missing ones taken from the plugin's own record, if that covers every one of them. A day passed over says why in the log, once a day.
+
+**Free hours.** Each credit keeps the day of the free hour it paid for (`credit_days` in `free_hour_credits.json`), goes on that day's row as `free_credit_gbp`, and is counted in the day's, month's and period's net. `/api/halfhourly` sends `for` with each credit and `free_hour_waiting`.
+
+**Totals.** Every total is added up from the parts as they are shown, in whole pence. 66 of 201 saved bills were a penny away from their own parts. Gas from a meter that reads in cubic metres is marked `gas_estimated_factor`.
+
+**Live figures.** The plant's solar register reads about 230 W under the arrays, and nought in weak light. `/api/status` now shows the larger of the plant figure and three quarters of the arrays' total, never more than 300 W over the plant figure, because the arrays are read less often and an old reading outlives the sun. The house figure follows it, and `solar.from_arrays` says when. The device states, the records and every decision keep the plant figure. The day's solar peak is the highest level two readings in a row both reached.
+
+**Smaller.** `/api/history` sends when each record started. `/api/daily` and `/api/halfhourly` take up to 36,600 days. The plan says the battery is 'about full by' a time.
+
 ## v5.154.4 - 22 December 2026
 
 The `[Octopus] Tariff:` line in `_refresh_octopus_rates` printed `tomorrow not published yet` whenever `_rates_for_tariff` gave no figure for tomorrow, and it gives one for Tracker alone. On Flux that was 25 lines out of 25 in four days, at 11pm as well, with tomorrow's bands already in the store. Tracker keeps both prices, Agile keeps its half hour, and every other tariff now reads `now 25.627p`, or `no price read yet` before the first read. One new test over eight cases; four deliberate breaks, all caught.
