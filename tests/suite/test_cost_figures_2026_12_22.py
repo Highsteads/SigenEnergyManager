@@ -371,3 +371,49 @@ class TestEveryDayCanBeAskedFor(unittest.TestCase):
             handler._send_api = lambda call: call()
             handler.do_GET()
             getattr(handler._plugin_ref, method).assert_called_once_with(days=2000)
+
+
+class TestADayIsPricedOnlyFromItsOwnRow(unittest.TestCase):
+    """F-059, F-069."""
+
+    def _econ(self):
+        e = object.__new__(plugin.Plugin)
+        e.data_dir = _priced_plugin().data_dir
+        e.octopus = None
+        e.logger = MagicMock()
+        e.pluginPrefs = {}
+        e.store = {}
+        return e
+
+    ROW = {"date": "2026-04-14", "grid_import_kwh": 10.0, "grid_export_kwh": 2.0,
+           "home_kwh": 12.0, "export_rate_p": 15.0, "elec_standing_p_day": 50.0}
+
+    def test_the_tables_do_not_borrow_todays_price(self):
+        out = self._econ()._econ._aggregate_days([dict(self.ROW)], 15.0, 25.0, 50.0)
+        self.assertIsNone(out["import_total_gbp"])
+        self.assertIsNone(out["benefit_total_gbp"])
+        self.assertTrue(out["incomplete"])
+        self.assertEqual(out["export_total_gbp"], 0.3)
+
+    def test_a_day_with_no_price_is_not_settled_at_the_ledgers(self):
+        ledger = {"elec_unit_p": 25.0, "elec_standing_p": 50.0, "gas_unit_p": 7.0,
+                  "gas_standing_p": 30.0, "export_p": 15.0}
+        self.assertIsNone(economics.Economics._settled_cost_fields(
+            dict(self.ROW), 10.0, 0.0, None, ledger))
+
+    def test_the_midnight_row_takes_the_price_of_the_day_it_records(self):
+        from test_review_2026_10_02 import _mk
+        day = "2026-10-01"
+        p = _mk()
+        p.latest_rates_data = {"tracker": {"today_p": 16.0},
+                               "tariff_info": {"tariff_key": "tracker"}}
+        a = datetime(2026, 10, 1, tzinfo=LONDON)
+        p.octopus = MagicMock()
+        p.octopus.get_account_financials.return_value = None
+        p.octopus.get_import_prices_for_day.return_value = [(a, a + timedelta(days=1), 21.0)]
+        with patch.object(plugin, "log"):
+            p._write_daily_history(day)
+        with open(os.path.join(p.data_dir, "daily_history.json"), encoding="utf-8") as fh:
+            row = json.load(fh)[-1]
+        self.assertEqual((row["date"], row["rate_today_p"], row["import_rate_basis"]),
+                         (day, 21.0, "flat"))

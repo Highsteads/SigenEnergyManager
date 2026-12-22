@@ -506,9 +506,9 @@ class Economics:
         """Read yesterday's totals from daily_history.json and compute economics.
 
         Returns (economics_dict, date_str) or (None-econ-dict, "").
-        Uses the rate_today_p recorded in yesterday's history entry; falls
-        back to today's live rate if that field is empty (older entries
-        pre-rate-recording).
+        Uses the rate_today_p recorded in yesterday's history entry. A day with
+        no price of its own is unknown: today's price is never used for it
+        (fallback_import_rate_p is accepted and not used).
 
         `finish(card, row)`, when given, completes the card from the history row
         it was built from.
@@ -538,9 +538,7 @@ class Economics:
                 rate_p = r
         except (TypeError, ValueError):
             pass
-        unpriced = self._banded_day_without_a_price(yest)
-        if rate_p is None and not unpriced:
-            rate_p = fallback_import_rate_p   # may also be None
+        unpriced = rate_p is None
         # Use yesterday's own saved export rate if present (v5.7+);
         # fall back to today's live export rate for older records.
         yest_export_p = export_rate_p
@@ -551,9 +549,8 @@ class Economics:
         except (TypeError, ValueError):
             pass
         if unpriced:
-            # Audit of batch E: a banded day recorded with no import price is NOT
-            # valued at the rate in force now (one band, for a day that ran
-            # through several). Its import cost and everything worked out from
+            # A day recorded with no import price is NOT valued at the rate in
+            # force now. Its import cost and everything worked out from
             # it stay unknown; the export income, which is known, is shown.
             card = self._compute_daily_economics(0, 0, 0, None, yest_export_p)
             try:
@@ -669,9 +666,10 @@ class Economics:
                 return settled_card
             if rec is None:
                 return None
+            # No unit price is passed in: a past day is priced from its own row.
             return self._wh_provisional_from_row(
                 rec, elec_standing_p, gas_unit_p, gas_standing_p,
-                gas_est_kwh, fin_elec_unit_p, has_gas=has_gas)
+                gas_est_kwh, None, has_gas=has_gas)
 
         # ---- Yesterday + day before ----
         y_str = (today - timedelta(days=1)).strftime("%Y-%m-%d")
@@ -776,8 +774,8 @@ class Economics:
         Shared by the week / month / year summary and the calendar months (they
         were two copies of the same sums until the audit of batch E).
 
-        A DAY WHOSE IMPORT PRICE IS NOT KNOWN (a banded day recorded "estimated"
-        with no rate) used to be left out whole, so the totals lost that day's
+        A DAY WHOSE IMPORT PRICE IS NOT KNOWN (no rate on its row; the fallback
+        rate passed in is not used) used to be left out whole, so the totals lost that day's
         export income and standing charge as well, though both are known. Now:
           * its export income and its standing charge ARE in the totals
             (export, net, benefit, grid-only and the electricity bill; the
@@ -810,7 +808,6 @@ class Economics:
             home  = float(r.get("home_kwh",        0) or 0)
             imp_k = float(r.get("grid_import_kwh", 0) or 0)
             exp_k = float(r.get("grid_export_kwh", 0) or 0)
-            unpriced = self._banded_day_without_a_price(r)
             # Batch H, point 9: a day for which the import or export figure was
             # never read. Its 0.0 is a place-holder, so its import cost is
             # unknown (and its export income is not counted as nought either:
@@ -826,10 +823,7 @@ class Economics:
                 ir = float(r.get("rate_today_p") or 0)
             except (TypeError, ValueError):
                 ir = 0
-            if ir <= 0 and fallback_import_rate_p is not None and not unpriced:
-                ir = fallback_import_rate_p
-            if ir <= 0 and not unpriced:
-                continue   # skip days with no rate info
+            # A past day is priced only from its own row: never at today's price.
             # Prefer per-record export rate (saved from v5.7 onwards);
             # older records fall back to the live/current export rate.
             try:
@@ -951,7 +945,7 @@ class Economics:
            "import_avg_gbp", "export_avg_gbp"}
 
         Each daily record uses its own saved `rate_today_p` (the import rate
-        on that day) — Tracker rates change daily so historical days mustn't
+        on that day), and a day without one is unknown — Tracker rates change daily so historical days mustn't
         all be valued at today's rate.  Export rate is assumed flat 12p
         across history (Octopus Outgoing 12p has been live since 26-Mar-2026,
         which is when this system started exporting).
@@ -1108,6 +1102,9 @@ class Economics:
                 # No request is spent on a day that could not be settled anyway.
                 self._say_unpriced_day_once(date_str)
                 continue
+            if self._row_rate_p(rec) is None:
+                self._say_passed_over_once(date_str, "has no saved price")
+                continue
             if "gridExport" in (rec.get("energy_unknown") or ()):
                 # Batch H, point 9: the day's export was never read, so its
                 # export income is not known and the day is not frozen as
@@ -1226,6 +1223,33 @@ class Economics:
         if settled_n:
             self.logger.info(f"[CostSettle] Settled whole-house cost for {settled_n} day(s)")
 
+    @staticmethod
+    def _row_rate_p(rec):
+        try:
+            return float(rec.get("rate_today_p"))
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _day_words(date_str):
+        try:
+            day = datetime.strptime(date_str, "%Y-%m-%d")
+        except ValueError:
+            return date_str
+        return f"{day.day} {day:%B}"
+
+    def _say_passed_over_once(self, date_str, why):
+        """Why a day is not settled, once a day for each reason."""
+        said = getattr(self, "_passed_over_said", None)
+        if said is None:
+            said = self._passed_over_said = set()
+        key = (date_str, why, self._today())
+        if key in said:
+            return
+        said.add(key)
+        self.logger.info(f"[CostSettle] {self._day_words(date_str)} {why}, so it is not "
+                         f"settled yet.")
+
     def _say_unpriced_day_once(self, date_str):
         """One line, once for each day while the plugin runs."""
         said = getattr(self, "_unpriced_days_said", None)
@@ -1261,17 +1285,11 @@ class Economics:
         `ledger` holds the current Kraken rates, used only where the row did not
         capture its own on the day.
         """
-        # Elec unit rate that applied on this day (saved at midnight); fall
-        # back to the current ledger rate only if the row never captured one.
-        # Never for a banded day recorded without a price: the ledger holds one
-        # band, and the day ran through several.
-        if Economics._banded_day_without_a_price(rec):
-            return None
+        # Elec unit rate that applied on this day (saved at midnight). A row with
+        # none is not settled: the ledger's rate is the price in force now.
         try:
             elec_unit_p = float(rec.get("rate_today_p"))
         except (TypeError, ValueError):
-            elec_unit_p = ledger.get("elec_unit_p")
-        if elec_unit_p is None:
             return None
         try:
             export_rate_p = float(rec.get("export_rate_p"))

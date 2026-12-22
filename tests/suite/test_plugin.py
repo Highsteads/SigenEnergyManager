@@ -3441,7 +3441,8 @@ class TestPeriodKwhTotals(unittest.TestCase):
         recs = [
             {"date": day, "home_kwh": 10.0, "grid_import_kwh": 2.0,
              "grid_export_kwh": 5.0, "gas_kwh": 3.0, "rate_today_p": 26.271},
-            # No rate at all — skipped for cost, so must be skipped for kWh.
+            # No rate at all: its import cost is unknown, so its import kWh are
+            # left out. Its export is known and counted.
             {"date": day, "home_kwh": 99.0, "grid_import_kwh": 99.0,
              "grid_export_kwh": 99.0, "gas_kwh": 99.0},
         ]
@@ -3450,8 +3451,9 @@ class TestPeriodKwhTotals(unittest.TestCase):
         self.assertIn("import_kwh", month)
         self.assertEqual(month["days"], 1)
         self.assertAlmostEqual(month["import_kwh"], 2.0, places=3)
-        self.assertAlmostEqual(month["export_kwh"], 5.0, places=3)
+        self.assertAlmostEqual(month["export_kwh"], 104.0, places=3)
         self.assertAlmostEqual(month["gas_kwh"], 3.0, places=3)
+        self.assertTrue(month["incomplete"])
 
 
 class TestVppEndsOnStoredWindow(unittest.TestCase):

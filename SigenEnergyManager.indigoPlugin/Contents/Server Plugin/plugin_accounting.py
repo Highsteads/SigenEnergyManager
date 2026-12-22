@@ -814,7 +814,8 @@ class AccountingMixin:
                 raise
             except Exception:                           # noqa: BLE001
                 _fin = None
-            prefetched = {"financials": _fin}
+            prefetched = {"financials": _fin,
+                          "import_prices": self._prices_for_day(self.store["today_date"])}
         with self._state_lock:
             ran = self._check_midnight_impl(prefetched=prefetched)
         if ran and prefetched is not None:
@@ -1179,6 +1180,23 @@ class AccountingMixin:
             _as_float(self.pluginPrefs.get("batteryCapacityKwh"), BATTERY_CAPACITY_KWH),
             self._cheapest_import_rate_p(date_str, day_rate_p, is_today))
 
+    def _prices_for_day(self, date_str):
+        """The import prices published for one day, or None. Never raises."""
+        try:
+            return self.octopus.get_import_prices_for_day(date_str) if self.octopus else None
+        except Exception as exc:                            # noqa: BLE001
+            self.logger.debug(f"[Economics] prices for {date_str}: {exc!r}")
+            return None
+
+    @staticmethod
+    def _one_price_p(prices):
+        """The day's price where it has only one, else None."""
+        try:
+            values = {round(float(p), 4) for _a, _b, p in prices or []}
+        except (TypeError, ValueError):
+            return None
+        return values.pop() if len(values) == 1 else None
+
     def _write_daily_history(self, date_str, prefetched=None):
         """Append today's totals to the all-time daily history.
 
@@ -1209,8 +1227,16 @@ class AccountingMixin:
         # half times as much at 17:00 as at 03:00.
         export_rate_p, export_rate_basis = self._export_rate_and_basis(
             date_str, export_rate_p)
+        # The single price published for the day being recorded, never the price
+        # in force now: after midnight that can already be the new day's.
+        if prefetched is not None and "import_prices" in prefetched:
+            prices = prefetched["import_prices"]
+        else:
+            prices = self._prices_for_day(date_str)
         import_rate_p, import_rate_basis = self._import_rate_and_basis(
-            date_str, (self.latest_rates_data or {}).get("tracker", {}).get("today_p"))
+            date_str, self._one_price_p(prices))
+        if import_rate_p is None:
+            import_rate_basis = "estimated"
         # 5.148.0: what this day's own use would have cost a kWh from the grid
         # alone, kept with the day like the other two rates.
         grid_only_rate_p, grid_only_rate_basis = self._grid_only_rate_and_basis(

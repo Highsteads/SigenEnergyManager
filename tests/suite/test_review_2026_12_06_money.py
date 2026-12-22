@@ -1490,11 +1490,10 @@ class TestFinding63ABandedDayWithNoPriceOfItsOwn(unittest.TestCase):
         self.assertIsNone(economics.Economics._settled_cost_fields(row, 20.0, 0.0, None, _LEDGER),
                           "20 kWh were about to be frozen at the 3am price for the whole day")
 
-    def test_a_row_from_before_bases_were_kept_still_settles_on_the_ledger(self):
+    def test_a_row_with_no_price_at_all_is_not_settled_at_the_ledgers(self):
         old = {"date": _hist_day(2), "grid_export_kwh": 3.0}
-        got = economics.Economics._settled_cost_fields(old, 20.0, 0.0, None, _LEDGER)
-        self.assertTrue(got["cost_settled"])
-        self.assertEqual(got["elec_unit_cost_gbp"], 2.6)
+        self.assertIsNone(
+            economics.Economics._settled_cost_fields(old, 20.0, 0.0, None, _LEDGER))
 
     def test_an_estimated_day_that_does_carry_a_rate_settles_on_it(self):
         row = _hist_row(2, rate_today_p=22.0, import_rate_basis="estimated")
