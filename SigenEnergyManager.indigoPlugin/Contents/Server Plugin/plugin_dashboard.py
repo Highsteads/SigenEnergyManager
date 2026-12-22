@@ -581,7 +581,9 @@ class DashboardMixin:
         flows over time.  Returns a JSON-serialisable dict:
             {"hours": N, "slots": [{"t","soc_start","soc_end","pv_kwh",
                                     "import_kwh","export_kwh","home_kwh",
-                                    "action"}, ...]}
+                                    "charge_kwh","discharge_kwh","action"}, ...]}
+        charge_kwh and discharge_kwh are the battery's own figures, None for a
+        half hour that did not record them.
         """
         db_path = os.path.join(self.data_dir, "energy_timeseries.db")
         if not os.path.exists(db_path):
@@ -598,7 +600,7 @@ class DashboardMixin:
                 """SELECT slot_start, slot_end,
                           battery_soc_start_pct, battery_soc_end_pct,
                           pv_kwh, grid_import_kwh, grid_export_kwh, home_kwh,
-                          manager_action
+                          manager_action, battery_charge_kwh, battery_discharge_kwh
                      FROM halfhourly
                     WHERE slot_end >= ?
                  ORDER BY slot_end ASC""",
@@ -614,6 +616,8 @@ class DashboardMixin:
                     "export_kwh": row[6],
                     "home_kwh":   row[7],
                     "action":     row[8] or "",
+                    "charge_kwh":    row[9],
+                    "discharge_kwh": row[10],
                 })
         except sqlite3.Error as exc:
             self.logger.debug(f"[Dashboard] history query failed: {exc}")
