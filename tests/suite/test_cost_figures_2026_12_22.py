@@ -417,3 +417,65 @@ class TestADayIsPricedOnlyFromItsOwnRow(unittest.TestCase):
             row = json.load(fh)[-1]
         self.assertEqual((row["date"], row["rate_today_p"], row["import_rate_basis"]),
                          (day, 21.0, "flat"))
+
+
+class TestADayOctopusNeverCompletes(unittest.TestCase):
+    """F-067."""
+
+    DATE = "2026-09-10"
+
+    def _run(self, age_days, own_record=True, runs=1):
+        p = _priced_plugin()
+        p.store["flux_account_evidence"] = {}
+        start = datetime(2026, 9, 10, tzinfo=LONDON)
+        halves = [start.astimezone(UTC) + timedelta(minutes=30 * i) for i in range(48)]
+        missing = halves[38:42]
+        readings = [(a, a + timedelta(minutes=30), 0.25) for a in halves if a not in missing]
+        o = p.octopus = MagicMock()
+        o.gas_mprn = o.gas_serial = ""
+        o.get_account_financials.return_value = {"elec": {"standing_p": 50.0}}
+        o.get_import_kwh_for_date.return_value = {
+            "kwh": 11.0, "slots": 44, "complete": True, "readings": readings}
+        con = sqlite3.connect(os.path.join(p.data_dir, "energy_timeseries.db"))
+        con.execute("CREATE TABLE halfhourly (slot_start TEXT, slot_end TEXT, "
+                    "grid_import_kwh REAL, grid_export_kwh REAL)")
+        if own_record:
+            con.execute("INSERT INTO halfhourly VALUES (?, ?, 2.0, 0.0)",
+                        (f"{self.DATE}T19:00:00", f"{self.DATE}T21:00:00"))
+        con.commit()
+        con.close()
+        with open(os.path.join(p.data_dir, "daily_history.json"), "w", encoding="utf-8") as fh:
+            json.dump([{"date": self.DATE, "rate_today_p": 20.0, "export_rate_p": 15.0,
+                        "grid_export_kwh": 0.0, "elec_standing_p_day": 50.0}], fh)
+        logger = MagicMock()
+        p.logger = logger
+        with patch.object(plugin, "log"), \
+             patch.object(plugin, "_london_now",
+                          return_value=start + timedelta(days=age_days, hours=12)):
+            for _ in range(runs):
+                p._econ._old_day_asked = {}
+                p._settle_whole_house_costs()
+        with open(os.path.join(p.data_dir, "daily_history.json"), encoding="utf-8") as fh:
+            row = json.load(fh)[0]
+        return row, [str(c.args[0]) for c in logger.info.call_args_list]
+
+    def test_after_a_week_our_own_record_fills_the_gap(self):
+        row, said = self._run(10)
+        self.assertTrue(row["cost_settled"])
+        self.assertEqual(row["cost_filled_halfhours"], 4)
+        self.assertEqual(row["import_kwh_octo"], 13.0)
+        self.assertTrue(any("never sent 4 of its 48" in s for s in said), said)
+
+    def test_a_day_older_than_the_window_is_still_looked_at(self):
+        row, _said = self._run(58)
+        self.assertTrue(row["cost_settled"])
+
+    def test_without_a_record_of_our_own_it_waits_and_says_so_once(self):
+        row, said = self._run(10, own_record=False, runs=2)
+        self.assertNotIn("cost_settled", row)
+        why = [s for s in said if "44 of its 48" in s]
+        self.assertEqual(len(why), 1, said)
+
+    def test_a_recent_day_waits(self):
+        row, _said = self._run(2)
+        self.assertNotIn("cost_settled", row)

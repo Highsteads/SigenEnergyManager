@@ -34,6 +34,7 @@ rates, so an absent field is the normal case rather than an edge one.
 import json
 import logging
 import os
+import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone   # noqa: F401  (used by moved code)
 
@@ -125,6 +126,12 @@ class Economics:
     COST_SETTLE_MAX_DAYS_PER_CYCLE = 2
     COST_SETTLE_MIN_SLOTS   = 46   # require a (near-)complete electricity day (of 48)
     COST_SETTLE_MAX_MISSING = 2    # ...i.e. at most 2 half-hours short of the real day
+    # A day Octopus has still not completed after this long is settled with the
+    # missing half hours taken from the plugin's own record.
+    COST_FILL_AFTER_DAYS  = 7
+    COST_FILL_MIN_SLOTS   = 40
+    COST_OLD_DAYS         = 120    # how far back an unsettled day is still looked at
+    COST_SAY_AFTER_DAYS   = 3      # a day this old and still unsettled says why
 
     def __init__(self, data_dir, octopus=None, logger=None, now_fn=None,
                  price_readings=None, export_day=None):
@@ -452,6 +459,68 @@ class Economics:
                                          Economics._free_credit_gbp(rec)))
         return card
 
+    def _fill_missing_halfhours(self, date_str, readings, column):
+        """(readings with the missing half hours added from the plugin's own
+        record, how many), or None unless that record covers every one of them.
+        `column` is grid_import_kwh or grid_export_kwh, never from input."""
+        try:
+            d = datetime.strptime(date_str, "%Y-%m-%d")
+            start = london_time.london_localise(d).astimezone(timezone.utc)
+            end   = london_time.london_localise(d + timedelta(days=1)).astimezone(timezone.utc)
+        except (AttributeError, TypeError, ValueError):
+            return None
+        have = {a for a, _b, _v in readings or []}
+        missing = []
+        at = start
+        while at < end:
+            if at not in have:
+                missing.append((at, at + timedelta(minutes=30)))
+            at += timedelta(minutes=30)
+        if not missing:
+            return list(readings), 0
+        con = None
+        try:
+            con = sqlite3.connect(os.path.join(self.data_dir, "energy_timeseries.db"),
+                                  timeout=5.0)
+            # From the evening before: a row can begin before midnight.
+            rows = con.execute(
+                f"SELECT slot_start, slot_end, {column} FROM halfhourly "
+                f"WHERE slot_start >= ? AND slot_start < ?",
+                ((d - timedelta(days=1)).strftime("%Y-%m-%dT00:00:00"),
+                 (d + timedelta(days=1)).strftime("%Y-%m-%dT00:00:00"))).fetchall()
+        except sqlite3.Error as exc:
+            self.logger.debug(f"[CostSettle] own record for {date_str}: {exc}")
+            return None
+        finally:
+            if con is not None:
+                con.close()
+        own = []
+        for a, b, kwh in rows:
+            try:
+                a, b = (london_time.london_localise(
+                    datetime.strptime(str(x), "%Y-%m-%dT%H:%M:%S")).astimezone(timezone.utc)
+                        for x in (a, b))
+                if b > a:
+                    own.append((a, b, float(kwh)))
+            except (AttributeError, TypeError, ValueError):
+                continue
+        out = list(readings or [])
+        for a, b in missing:
+            covered = kwh = 0.0
+            for x, y, value in own:
+                overlap = (min(b, y) - max(a, x)).total_seconds()
+                if overlap > 0:
+                    covered += overlap
+                    kwh     += value * overlap / (y - x).total_seconds()
+            if covered < (b - a).total_seconds() - 5:
+                return None
+            out.append((a, b, kwh))
+        return sorted(out), len(missing)
+
+    def _day_slot_count(self, date_str):
+        """The half hours in a local day: 48, 46 or 50."""
+        return self._settle_min_slots(date_str) + self.COST_SETTLE_MAX_MISSING
+
     def _metered_fields(self, date_str, import_readings):
         """The day's two rates from Octopus's own half hours, each at its own
         price: {} where that cannot be done, and the export pair only when the
@@ -467,21 +536,45 @@ class Economics:
         except Exception as exc:                            # noqa: BLE001
             self.logger.debug(f"[CostSettle] export readings for {date_str}: {exc!r}")
             export = None
-        if (export and export.get("readings") and export.get("complete") is not False
-                and export.get("slots", 0) >= self._settle_min_slots(date_str)):
-            rate = self._price_readings("export", date_str, export["readings"])
+        readings = None
+        if export and export.get("readings"):
+            if (export.get("complete") is not False
+                    and export.get("slots", 0) >= self._settle_min_slots(date_str)):
+                readings = export["readings"]
+            elif self._age_days(date_str) >= self.COST_FILL_AFTER_DAYS \
+                    and export.get("slots", 0) >= self.COST_FILL_MIN_SLOTS:
+                filled = self._fill_missing_halfhours(date_str, export["readings"],
+                                                      "grid_export_kwh")
+                readings = filled[0] if filled else None
+        if readings:
+            rate = self._price_readings("export", date_str, readings)
             if rate is not None:
                 out.update(export_rate_p=rate, export_rate_basis="metered")
         return out
+
+    def _age_days(self, date_str):
+        try:
+            return (self._today() - datetime.strptime(date_str, "%Y-%m-%d").date()).days
+        except (TypeError, ValueError):
+            return 0
 
     def _metered_fields_for_settled(self, date_str, rec):
         """_metered_fields for a day already settled: its import readings are
         asked for again, and must be all in."""
         imp = self.octopus.get_import_kwh_for_date(date_str)
-        if (not imp or imp.get("complete") is False
-                or imp.get("slots", 0) < self._settle_min_slots(date_str)):
+        if not imp:
             return {}
-        return self._metered_fields(date_str, imp.get("readings"))
+        readings = imp.get("readings")
+        if (imp.get("complete") is False
+                or imp.get("slots", 0) < self._settle_min_slots(date_str)):
+            # Only a day that was settled with half hours of our own.
+            if not rec.get("cost_filled_halfhours"):
+                return {}
+            filled = self._fill_missing_halfhours(date_str, readings, "grid_import_kwh")
+            if not filled:
+                return {}
+            readings = filled[0]
+        return self._metered_fields(date_str, readings)
 
     def _current_elec_standing_p(self):
         """Today's electricity standing charge in pence/day, or None.
@@ -1111,6 +1204,22 @@ class Economics:
                 # settled on a place-holder 0 kWh.
                 continue
             waiting.append(date_str)
+        # Older days still unsettled, only where the row kept its own standing
+        # charge and gas prices (never valued at today's), one request a day each.
+        old_asked = getattr(self, "_old_day_asked", None)
+        if old_asked is None:
+            old_asked = self._old_day_asked = {}
+        own = ("elec_standing_p_day",) + (
+            ("gas_unit_p_day", "gas_standing_p_day") if has_gas_meter else ())
+        for offset in range(self.COST_SETTLE_WINDOW_DAYS + 1, self.COST_OLD_DAYS + 1):
+            date_str = (today - timedelta(days=offset)).strftime("%Y-%m-%d")
+            rec = by_date.get(date_str)
+            if (rec is None or rec.get("cost_settled") or old_asked.get(date_str) == today
+                    or self._row_rate_p(rec) is None
+                    or any(rec.get(k) is None for k in own)
+                    or "gridExport" in (rec.get("energy_unknown") or ())):
+                continue
+            waiting.append(date_str)
         asked = getattr(self, "_settle_asked", None)
         if asked is None:
             asked = self._settle_asked = {}
@@ -1133,27 +1242,46 @@ class Economics:
                                   f"leaving the other days for the next cycle")
                 break
             asked[date_str] = self._settle_cycle
+            age = self._age_days(date_str)
+            if age > self.COST_SETTLE_WINDOW_DAYS:
+                old_asked[date_str] = today
             # Import (electricity) must be present and is the DAY-COMPLETENESS signal:
             # a smart electricity meter always reports half-hourly, so 46+ of 48 slots
             # means the day is whole. Octopus settles ~a day in arrears, so the most
             # recent day often has only the first hour or two — freezing that would lock
             # in a near-zero bill permanently (cost_settled). Wait until the day is whole.
             if not imp or imp.get("kwh") is None:
+                if age >= self.COST_SAY_AFTER_DAYS:
+                    self._say_passed_over_once(date_str, "has no electricity readings "
+                                                         "from Octopus")
                 continue
             # review 02-10-2026: the gate was a fixed 46, so on the 25-hour clocks-back
             # day (50 slots; next 25-Oct-2026) a day still missing its last 4 slots
             # settled and froze low. Measure against the real length of the local day:
             # 46 of 48 as before, 44 of 46 in March, 48 of 50 in October. An explicit
             # `complete: False` from Octopus (readings stop short of day end) also waits.
-            if imp.get("slots", 0) < self._settle_min_slots(date_str):
-                continue
-            if imp.get("complete") is False:
-                continue
+            readings, filled = imp.get("readings"), 0
             try:
                 import_kwh = float(imp["kwh"])
             except (TypeError, ValueError):
                 self.logger.debug(f"[CostSettle] non-numeric import kWh for {date_str}; skipping")
                 continue
+            if (imp.get("slots", 0) < self._settle_min_slots(date_str)
+                    or imp.get("complete") is False):
+                patched = None
+                if (age >= self.COST_FILL_AFTER_DAYS and readings
+                        and imp.get("slots", 0) >= self.COST_FILL_MIN_SLOTS):
+                    patched = self._fill_missing_halfhours(date_str, readings,
+                                                           "grid_import_kwh")
+                if not patched or not patched[1]:
+                    if age >= self.COST_SAY_AFTER_DAYS:
+                        self._say_passed_over_once(
+                            date_str, f"has only {imp.get('slots', 0)} of its "
+                                      f"{self._day_slot_count(date_str)} half hours from Octopus")
+                    continue
+                readings, filled = patched
+                have = {a for a, _b, _v in imp["readings"]}
+                import_kwh += sum(v for a, _b, v in readings if a not in have)
 
             # Gas: gate on FULL-DAY COVERAGE, not a 46-slot half-hourly count.
             # Many SMETS1 / daily-read gas meters report ONE reading per day (slots=1),
@@ -1177,11 +1305,16 @@ class Economics:
                     del asked[date_str]                        # not answered: first again next time
                     break
                 if gas.get("kwh") is None:
+                    if age >= self.COST_SAY_AFTER_DAYS:
+                        self._say_passed_over_once(date_str, "has no gas readings from Octopus")
                     continue   # gas meter configured but not settled yet — wait
                 if not gas.get("complete", False):
                     self.logger.debug(
                         f"[CostSettle] gas for {date_str} only partially settled "
                         f"({gas.get('slots', 0)} slot(s), coverage short of day end) - waiting")
+                    if age >= self.COST_SAY_AFTER_DAYS:
+                        self._say_passed_over_once(date_str, "has only part of its gas readings "
+                                                             "from Octopus")
                     continue
                 try:
                     gas_kwh = float(gas["kwh"])
@@ -1192,11 +1325,15 @@ class Economics:
             else:
                 gas_kwh = 0.0
                 gas_m3  = None
-            fetched.append((date_str, import_kwh, gas_kwh, gas_m3,
-                            self._metered_fields(date_str, imp.get("readings"))))
+            rates = self._metered_fields(date_str, readings)
+            if filled:
+                rates["cost_filled_halfhours"] = filled
+            fetched.append((date_str, import_kwh, gas_kwh, gas_m3, rates))
 
         if not fetched:
             return
+
+        filled_days = []
 
         def _apply(fresh):
             rows = {r.get("date"): r for r in fresh
@@ -1213,6 +1350,8 @@ class Economics:
                 rec.update(rates)
                 rec.update(fields)
                 done += 1
+                if rates.get("cost_filled_halfhours"):
+                    filled_days.append((date_str, rates["cost_filled_halfhours"]))
             return done
 
         try:
@@ -1220,6 +1359,11 @@ class Economics:
         except Exception as e:
             self.logger.error(f"[CostSettle] Cannot write daily history: {e}")
             return
+        for date_str, n in filled_days if settled_n else []:
+            self.logger.info(
+                f"[CostSettle] {self._day_words(date_str)}: Octopus never sent {n} of its "
+                f"{self._day_slot_count(date_str)} half hours, so they are taken from the "
+                f"plugin's own record, and the day is settled.")
         if settled_n:
             self.logger.info(f"[CostSettle] Settled whole-house cost for {settled_n} day(s)")
 
