@@ -7,6 +7,10 @@ nav_order: 9
 
 The newest version is at the top. A fuller, technical record of the recent versions is in the [developer changelog](plugin-changelog.md).
 
+## 5.154.0 - 22 December 2026
+
+Two figures on the web page that misled in winter. What today has saved now counts what the battery holds that it did not hold at midnight, valued at the cheap rate. Until now a night charge read as money lost until the house had used it: on 18 December it said I was £4 behind at 5am, on a day that ended more than £3.50 ahead. Yesterday is worked the same way, the week, month and year totals do not move, and if the level at midnight is not known the figure is left blank. The battery at sunrise is now read from the plan ahead, so the 2am charge is in it. It used to say the battery would be all but empty on evenings when it was about to be filled. For an hour or two each morning, before Octopus sends tomorrow's prices, it says it is not known yet. Nothing about when the battery charges or sells has changed.
+
 ## 5.153.2 - 21 December 2026
 
 A restart no longer takes the plan ahead away. The plugin needs a minute or two after it starts before it can make a plan, and until now it said "No plan" for that time, on the screen and in the file, over a plan that could be only minutes old. It now reads the last plan back as it starts and shows it, marked as an older one, until it has made a new one, so long as the old one is less than half an hour old. While it waits it says that the prices have not been read since it started, where it used to say that Octopus had published none. Three things in the notes for the last two versions were wrong and have been put right: how long the plan takes to come back after a restart (nearly two minutes, not half a minute), how much nearer the shade map brings November and December (an error of about 1.23 kWh a day on days the map was not built from, where the notes gave 1.15), and why bright autumn days read low (the scaling follows the last 45 days and runs behind the season). The figures are in [Solar forecast, shade](solar-shade.md).

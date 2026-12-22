@@ -146,9 +146,11 @@
 #              Claude Fable 5.2 (5.153.0 - the solar forecast knows what shades each array);
 #              Claude Fable 5.2 (5.153.1 - a restart inside the peak keeps the stopped-sale
 #              rule, and the plan ahead is tried again after 30 seconds);
-#              Claude Opus 5.6 (5.153.2 - the last plan ahead stays on show through a restart)
-# Date:        21-12-2026 UK
-# Version:     5.153.2
+#              Claude Opus 5.6 (5.153.2 - the last plan ahead stays on show through a restart);
+#              Claude Opus 5.6 (5.154.0 - today's saving counts the battery, and the figure
+#              at sunrise comes from the plan ahead)
+# Date:        22-12-2026 UK
+# Version:     5.154.0
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of

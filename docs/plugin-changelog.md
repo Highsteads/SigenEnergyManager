@@ -21,6 +21,18 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.154.0 - 22 December 2026
+
+Display figures only. No decision, plan, command, device state or saved total reads any of them, and the period and past totals are as they were.
+
+`Economics.battery_change(start_pct, end_pct, capacity_kwh, cheapest_p)` gives `battery_change_kwh`, `battery_change_gbp` and `battery_change_rate_p`, each None when it is not known. The rate is the day's cheapest import price divided by `CHARGE_STORED_SHARE` (0.948, fitted over 851 half-hour records from 5 to 22 December), so a kWh in the battery is worth what it cost to put there. `Economics.with_battery(card, change, money_partial)` counts it in `solar_benefit_gbp` and keeps the old sum as `benefit_without_battery_gbp`. The benefit is None when the change is not known, and when a late meter anchor means the money covers only part of the day. The level at midnight comes from `DailyEnergy.soc_at_midnight()`, where an anchor's battery reading now carries its own time (`soc_read_at`) and counts only within 35 minutes of midnight, else from the day's first half-hour row. The day's history row saves the three fields with `battery_start_pct` and `battery_end_pct`, so yesterday reads as it did at 23:59.
+
+`/api/status` `decision` reads its dawn figures from the published plan (`forward_plan.at_sunrise()`, with `next_sunrise()` worked to the second): `soc_at_dawn_kwh`, `soc_at_dawn_pct`, `dawn_at`, `soc_at_dawn_after_charge`, `dawn_viable` and `soc_at_dawn_basis`. The basis is "plan" when the plan ahead is fresh, not held over and reaches the next sunrise. Otherwise it is "no-charge": the manager's own projection, which leaves tonight's charge out, so its verdict is true or None and never false. That projection leaves out the 4pm to 7pm sale as well (`_sale_before()`), and between sunrise and the first forecast hour with real sun, often 10am or 11am in winter, it is still about this morning (`_manager_dawn_follows()`). In both cases the basis comes with no figure and the pages say not known yet. On nine of fourteen December mornings it would otherwise have said yes about a battery that was sold down by 7pm. `soc_at_dawn_after_charge` is true only for a fill in the cheap hours.
+
+`_shown_or_blank()` leaves one of these figures blank, and warns once, when working it out fails. A fault there would have failed the whole of `/api/status`.
+
+`/api/history` half hours carry `charge_kwh` and `discharge_kwh`, which the Dashboards energy flow needs. The page's row is now "Lasts until sunrise", with "Battery at sunrise" beside it.
+
 ## v5.153.2 - 21 December 2026
 
 `plugin_flux._forward_plan_restore()`, run in `startup()` as the step "last plan ahead" before the web page starts, puts the last run's `forward_plan.json` back on show: version 1, `available`, with slots and a summary, and made (`madeAt`) no more than `FORWARD_PLAN_KEEP_S` ago. `heldBecause` says "the plugin has just restarted" until the first pass, `_forward_plan_at` is the time it was MADE, so the half hour runs from there and not from the restart, and the existing hold in `_forward_plan_refresh()` does the rest: tried again every `FORWARD_PLAN_RETRY` seconds, replaced by the first plan that can be made. Nothing is restored when the strategy is off or not commissioned. The tariff is not looked at until the first pass, where a house no longer proven to be on Flux loses the plan. The Battery Manager states are not written at start: they still carry the plan. A missing file says nothing; a broken one is a debug line. Seen 21-Dec: restarted 19:43:39 with a plan a few minutes old in the file, "No plan" written over it at 19:45:03, a new plan at 19:45:27.
