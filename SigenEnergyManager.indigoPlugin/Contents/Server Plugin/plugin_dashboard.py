@@ -371,12 +371,9 @@ class DashboardMixin:
                 "home": {
                     "load_w": home_w,
                 },
-                "decision": self._with_dawn_outlook(store, {
+                "decision": self._with_dawn_outlook(store, fcast, dawn_dec, {
                     "action":        dec.action         if dec else "unknown",
                     "reason":        dec.reason         if dec else "",
-                    # None (JSON null) when there is no dawn forecast to judge.
-                    # A page must not read that as yes or as no.
-                    "dawn_viable":   _dawn_viable_or_none(dawn_dec),
                     # None (JSON null) when there is no forecast; the page shows a dash.
                     "soc_at_dawn_kwh": (_finite_or_none(dawn_dec.soc_at_dawn_kwh, 1)
                                         if dawn_dec else None),
@@ -603,14 +600,16 @@ class DashboardMixin:
         return Economics.with_battery(card, change,
                                       self._money_is_partial(row.get("energy_sources")))
 
-    def _with_dawn_outlook(self, store, decision):
-        """The decision block with its dawn figures read from the plan ahead.
+    def _with_dawn_outlook(self, store, fcast, dawn_dec, decision):
+        """The decision block with its dawn figures, read from the plan ahead.
 
         The manager's own projection leaves out tonight's planned charge, so it
         said the battery would be all but empty at dawn on every winter evening.
         The plan counts the charge. Where the plan cannot answer (none, held,
-        old, or not reaching the next sunrise) the manager's figure stands and
-        soc_at_dawn_basis says "no-charge". Nothing here is read by a decision.
+        old, or not reaching the next sunrise) the manager's figure is given and
+        soc_at_dawn_basis says "no-charge". Its verdict is then True when the
+        battery stays above its reserve even so, and otherwise None, never
+        False: tonight's charge is not in it. Nothing here is read by a decision.
         """
         now       = datetime.now(timezone.utc)
         capacity  = _as_float(self.pluginPrefs.get("batteryCapacityKwh"), BATTERY_CAPACITY_KWH)
@@ -634,13 +633,36 @@ class DashboardMixin:
             out["soc_at_dawn_after_charge"] = found["after_charge"]
             out["dawn_viable"]              = found["viable"]
             return out
-        kwh   = decision.get("soc_at_dawn_kwh")
+        kwh = decision.get("soc_at_dawn_kwh")
+        if kwh is not None and sunrise is not None \
+                and not self._manager_dawn_follows(sunrise, now, fcast):
+            kwh = None
         known = kwh is not None
-        out["soc_at_dawn_pct"] = (round(kwh / capacity * 100.0, 1)
-                                  if known and capacity > 0 else None)
+        lasts = known and dawn_dec.soc_at_dawn_kwh > (
+            self._policy_discharge_floor_pct() / 100.0 * capacity)
+        out["soc_at_dawn_kwh"]          = kwh
+        out["soc_at_dawn_pct"]          = (round(kwh / capacity * 100.0, 1)
+                                           if known and capacity > 0 else None)
         out["soc_at_dawn_basis"]        = "no-charge" if known else None
         out["soc_at_dawn_after_charge"] = False if known else None
+        out["dawn_viable"]              = True if lasts else None
         return out
+
+    def _manager_dawn_follows(self, sunrise, now, fcast):
+        """Whether the manager's projection runs to the dawn after `sunrise`.
+
+        The manager's dawn is the first forecast hour with real sun in it, often
+        10am or 11am in winter. Between sunrise and that hour it is still
+        projecting to this morning, so its figure is not about the next sunrise:
+        it read 30 kWh there and then fell to 10 as that hour passed.
+        """
+        # A decision can be a minute or two old, so allow for its age.
+        as_at = now - timedelta(seconds=2 * MANAGER_EVAL_INTERVAL)
+        dawns = (fcast or {}).get("_dawn_times") or {}
+        dawn = min((d for d in dawns.values() if d > as_at), default=None)
+        if dawn is None:
+            dawn = BatteryManager._fallback_dawn(as_at, as_at.astimezone(_london_tz()))
+        return abs((dawn - sunrise).total_seconds()) < 12 * 3600
 
     def get_dashboard_history(self, hours=24):
         """Return half-hourly slots for the last N hours from the SQLite store.

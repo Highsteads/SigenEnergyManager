@@ -128,16 +128,16 @@ class TestTheStatusApiAndThePage(unittest.TestCase):
     def test_the_api_sends_null_and_never_defaults_to_true(self):
         import _plugin_source
         src = _plugin_source.plugin_source()
-        self.assertTrue('"dawn_viable":   _dawn_viable_or_none(dawn_dec),' in src)
+        # With no plan to read, the web reply's verdict is Yes or nothing at all.
+        self.assertTrue('out["dawn_viable"]              = True if lasts else None' in src)
         self.assertFalse("dec.dawn_viable     if dec else True" in src)
 
     def test_the_page_draws_a_dash_for_null(self):
         with open(os.path.join(HERE, "dashboard.html"), encoding="utf-8") as f:
             page = f.read()
         # A bare truth test reads null as "No", in red.
-        self.assertFalse("d.decision.dawn_viable ?" in page)
-        self.assertTrue("d.decision.dawn_viable === true" in page)
-        self.assertTrue("d.decision.dawn_viable === false" in page)
+        self.assertFalse("dawn_viable ?" in page)
+        self.assertTrue("viable === true ? 'Yes' : viable === false ? 'No'" in page)
 
 
 class TestTheStatusLogLines(unittest.TestCase):
@@ -228,7 +228,7 @@ class TestAHeldManagerHasNoAnswer(unittest.TestCase):
         import _plugin_source
         src = _plugin_source.plugin_source()
         self.assertEqual(src.count("dawn_dec = _dawn_decision(dec, store)"), 1)
-        self.assertIn('_dawn_viable_or_none(dawn_dec)', src)
+        self.assertIn('self._with_dawn_outlook(store, fcast, dawn_dec, {', src)
         self.assertIn('_finite_or_none(dawn_dec.soc_at_dawn_kwh, 1)', src)
 
     def test_an_absent_state_is_not_shown_as_a_question_mark(self):

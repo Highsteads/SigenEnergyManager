@@ -391,6 +391,8 @@ class TestDawnOnTheStatusReply(unittest.TestCase):
         p = _status_plugin()
         p.forecast = MagicMock()
         p.forecast.latitude, p.forecast.longitude = 51.5, 0.0
+        # the manager's dawn (first useful sun) an hour after the sunrise below
+        self._first_sun(p, hours=11)
         p.latest_decision = Decision(action="self_consumption", reason="made up",
                                      soc_at_dawn_kwh=manager_kwh, dawn_viable=manager_viable)
         return p
@@ -411,6 +413,14 @@ class TestDawnOnTheStatusReply(unittest.TestCase):
 
     def _decision(self, p):
         return _status(p)["decision"]
+
+    @staticmethod
+    def _first_sun(p, **hours_from_now):
+        """What the forecast gives the manager as its dawn times."""
+        now = datetime.now(UTC)
+        p.latest_forecast_data = {"_dawn_times": {
+            str(i): now + timedelta(hours=h)
+            for i, h in enumerate(hours_from_now.values())}}
 
     def test_the_plan_is_quoted_with_its_charge_counted(self):
         p = self._plugin()
@@ -435,7 +445,8 @@ class TestDawnOnTheStatusReply(unittest.TestCase):
         self.assertEqual(got.get("soc_at_dawn_pct"), 0.8)
         self.assertEqual(got.get("soc_at_dawn_basis"), "no-charge")
         self.assertIs(got.get("soc_at_dawn_after_charge"), False)
-        self.assertIs(got["dawn_viable"], False)
+        # with tonight's charge left out there is no verdict, and never a "no"
+        self.assertIsNone(got["dawn_viable"])
 
     def test_without_a_usable_plan_the_managers_figure_stands_and_says_so(self):
         for plan in (None, self._plan(minutes_old=20),
@@ -451,6 +462,67 @@ class TestDawnOnTheStatusReply(unittest.TestCase):
         p._forward_plan_payload = self._plan()
         self._no_charge(p)
         self.assertIsNone(self._decision(p)["dawn_at"])
+
+    def _verdict(self, kwh, floor_pct=15.0, manager_viable=True):
+        p = self._plugin(manager_kwh=kwh, manager_viable=manager_viable)
+        p._policy_discharge_floor_pct = lambda dispatch_event=None: floor_pct
+        got = self._decision(p)
+        self.assertEqual(got["soc_at_dawn_basis"], "no-charge")
+        return got["dawn_viable"]
+
+    def test_lasting_with_nothing_bought_is_a_yes_whatever_the_manager_said(self):
+        # 12.4 of 40 kWh is 31%, well above a 15% reserve
+        self.assertIs(self._verdict(12.4, manager_viable=False), True)
+        self.assertIs(self._verdict(12.4, manager_viable=True), True)
+
+    def test_not_lasting_without_the_charge_is_not_known_never_no(self):
+        for manager_viable in (True, False):
+            self.assertIsNone(self._verdict(2.8, manager_viable=manager_viable))
+            self.assertIsNone(self._verdict(6.0, manager_viable=manager_viable))   # on it
+        self.assertIs(self._verdict(6.02), True)                                   # just over
+
+    def test_the_reserve_is_the_one_the_plugin_holds_the_battery_to(self):
+        self.assertIsNone(self._verdict(5.0, floor_pct=15.0))       # 12.5%
+        self.assertIs(self._verdict(5.0, floor_pct=10.0), True)
+
+    def test_between_sunrise_and_first_sun_the_managers_figure_is_not_quoted(self):
+        # the next sunrise is tomorrow's, but the manager still projects to the
+        # first useful sun of this morning, an hour off: that is today's level
+        p = self._plugin(manager_kwh=30.0, manager_viable=True)
+        self.sunrise.side_effect = lambda after, lat, lon: after + timedelta(hours=22)
+        self._first_sun(p, today=1, tomorrow=25)
+        got = self._decision(p)
+        for key in ("soc_at_dawn_kwh", "soc_at_dawn_pct", "soc_at_dawn_basis",
+                    "soc_at_dawn_after_charge", "dawn_viable"):
+            self.assertIsNone(got[key], key)
+        self.assertIsNotNone(got["dawn_at"])
+        # the plan, when it reaches that sunrise, is still quoted
+        p._forward_plan_payload = self._plan()
+        self.sunrise.side_effect = lambda after, lat, lon: after + timedelta(hours=10)
+        self.assertEqual(self._decision(p)["soc_at_dawn_basis"], "plan")
+
+    def _basis(self, sunrise_h, **first_sun_h):
+        p = self._plugin(manager_kwh=12.4)
+        self.sunrise.side_effect = lambda after, lat, lon: after + timedelta(hours=sunrise_h)
+        self._first_sun(p, **first_sun_h)
+        return self._decision(p)["soc_at_dawn_basis"]
+
+    def test_the_managers_figure_must_run_to_the_dawn_after_that_sunrise(self):
+        self.assertEqual(self._basis(0.2, today=1.5), "no-charge")        # before sunrise
+        self.assertEqual(self._basis(22, tomorrow=23.5), "no-charge")     # in the evening
+        self.assertIsNone(self._basis(10, two_days_off=35))               # a dull day ahead
+        # first sun a minute ago: the decision in hand may be from before it
+        self.assertIsNone(self._basis(22, today=-1 / 60, tomorrow=23.5))
+        self.assertEqual(self._basis(22, today=-10 / 60, tomorrow=23.5), "no-charge")
+
+    def test_with_no_forecast_dawn_the_managers_own_fallback_is_judged(self):
+        p = self._plugin()
+        p.latest_forecast_data = {}
+        self.sunrise.side_effect = lambda after, lat, lon: after + timedelta(hours=22)
+        for hours, basis in ((1, None), (21, "no-charge")):
+            with patch.object(plugin.BatteryManager, "_fallback_dawn",
+                              side_effect=lambda now, local: now + timedelta(hours=hours)):
+                self.assertEqual(self._decision(p)["soc_at_dawn_basis"], basis, hours)
 
     def test_a_paused_manager_shows_nothing_rather_than_an_old_plan(self):
         p = self._plugin()
@@ -486,14 +558,24 @@ class TestHistorySlots(unittest.TestCase):
 
 
 class TestThePluginsOwnPage(unittest.TestCase):
+    """The words. tests/test_dashboard_sunrise_rows.py runs the script itself."""
 
-    def test_the_sunrise_row_says_what_is_in_its_figure(self):
+    @classmethod
+    def setUpClass(cls):
         path = os.path.join(os.path.dirname(os.path.abspath(plugin.__file__)), "dashboard.html")
         with open(path, encoding="utf-8") as fh:
-            page = fh.read()
-        self.assertIn(">Battery at sunrise</span>", page)
-        self.assertIn("basis === 'no-charge' ? \", not counting tonight's charge\"", page)
-        self.assertIn("soc_at_dawn_after_charge === true ? ', after the planned charge'", page)
+            cls.page = fh.read()
+
+    def test_the_two_rows_and_their_small_line_are_there(self):
+        self.assertIn(">Lasts until sunrise</span>", self.page)
+        self.assertIn(">Battery at sunrise</span>", self.page)
+        self.assertIn('id="dec-dawn-when"', self.page)
+        self.assertNotIn("Dawn viable", self.page)
+
+    def test_each_case_has_its_words(self):
+        for words in ("after the 2am charge", "even without tonight's charge",
+                      "without tonight's charge it would be ", "not known yet"):
+            self.assertIn(words, self.page)
 
 
 if __name__ == "__main__":

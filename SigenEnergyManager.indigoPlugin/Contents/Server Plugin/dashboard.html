@@ -253,6 +253,7 @@ header h1{
 }
 .reason{font-size:11px;color:var(--text-secondary);line-height:1.5;margin-top:6px;word-break:break-word}
 .dawn-ok{color:var(--on-color)}
+.dl-note{font-size:11px;color:var(--text-secondary);text-align:right;margin-top:-6px}
 .dawn-warn{color:var(--bad)}
 .self-suff-bar{height:8px;background:var(--off-color);border-radius:4px;margin-top:6px;overflow:hidden}
 .self-suff-fill{height:100%;background:var(--on-color);border-radius:4px;transition:width .4s}
@@ -547,13 +548,14 @@ header h1{
       <div id="action-badge" class="action-badge action-unknown" data-help-title="Current action" data-help="Self Consumption = standard mode. Solar overflow = exporting daytime PV surplus. Night Export = flood-prevention pre-drain before a sunny day. Starting Import = grid charging now (rare on Tracker). Import Scheduled = will charge at the next cheap window.">&#8212;</div>
       <div class="dl">
         <div class="dl-item">
-          <span class="dk" data-help-title="Dawn viable" data-help="Will the battery stay above its reserve until the next sunrise? Read from the plan ahead, which counts any charge it means to buy. When the plan does not reach sunrise, this is the manager&#8217;s own answer, which leaves out tonight&#8217;s charge.">Dawn viable</span>
+          <span class="dk" data-help-title="Lasts until sunrise" data-help="Will the battery stay above its reserve until the sun next comes up? When the plan ahead reaches that sunrise, the answer counts any charge it means to buy. When it does not, this says Yes only if the battery would last with nothing bought tonight, and otherwise that it is not known yet.">Lasts until sunrise</span>
           <span class="dv" id="dec-dawn">&#8212;</span>
         </div>
         <div class="dl-item">
-          <span class="dk" data-help-title="Battery at sunrise" data-help="What the battery should hold at the next sunrise. Read from the plan ahead, including any charge it means to buy. When the plan does not reach sunrise, this is the manager&#8217;s own estimate, which leaves out tonight&#8217;s charge, and it says so.">Battery at sunrise</span>
+          <span class="dk" data-help-title="Battery at sunrise" data-help="What the battery should hold when the sun next comes up, from the plan ahead, with any charge it means to buy counted. When the plan does not reach that sunrise, the figure is the manager&#8217;s own sum, which leaves tonight&#8217;s charge out, and the line underneath says so. For a while after sunrise there may be no figure, shown as a dash.">Battery at sunrise</span>
           <span class="dv" id="dec-soc-dawn">&#8212;</span>
         </div>
+        <div class="dl-note" id="dec-dawn-when" hidden></div>
       </div>
       <div class="reason" id="dec-reason">&#8212;</div>
     </section>
@@ -622,6 +624,49 @@ function fmtKw(w) {
   return (w / 1000).toFixed(2) + ' kW';
 }
 function fmtKwh(v) { return v !== null && v !== undefined ? v.toFixed(1) + ' kWh' : '—'; }
+
+// "8:29am", by the clock in the house whatever the browser is set to.
+function houseTime(iso) {
+  const ms = Date.parse(iso || '');
+  if (!isFinite(ms)) return '';
+  const part = {};
+  new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/London', hourCycle: 'h23',
+    hour: '2-digit', minute: '2-digit' }).formatToParts(new Date(ms))
+    .forEach(p => { part[p.type] = Number(p.value); });
+  const h = part.hour, m = part.minute;
+  return ((h % 12) || 12) + (m ? ':' + String(m).padStart(2, '0') : '') + (h < 12 ? 'am' : 'pm');
+}
+
+// "Lasts until sunrise" and "Battery at sunrise". The basis says where the
+// figure came from: "plan" counts the charges the plan means to buy, and
+// "no-charge" is the manager's own sum, which leaves tonight's charge out.
+function sunriseRows(dec) {
+  const DASH = '\u2014';
+  const basis = dec.soc_at_dawn_basis, kwh = dec.soc_at_dawn_kwh;
+  const viable = dec.dawn_viable;
+  const rows = {
+    lasts: viable === true ? 'Yes' : viable === false ? 'No' : basis ? 'not known yet' : DASH,
+    tone:  viable === true ? 'dawn-ok' : viable === false ? 'dawn-warn' : '',
+    value: DASH,
+    note:  ''
+  };
+  if (!basis || kwh === null || kwh === undefined) return rows;
+  const pct = dec.soc_at_dawn_pct;
+  const amount = fmtKwh(kwh) + (typeof pct === 'number' ? ', ' + Math.round(pct) + '%' : '');
+  const at = houseTime(dec.dawn_at);
+  const note = after => [at ? 'at ' + at : '', after].filter(Boolean).join(', ');
+  if (basis === 'plan') {
+    rows.value = amount;
+    rows.note  = note(dec.soc_at_dawn_after_charge === true ? 'after the 2am charge' : '');
+  } else if (viable === true) {
+    rows.value = amount;
+    rows.note  = note("even without tonight's charge");
+  } else {
+    rows.value = 'not known yet';
+    rows.note  = "without tonight's charge it would be " + amount;
+  }
+  return rows;
+}
 
 function setDots(leg, watts, forwardPositive) {
   const fwd = document.getElementById('dot-' + leg + '-fwd');
@@ -868,22 +913,14 @@ function update(d) {
   badge.textContent = ACTION_LABELS[action] || action;
   badge.className   = 'action-badge ' + (ACTION_CLASS[action] || 'action-unknown');
   if (d.decision) {
+    const dawn   = sunriseRows(d.decision);
     const dawnEl = document.getElementById('dec-dawn');
-    // null = the plugin has no dawn forecast to judge (5.145.2). A bare truth
-    // test drew that as a red "No".
-    const dawnYes = d.decision.dawn_viable === true;
-    const dawnNo  = d.decision.dawn_viable === false;
-    dawnEl.textContent  = dawnYes ? 'Yes' : dawnNo ? 'No' : '—';
-    dawnEl.className    = 'dv' + (dawnYes ? ' dawn-ok' : dawnNo ? ' dawn-warn' : '');
-    // soc_at_dawn_kwh can arrive null (non-finite -> JSON null via _json_safe);
-    // fmtKwh is null-safe, so this no longer throws and aborts the whole render.
-    // The basis says whether a planned charge is in the figure.
-    const dawnKwh  = d.decision.soc_at_dawn_kwh;
-    const basis    = d.decision.soc_at_dawn_basis;
-    const dawnNote = dawnKwh === null || dawnKwh === undefined ? ''
-      : basis === 'no-charge' ? ", not counting tonight's charge"
-      : d.decision.soc_at_dawn_after_charge === true ? ', after the planned charge' : '';
-    document.getElementById('dec-soc-dawn').textContent = fmtKwh(dawnKwh) + dawnNote;
+    dawnEl.textContent  = dawn.lasts;
+    dawnEl.className    = 'dv' + (dawn.tone ? ' ' + dawn.tone : '');
+    document.getElementById('dec-soc-dawn').textContent = dawn.value;
+    const whenEl = document.getElementById('dec-dawn-when');
+    whenEl.textContent  = dawn.note;
+    whenEl.hidden       = !dawn.note;
     document.getElementById('dec-reason').textContent   = d.decision.reason || '—';
   }
 
