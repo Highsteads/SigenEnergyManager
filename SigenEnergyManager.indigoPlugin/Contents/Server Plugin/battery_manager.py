@@ -11,8 +11,10 @@
 #              3.18: Claude Fable 5.2, 10-11-2026
 #              3.19: Claude Fable 5.2, 10-12-2026 (clip check: the tracking
 #              factor may raise the forecast, never lower it)
-#              3.20-3.21: Claude Opus 5.6, 24-12-2026
-# Version:     3.21
+#              3.20-3.22: Claude Opus 5.6, 24-12-2026
+# Version:     3.22
+# 3.22 - ON AGILE A FULL BATTERY IS TOPPED UP ONLY WHEN IT HAS ROOM for AGILE_TOP_UP_KWH. A dull
+#       day is short by more than the battery holds, so a one-minute charge began every ten.
 # 3.21 - ON AGILE, 6AM TO 4PM, THE REST OF TODAY COMES FIRST (rest_of_today) and tomorrow waits
 #       for its prices (import_waits). Until dawn it counted the whole day's need, what had been
 #       used already included, and could buy only before dawn: noon, on a dull day. Then it
@@ -484,6 +486,10 @@ LATEST_DAWN_HOUR = 12
 # and tomorrow's prices are out by then.
 AGILE_MORNING_HOUR = 6
 AGILE_PEAK_HOUR = 16
+# A charge stops at 98%, and a dull day is short by more than the battery holds. So on
+# Agile, once full, it is topped up only when it has room for this much (kWh).
+FULL_BATTERY_PCT = 98.0
+AGILE_TOP_UP_KWH = 2.0
 
 # v3.10 — hysteresis on the ENGAGE side of the physics gate. The gate asks whether
 # today's remaining solar exceeds the room left in the battery; sitting on that
@@ -2336,7 +2342,7 @@ class BatteryManager:
         battery_kwh = snapshot.current_soc_pct / 100.0 * snapshot.capacity_kwh
         target_kwh  = (battery_kwh + balance.import_kwh
                        + max(0.0, float(balance.drawn_before_dawn_kwh or 0.0)))
-        return min(98.0, target_kwh / max(1.0, snapshot.capacity_kwh) * 100.0 + 2.0)
+        return min(FULL_BATTERY_PCT, target_kwh / max(1.0, snapshot.capacity_kwh) * 100.0 + 2.0)
 
     def _check_cheap_window_fallback(self, snapshot: ManagerSnapshot,
                                      balance: SufficiencyBalance) -> Optional[Decision]:
@@ -2825,6 +2831,25 @@ class BatteryManager:
                 dawn_viable     = True,
                 soc_at_dawn_kwh = balance.battery_at_dawn_kwh,
             )
+        # Full, or nearly: the day is short by more than the battery holds, and every
+        # few minutes it had dropped a tenth of a per cent and was charged for a minute.
+        # A battery under its power-cut reserve is never kept waiting.
+        least = AGILE_TOP_UP_KWH / 2.0 if snapshot.import_pending else AGILE_TOP_UP_KWH
+        if (target_soc >= FULL_BATTERY_PCT
+                and self._room_at(snapshot, target_soc, start_dt) < least
+                and (purpose == "tomorrow"
+                     or snapshot.current_soc_pct >= snapshot.dawn_target_pct)):
+            return Decision(
+                action          = ACTION_SELF_CONSUMPTION,
+                reason          = (
+                    f"{_refill_word(balance, capital=True)} is short by "
+                    f"{balance.import_kwh:.1f} kWh, and the battery is at "
+                    f"{snapshot.current_soc_pct:.0f}%. A charge stops at "
+                    f"{FULL_BATTERY_PCT:.0f}%, so it is topped up when it has room for "
+                    f"{AGILE_TOP_UP_KWH:.0f} kWh"),
+                dawn_viable     = True,
+                soc_at_dawn_kwh = balance.battery_at_dawn_kwh,
+            )
         if purpose == "reserve":
             head = "Reserve short"
             tail = f" to hold {snapshot.dawn_target_pct:.0f}% at dawn"
@@ -2854,6 +2879,14 @@ class BatteryManager:
             import_kwh     = round(need_grid, 2),
             import_purpose = purpose,
         )
+
+    def _room_at(self, snapshot: ManagerSnapshot, target_soc: float, when: datetime) -> float:
+        """kWh the battery could take at that time, before it reaches target_soc."""
+        room = (target_soc - snapshot.current_soc_pct) / 100.0 * snapshot.capacity_kwh
+        if when > snapshot.now:
+            room += self._estimate_consumption_until(
+                snapshot.now, when, snapshot.consumption_profile, snapshot.day_profiles)
+        return max(0.0, room)
 
     @staticmethod
     def _agile_last_night_low(tariff: TariffData, now: datetime) -> Optional[float]:

@@ -155,9 +155,10 @@
 #              Claude Opus 5.6 (5.154.4 - log line only: on Flux, Go and fixed tariffs the tariff line gives the price now and no longer says tomorrow's is not published);
 #              Claude Opus 5.6 (5.155.0 - money by the half hour, credits on their free hour, live figures in weak light; for show only);
 #              Claude Opus 5.6 (5.155.1 - a dull day keeps its morning; the device's battery at sunrise comes from the plan ahead);
-#              Claude Opus 5.6 (5.155.2 - on Agile the rest of today is planned first, and tomorrow waits for its prices)
+#              Claude Opus 5.6 (5.155.2 - on Agile the rest of today is planned first, and tomorrow waits for its prices);
+#              Claude Opus 5.6 (5.155.3 - on Agile a full battery is topped up only when it has room for 2 kWh)
 # Date:        24-12-2026 UK
-# Version:     5.155.2
+# Version:     5.155.3
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of

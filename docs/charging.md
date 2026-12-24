@@ -50,6 +50,8 @@ Agile's price changes every half hour. When tomorrow will fall short, the plugin
 
 From 6am to 4pm it looks after the rest of today first. If the battery and the sun to come will not last until midnight, it charges at the cheapest time before 4pm, when the dear evening hours begin, as long as that costs less than the hours it would save you buying. Tomorrow waits until its prices are out, at about 4pm, unless the afternoon is as cheap as the cheapest part of the night before. If the battery is due to fall below its power-cut reserve, it is still charged before the sun takes over.
 
+After a very dull day tomorrow can need more than the battery holds. Once it is charged to 98%, it is topped up only when the house has made room for about 2 kWh, not every few minutes.
+
 A charge begun in the daytime stops at 4pm, even if the battery is cold and has not taken all of it.
 
 It buys the reserve the same way, in the cheapest run of half hours before dawn, so the battery still holds the reserve when the sun comes up.

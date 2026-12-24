@@ -3,9 +3,10 @@
 # Filename:    test_agile_morning.py
 # Description: On Agile, from 6am to 4pm, the rest of today is planned first, and tomorrow
 #              waits for its own prices. Until the sun took over (noon at the latest, on
-#              a dull day) the plan used to count the whole day's need, what the house had already used
-#              included, and could only buy before noon. At 11am with 45% in the
-#              battery it was 9 kWh short by that sum and 1 kWh short in truth.
+#              a dull day) the plan used to count the whole day's need, what the
+#              house had already used included, and could only buy before noon. At
+#              11am with 45% in the battery it was 13 kWh short by that sum and 1 kWh
+#              short in truth.
 #              Prices and hourly sun are made up; the house uses a flat 1 kWh an hour.
 # Author:      CliveS & Claude Opus 5.6
 # Date:        24-12-2026
@@ -348,7 +349,7 @@ class TestTomorrowWaitsForItsPrices(unittest.TestCase):
         self.assertEqual(got.action, bm.ACTION_SCHEDULE_IMPORT)
 
 
-def _walk(first, last, soc, today, slots, tomorrow=None, step=5):
+def _walk(first, last, soc, today, slots, tomorrow=None, step=5, **fields):
     """The house through a day: what was bought when, and each change of plan.
 
     A plain model of the executor: a start charges at 10 kW to its target, a queued
@@ -359,8 +360,9 @@ def _walk(first, last, soc, today, slots, tomorrow=None, step=5):
     end     = datetime.fromisoformat(f"{DAY} {last}").replace(tzinfo=LONDON)
     kwh, target, plans, bought = soc / 100 * 35.0, None, [], []
     while now < end:
-        extra = {} if tomorrow is None else {
-            "corrected_tomorrow_kwh": sum(tomorrow.values()) / 1000.0}
+        extra = dict(fields)
+        if tomorrow is not None:
+            extra["corrected_tomorrow_kwh"] = sum(tomorrow.values()) / 1000.0
         snap  = _snap(now.strftime("%Y-%m-%d %H:%M"), kwh / 35.0 * 100, today=today, slots=slots,
                       import_pending=bool(target or (plans and plans[-1])), **extra)
         got   = bm.BatteryManager().evaluate(snap)

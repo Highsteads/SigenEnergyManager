@@ -2,7 +2,7 @@
 
 **Runs a Sigenergy solar battery from Indigo, so the house buys as little from the grid as it can.**
 
-**Version:** 5.155.2 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
+**Version:** 5.155.3 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
 
 **[Read the full guide](https://highsteads.github.io/SigenEnergyManager/)** — setting up, how it decides what the battery does, and what to do when something goes wrong.
 
@@ -54,6 +54,8 @@ My [Dashboards plugin](https://github.com/Highsteads/Dashboards) reads this plug
 The [full guide](https://highsteads.github.io/SigenEnergyManager/) goes through each step, explains every setting, and covers what to do if something does not work.
 
 ## What's new
+
+**5.155.3 (24 December 2026)** - On Octopus Agile, a battery that is as full as the plugin will charge it is no longer charged for a minute or so every ten minutes. After a very dull day tomorrow can be short by more than the battery holds, so the plugin always wanted a little more, and started again each time the house had used a tenth of a per cent. It now waits until there is room for 2 units. On this autumn's prices it costs about the same, at worst about £1 more over 84 days. It was seen in the check of 5.155.2, which tried single moments and one-off charges but did not count how often a charge began. Nothing changes on any other tariff.
 
 **5.155.2 (24 December 2026)** - On Octopus Agile, the plugin now plans the rest of today before it thinks of tomorrow. In the morning it had been counting the whole day's electricity, what the house had already used included, so at 11am on a dull day with the battery at 45% it could buy about 13 units when one would do. It also could not wait for the hours just after noon, which are often the cheapest left. From 6am to 4pm it now works out what the house still needs before midnight, and buys that at the cheapest time before 4pm, if that costs less than the hours it would save you buying. Tomorrow's electricity waits until its own prices are out, at about 4pm, unless the afternoon is as cheap as the night before. A battery that would fall below its power-cut reserve is still charged before the sun takes over. Nothing changes on any other tariff.
 
