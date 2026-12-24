@@ -156,9 +156,10 @@
 #              Claude Opus 5.6 (5.155.0 - money by the half hour, credits on their free hour, live figures in weak light; for show only);
 #              Claude Opus 5.6 (5.155.1 - a dull day keeps its morning; the device's battery at sunrise comes from the plan ahead);
 #              Claude Opus 5.6 (5.155.2 - on Agile the rest of today is planned first, and tomorrow waits for its prices);
-#              Claude Opus 5.6 (5.155.3 - on Agile a full battery is topped up only when it has room for 2 kWh)
+#              Claude Opus 5.6 (5.155.3 - on Agile a full battery is topped up only when it has room for 2 kWh);
+#              Claude Opus 5.6 (5.156.0 - Octopus's closed bills, read once a day, at /api/bills)
 # Date:        24-12-2026 UK
-# Version:     5.155.3
+# Version:     5.156.0
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of
@@ -363,6 +364,7 @@ from octopus_api      import (OctopusAPI,
                               TARIFF_UNKNOWN,  # noqa: F401  (used by the methods in plugin_accounting.py)
                               GAS_KWH_PER_M3)
 from octopus_api      import SAVING_SESSION_TURN_DOWN, SAVING_SESSION_HAPPY_HOUR  # noqa: F401  (used by the methods in plugin_events.py)
+from octopus_api      import NOT_ASKED as _OCTOPUS_NOT_ASKED  # noqa: F401  (used by the methods in plugin_events.py)
 from octopus_api      import octopoints_to_pence as _points_to_pence  # noqa: F401  (used by the methods in plugin_menus.py)
 from octopus_api      import fixed_tou_window  # noqa: F401  (used by the methods in plugin_manager.py)
 from octopus_api      import carry_slots_forward_one_day  # noqa: F401  (used by the methods in plugin_tariffs.py)
@@ -495,6 +497,13 @@ try:
     import free_hour_credits as _fh_credits
 except Exception:                           # noqa: BLE001
     _fh_credits = None
+
+# What Octopus really billed, for /api/bills. Pure module, for show only; a missing
+# one means no bills are shown, never a plugin that will not start.
+try:
+    import bills as _bills
+except Exception:                           # noqa: BLE001
+    _bills = None
 
 # ============================================================
 # Constants
@@ -874,6 +883,12 @@ SAVING_SESSIONS_SOON_HOURS    = 2.0   # how far ahead counts as imminent
 # day"; four times a day costs two small requests each and means a credit posted
 # in the morning shows the same day.
 FREE_HOUR_CHECK_INTERVAL      = 6 * 3600
+# What Octopus billed: kept in this file, owner-only, for /api/bills. The worker looks
+# every six hours and asks Octopus once a day (bills.READ_EVERY_S), so a day that failed
+# is tried again six hours later. The first look waits until the start is over.
+BILLS_FILE           = "octopus_bills.json"
+BILLS_CHECK_INTERVAL = 6 * 3600
+BILLS_START_WAIT     = 120
 # Review 06-12-2026 (finding 77): how often a Pushover that did not go is tried
 # again. Half an hour, so a message held through quiet hours arrives soon after
 # they end, and a Pushover plugin that is off logs two lines an hour, not 360.
@@ -1158,7 +1173,9 @@ def _write_private_text(path, text):
     then set again in case the umask or an old file said otherwise), under a
     name of its own, and moved into place whole. open() followed by chmod left
     it readable by every account on the Mac for a moment, and writing over a
-    file that already existed kept that file's wider mode. Raises OSError.
+    file that already existed kept that file's wider mode. One write may take only
+    part of the text (a disk that is nearly full), so it goes on until all of it is
+    out, and a file cut short never takes the place of a good one. Raises OSError.
     """
     tmp = f"{path}.{os.getpid()}.new"
     try:
@@ -1169,7 +1186,12 @@ def _write_private_text(path, text):
     try:
         try:
             os.fchmod(fd, 0o600)
-            os.write(fd, str(text).encode("utf-8"))
+            left = str(text).encode("utf-8")
+            while left:
+                written = os.write(fd, left)
+                if not written:
+                    raise OSError("nothing more could be written")
+                left = left[written:]
             os.fsync(fd)
         finally:
             os.close(fd)
@@ -3145,6 +3167,14 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
     # Serialises load-modify-save of free_hour_credits.json: the tick's daily check
     # and the end of a Happy Hour import can both write it.
     _free_hour_lock = threading.Lock()
+
+    # What Octopus billed, as octopus_bills.json holds it; None until first wanted. A
+    # change makes a new book and swaps it in, so a reader needs no lock to use one.
+    # The lock is for the first read of the file, which a web request and the daily
+    # worker can both want. Nothing that decides reads either.
+    _bills_kept    = None
+    _bills_lock    = threading.Lock()
+    _bills_warned  = False          # the file cannot be opened, and the log has said so
     """SigenEnergyManager Indigo Plugin.
 
     Manages a Sigenergy solar/battery system with self-sufficiency as the
@@ -4458,6 +4488,14 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
             if now - self.store.get("last_free_hour_check", 0.0) >= FREE_HOUR_CHECK_INTERVAL:
                 self._check_free_hour_credits()
                 self.store["last_free_hour_check"] = now
+
+        # 10c-ii. What Octopus billed, for /api/bills. For show only, so all of it is
+        # done on a worker: this pass looks at the clock and no more.
+        with stage("Octopus bills", now, "last_bills_check", BILLS_CHECK_INTERVAL):
+            last_check = self.store.setdefault(
+                "last_bills_check", now - BILLS_CHECK_INTERVAL + BILLS_START_WAIT)
+            if now - last_check >= BILLS_CHECK_INTERVAL and self._start_bills_read():
+                self.store["last_bills_check"] = now
 
         # 10d. A Pushover that did not go (quiet hours, the Pushover plugin off)
         # and cannot be written again is tried again here (review 06-12-2026,

@@ -5,7 +5,12 @@
 #              and historical consumption profile for overnight drain prediction
 # Author:      CliveS & Claude Opus 4.8; 1.9 to 1.11 Claude Fable 5.2
 # Date:        02-10-2026; 1.9 to 1.11 06-12-2026
-# Version:     1.11 (06-12-2026: how a Happy Hour booking error is read, see below)
+# Version:     1.12 (24-12-2026: the closed statements can be read, see below)
+#
+# v1.12 (24-12-2026, Claude Opus 5.6) — get_statements gives the account's newest
+#   closed statements with their charge lines, for /api/bills. For show only: it
+#   stands aside when the hour's requests run high, never drops the sign-in that
+#   the price reads share, and is given up after STATEMENT_DEADLINE.
 #
 # v1.11 (06-12-2026) — deep review, batch I and its audit. How a Happy Hour
 #   booking error is read, as it stands now (this replaces what 1.9 and 1.10 say
@@ -126,6 +131,24 @@ KRAKEN_GRAPHQL    = "https://api.oegb-kraken.energy/v1/graphql/"
 # unchanged against this one — no separate auth step needed.
 KRAKEN_GRAPHQL_BACKEND = "https://api.backend.octopus.energy/v1/graphql/"
 REQUEST_TIMEOUT   = 15   # seconds
+
+# The closed statements with every line on them. Change nothing in this query without
+# trying it: Octopus refuses the whole of a query with one field wrong.
+STATEMENT_QUERY = """query($a:String!,$n:Int!){account(accountNumber:$a){
+ bills(first:$n){edges{node{__typename id billType fromDate toDate issuedDate
+  ... on StatementType{status isFinal openingBalance closingBalance
+    totalCharges{grossTotal} totalCredits{grossTotal}
+    transactions(first:100){pageInfo{hasNextPage} edges{node{__typename id title postedDate isReversed
+      amounts{grossDetails{amount} taxDetails{amount}}
+      ... on Charge{isExport consumption{startDate endDate quantity unit usageCost supplyCharge}}}}}}}}}}}"""
+
+# get_statements answers this when it stood aside for calls that matter more. It is no
+# failure of Octopus's, so nobody is to be told of one.
+NOT_ASKED = object()
+
+# How long get_statements may take from start to end, in seconds. REQUEST_TIMEOUT is for
+# each wait by itself, so a reply that comes a few bytes at a time never runs into it.
+STATEMENT_DEADLINE = 60
 
 # Cache TTLs
 RATES_CACHE_TTL       = 1800   # 30 min - rates change daily but check frequently for tomorrow
@@ -1629,6 +1652,100 @@ class OctopusAPI:
                         "amount_p": amount, "title": n.get("title") or "",
                         "reason": n.get("reasonCode") or "", "note": n.get("note") or "",
                         "reversed": bool(n.get("isReversed"))})
+        return out
+
+    def get_statements(self, first=6):
+        """The account's newest CLOSED statements as Octopus sends them, or None on failure.
+
+        For /api/bills (bills.py reads them). They hold ids, so a caller keeps only
+        what bills.read_statement takes out. [] means Octopus answered and has closed
+        none. None means it could not be read, or that a statement came with only part
+        of its lines, which would read as a smaller bill.
+
+        For show only, so it gives way to everything that is not: it does not ask when
+        the hour's requests are near the soft limit (NOT_ASKED), and a refusal leaves the
+        shared sign-in alone. What went wrong is said at debug, by its code and never by
+        Octopus's own words, which can name the account.
+
+        The asking is done on a thread of its own, which is left behind when
+        STATEMENT_DEADLINE is up. It then ends itself at the next piece that arrives.
+        """
+        if not self.api_key or not self.account_id:
+            return None
+        answer, late = [], threading.Event()
+
+        def ask():
+            try:
+                answer.append(self._read_statements(first, late))
+            except Exception as e:                      # noqa: BLE001
+                self.logger.debug(f"Statements error: {type(e).__name__}")
+                answer.append(None)
+
+        asker = threading.Thread(target=ask, name="SigenStatements", daemon=True)
+        asker.start()
+        asker.join(STATEMENT_DEADLINE)
+        if not answer:
+            late.set()
+            self.logger.debug(f"Statements: no whole reply in {STATEMENT_DEADLINE} seconds")
+            return None
+        return answer[0]
+
+    def _read_statements(self, first, late):
+        """The asking itself, for get_statements only. `late` is set once nobody waits."""
+        cutoff = time.time() - self._RATE_LIMIT_WINDOW
+        if sum(1 for t in self._request_log if t >= cutoff) >= self._RATE_LIMIT_WARN - 2:
+            self.logger.debug("Statements not asked for: too many requests this hour")
+            return NOT_ASKED
+        token = self._get_kraken_token()
+        if not token or late.is_set() or not self._record_request():
+            return None
+        query = json.dumps({"query": STATEMENT_QUERY,
+                            "variables": {"a": self.account_id, "n": int(first)}})
+        try:
+            response = requests.post(
+                KRAKEN_GRAPHQL, data=query.encode(),
+                headers={"Content-Type": "application/json",
+                         "Authorization": f"JWT {token}"},
+                timeout=REQUEST_TIMEOUT, stream=True)
+            try:
+                if not response.ok:
+                    self.logger.debug(f"Statements: HTTP {response.status_code}")
+                    return None
+                body = b""
+                for piece in response.iter_content(1024):
+                    if late.is_set():
+                        return None
+                    body += piece
+            finally:
+                response.close()
+            payload = json.loads(body)
+        except (requests.RequestException, ValueError) as e:
+            self.logger.debug(f"Statements error: {type(e).__name__}")
+            return None
+        payload = payload if isinstance(payload, dict) else {}
+        if payload.get("errors"):
+            # A partial answer would read as a bill with no lines, so any error is a failure.
+            code = ""
+            try:
+                code = str(payload["errors"][0]["extensions"]["errorCode"])
+            except (KeyError, IndexError, TypeError):
+                pass
+            self.logger.debug(f"Statements refused: {code or 'no code given'}")
+            return None
+        edges = (((payload.get("data") or {}).get("account") or {})
+                 .get("bills") or {}).get("edges")
+        if edges is None:
+            return None
+        out = []
+        for edge in edges:
+            node = (edge or {}).get("node") or {}
+            if node.get("__typename") != "StatementType" or node.get("status") != "CLOSED":
+                continue
+            lines = node.get("transactions") or {}
+            if lines.get("edges") is None or (lines.get("pageInfo") or {}).get("hasNextPage"):
+                self.logger.debug("Statements: one came without all its lines")
+                return None
+            out.append(node)
         return out
 
     def get_import_rate_at(self, when_utc):

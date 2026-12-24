@@ -2,7 +2,7 @@
 
 **Runs a Sigenergy solar battery from Indigo, so the house buys as little from the grid as it can.**
 
-**Version:** 5.155.3 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
+**Version:** 5.156.0 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
 
 **[Read the full guide](https://highsteads.github.io/SigenEnergyManager/)** — setting up, how it decides what the battery does, and what to do when something goes wrong.
 
@@ -54,6 +54,8 @@ My [Dashboards plugin](https://github.com/Highsteads/Dashboards) reads this plug
 The [full guide](https://highsteads.github.io/SigenEnergyManager/) goes through each step, explains every setting, and covers what to do if something does not work.
 
 ## What's new
+
+**5.156.0 (24 December 2026)** - **Your closed bills from Octopus.** Once a day the plugin now reads your closed bills and keeps them, so that the Dashboards plugin can show what Octopus really charged beside what this plugin worked out for the same days. Other software can read them at `/api/bills`. A bill that Octopus splits over two statements, changes the price inside or makes again still comes out as one bill, and one that is not finished says what it waits for. The file that holds them has no account or meter number in it and only the Mac account that runs Indigo can open it. If Octopus does not answer, the last copy stays and the plugin asks again six hours later. Nothing about the battery has changed.
 
 **5.155.3 (24 December 2026)** - On Octopus Agile, a battery that is as full as the plugin will charge it is no longer charged for a minute or so every ten minutes. After a very dull day tomorrow can be short by more than the battery holds, so the plugin always wanted a little more, and started again each time the house had used a tenth of a per cent. It now waits until there is room for 2 units. On this autumn's prices it costs about the same, at worst about £1 more over 84 days. It was seen in the check of 5.155.2, which tried single moments and one-off charges but did not count how often a charge began. Nothing changes on any other tariff.
 

@@ -1012,6 +1012,109 @@ class OctopusEventsMixin:
                 level="WARNING")
             return 0
 
+    # ── What Octopus billed ──────────────────────────────────────────────────
+    # bills.py reads the statements; this is only the wiring: the file, the daily
+    # call on a thread of its own, and one line in the log when it cannot be read.
+    # Nothing here is read by anything that decides, and nothing waits for it.
+
+    def _bills_path(self):
+        return os.path.join(self.data_dir, BILLS_FILE)
+
+    def _bills_book(self):
+        """Every bill seen so far. Read from the file once, then from memory. None while
+        the file is there and cannot be opened: then nothing may be written over it."""
+        if self._bills_kept is not None:
+            return self._bills_kept
+        with self._bills_lock:
+            if self._bills_kept is None:
+                self._bills_kept = self._load_bills()
+            return self._bills_kept
+
+    def _load_bills(self):
+        """The file's record, a new one if there is none, or None if it is to be tried again.
+
+        Only a file that was read and is no record is put aside. A fault in opening it (too
+        many files open, a disk that is slow to wake) says nothing about what it holds, and
+        it may hold bills older than Octopus still lists.
+        """
+        path = self._bills_path()
+        try:
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    book = _bills.open_book(json.load(fh))
+            except FileNotFoundError:
+                book = _bills.new_book()
+            except ValueError as exc:
+                aside, number = f"{path}.unreadable", 1
+                while os.path.lexists(aside):           # an earlier one is not written over
+                    number += 1
+                    aside = f"{path}.unreadable-{number}"
+                os.rename(path, aside)
+                log(f"[Bills] The record of Octopus's bills could not be read "
+                    f"({type(exc).__name__}), so a new one is started. The old one is kept "
+                    f"as {os.path.basename(aside)}.", level="WARNING")
+                book = _bills.new_book()
+        except OSError as exc:
+            if not self._bills_warned:
+                self._bills_warned = True
+                log(f"[Bills] The record of Octopus's bills could not be opened "
+                    f"({type(exc).__name__}). It is left as it is and tried again, and no "
+                    f"bills are shown until then.", level="WARNING")
+            return None
+        self._bills_warned = False
+        return book
+
+    def _start_bills_read(self):
+        """Ask on a worker. False while the last one is still running."""
+        worker = getattr(self, "_bills_worker", None)
+        if worker is not None and worker.is_alive():
+            return False
+        worker = threading.Thread(target=self._read_bills, name="SigenBills", daemon=True)
+        self._bills_worker = worker
+        worker.start()
+        return True
+
+    def _read_bills(self):
+        """The worker: whatever goes wrong in it stops here."""
+        try:
+            self._read_bills_if_due()
+        except Exception as exc:                        # noqa: BLE001
+            log(f"[Bills] The check of Octopus's bills stopped on a fault "
+                f"({type(exc).__name__}). Nothing else uses it, and it runs again in "
+                f"six hours.", level="WARNING")
+
+    def _read_bills_if_due(self):
+        """Ask Octopus once a day, keep what it says, and save it. A failure leaves the
+        last copy, and is said once for as long as it lasts, restarts included."""
+        client = self.octopus
+        if _bills is None or not client or not (client.api_key and client.account_id):
+            return
+        book, now = self._bills_book(), int(time.time())
+        if book is None or _bills.read_lately(book, now):
+            return
+        fresh = None
+        try:
+            statements = client.get_statements()
+            if statements is _OCTOPUS_NOT_ASKED:
+                return
+            if statements is not None:
+                fresh = _bills.add_reading(book, statements, now)
+        except Exception as exc:                        # noqa: BLE001
+            self.logger.debug(f"[Bills] a reply that could not be read: {type(exc).__name__}")
+        if fresh is None:
+            fresh = _bills.note_failure(book, now)
+            if not book["failing_since"]:
+                log("[Bills] Octopus's bills could not be read"
+                    + (", so the last copy stays on show" if book["statements"] else "")
+                    + ". I will ask again every six hours.")
+        self._bills_kept = fresh
+        try:
+            _write_private_text(self._bills_path(), json.dumps(fresh, separators=(",", ":")))
+        except OSError as exc:
+            log(f"[Bills] The record of Octopus's bills could not be saved "
+                f"({type(exc).__name__}). It is held in memory until the plugin next "
+                f"restarts, and then Octopus is asked again.", level="WARNING")
+
     def _import_rate_at(self, when_utc):
         """The import unit price in force at a moment, pence inc VAT, or None.
 

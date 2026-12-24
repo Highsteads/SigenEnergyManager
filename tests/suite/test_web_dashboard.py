@@ -224,6 +224,7 @@ class _StubPlugin:
     def get_dashboard_vpp(self):       return {"events": []}
     def get_dashboard_day_patterns(self): return {"available": True, "groups": []}
     def get_dashboard_halfhourly(self, days=30): return {"fields": [], "rows": []}
+    def get_dashboard_bills(self):     return {"read_at": None, "bills": []}
 
 
 class TestApiSurface(unittest.TestCase):
@@ -241,7 +242,7 @@ class TestApiSurface(unittest.TestCase):
     # Mirrors Dashboards' _SIGEN_ALLOWED_PATHS.
     REQUIRED = ["/api/status", "/api/history", "/api/daily", "/api/export-sync",
                 "/api/years", "/api/calendar", "/api/vpp", "/api/day-patterns",
-                "/api/halfhourly"]
+                "/api/halfhourly", "/api/bills"]
 
     @classmethod
     def setUpClass(cls):

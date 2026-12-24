@@ -400,6 +400,12 @@ class _DashboardHandler(http.server.BaseHTTPRequestHandler):
             days = self._int_param("days", 30, 1, 36600)
             self._send_api(lambda: self._plugin_ref.get_dashboard_halfhourly(days=days))
 
+        elif path == "/api/bills":
+            # What Octopus really billed, period by period, beside the plugin's own
+            # sums. Its own path: it changes about once a month. Answered from memory
+            # and the daily record; no request ever makes a call to Octopus.
+            self._send_api(lambda: self._plugin_ref.get_dashboard_bills())
+
         elif path == "/api/export-sync":
             self._send_api(lambda: self._plugin_ref.get_dashboard_export_sync())
 

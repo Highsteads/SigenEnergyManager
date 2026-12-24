@@ -904,6 +904,26 @@ class DashboardMixin:
                 "rows": rows, "free_hour_credits": credits,
                 "free_hour_waiting": waiting, "axle_payments": axle}
 
+    def get_dashboard_bills(self):
+        """What Octopus really billed, with this plugin's own sums for the same days.
+
+        For /api/bills; bills.py describes the reply. The bills come from memory: no
+        request makes a call to Octopus. The daily rows are read at the moment of
+        asking, so a day that has been repaired shows at once. {"bills": []} with no
+        `read_at` is a plugin that has never read any, or cannot open its record now.
+        """
+        book = self._bills_book() if _bills is not None else None
+        if book is None:
+            return {"read_at": None, "failing_since": None, "bills": []}
+        records, keys = [], None
+        if book["statements"]:
+            records = self.get_dashboard_daily(days=36600)["records"]
+            try:
+                keys = self._load_free_hour_ledger().get("assigned_credit_keys") or []
+            except Exception as exc:                    # noqa: BLE001
+                self.logger.debug(f"[Bills] free-hour credits unreadable: {type(exc).__name__}")
+        return _bills.reply(book, records, keys)
+
     def get_dashboard_export_sync(self):
         """Public accessor used by the /api/export-sync dashboard endpoint.
 

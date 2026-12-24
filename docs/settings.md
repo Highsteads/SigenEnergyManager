@@ -65,6 +65,8 @@ Needed for the plugin to know your tariff and prices, and for the costs. You can
 | **Gas meter reports in** | **Cubic metres** for most metric meters, or **kWh** for the smart meters that report kWh directly. |
 | **Grid region** | Your electricity region, which sets the prices Octopus charge you and the Saving Sessions open to you. North East England to start with. |
 
+With the key and the account number, the plugin also reads your closed bills from Octopus once a day, so that a page can show what Octopus really charged beside what the plugin worked out for the same days. Other software can read them at `/api/bills` on the plugin's own web page. The plugin keeps them in a file named `octopus_bills.json` in its data folder, which only the Mac account that runs Indigo can open, with no account or meter number in it. If Octopus cannot be reached the last copy stays. The bills are only for show: nothing about the battery is decided from them.
+
 ## BATTERY MANAGER SETTINGS
 
 | Setting | What it does |
