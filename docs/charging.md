@@ -48,11 +48,15 @@ On Octopus Flux you can hand the overnight charge to the Flux strategy, which si
 
 Agile's price changes every half hour. When tomorrow will fall short, the plugin looks at the prices between now and dawn, and starts the charge at the point where the whole run of half hours it needs is cheapest — not simply at the cheapest half hour, which is often a dip with dearer half hours either side. It only buys when that price, after the losses of charging, beats what tomorrow's daytime electricity would cost.
 
+From 6am to 4pm it looks after the rest of today first. If the battery and the sun to come will not last until midnight, it charges at the cheapest time before 4pm, when the dear evening hours begin, as long as that costs less than the hours it would save you buying. Tomorrow waits until its prices are out, at about 4pm, unless the afternoon is as cheap as the cheapest part of the night before. If the battery is due to fall below its power-cut reserve, it is still charged before the sun takes over.
+
+A charge begun in the daytime stops at 4pm, even if the battery is cold and has not taken all of it.
+
 It buys the reserve the same way, in the cheapest run of half hours before dawn, so the battery still holds the reserve when the sun comes up.
 
 ## When there is no price to buy at
 
-If the plugin does not recognise your tariff, or has no Agile prices that cover the charge, it buys nothing rather than buy at a price it cannot see. The house draws from the grid as it needs to, and the plugin says so with a warning in the Event Log and one Pushover a day, headed **Battery import held tonight**, or **Battery reserve top-up held** when it is the reserve it could not buy.
+If the plugin does not recognise your tariff, or has no Agile prices that cover the charge, it buys nothing rather than buy at a price it cannot see. The house draws from the grid as it needs to, and the plugin says so with a warning in the Event Log and one Pushover a day, headed **Battery import held tonight**, **Battery charge held today** when it is a daytime charge on Agile, or **Battery reserve top-up held** when it is the reserve it could not buy.
 
 ## Charging by hand
 

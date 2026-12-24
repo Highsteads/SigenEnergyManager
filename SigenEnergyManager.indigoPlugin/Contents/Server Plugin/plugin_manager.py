@@ -286,10 +286,14 @@ class ManagerMixin:
         # still unread, this falls through and reports it — that one is real.
         if self._tariff_pending():
             return
+        # 5.155.2: a charge for the rest of today has a note of its own, so a morning
+        # with no prices does not use up the one that says tonight's was not bought.
+        for_today = bool(getattr(decision, "import_held_today", False))
+        noted = "import_hold_today_noted_date" if for_today else "import_hold_noted_date"
         today = _london_today().isoformat()
-        if self.store.get("import_hold_noted_date") == today:
+        if self.store.get(noted) == today:
             return
-        self.store["import_hold_noted_date"] = today
+        self.store[noted] = today
         log(f"[Manager] Grid import HELD - {decision.reason}", level="WARNING")
         kwh = float(getattr(decision, "import_kwh", 0.0) or 0.0)
         why = str(getattr(decision, "import_held_why", "") or "no price could be found")
@@ -303,6 +307,15 @@ class ManagerMixin:
                 f"about {kwh:.0f} kWh short, but the plugin could not price a grid "
                 f"top-up: {why}. Until it can, the battery keeps what it has and the "
                 f"house draws from the grid as it needs to. Check the Octopus "
+                f"connection and the plugin log."
+            )
+        elif for_today:
+            title = "Battery charge held today"
+            body  = (
+                f"The house needs about {kwh:.0f} kWh more before midnight than the battery "
+                f"and the rest of today's sun can supply, but the plugin could not price a "
+                f"grid charge: {why}. Until it can, the house draws from the grid as it needs "
+                f"to, and that may fall in the dear hours from 4pm to 7pm. Check the Octopus "
                 f"connection and the plugin log."
             )
         else:

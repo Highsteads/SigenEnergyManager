@@ -21,6 +21,22 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.155.2 - 24 December 2026
+
+**On Agile, from 6am to 4pm, the rest of today is planned first and tomorrow waits for its prices.** Until dawn (`next_dawn`, noon at the latest) the refill day is today, and `_calculate_24h_balance` set the whole day's need, `need_today_used_kwh` included, against a battery that had already been charged with the use from now to dawn. At 11am on a dull day at 45% it came out about 13 kWh short when 1 kWh was. `_plan_agile_import` took only blocks that start before dawn, so 5.155.1 had shut the early afternoon out on a dull day, and it judged the price against the twelve hours after dawn, which on a dull day is noon to midnight with the evening peak in it. At dawn the plan turned to tomorrow, whose night prices are not out until about 4pm, and bought all of it at the afternoon's.
+
+Now, on Agile alone, from `AGILE_MORNING_HOUR` (6) to `AGILE_PEAK_HOUR` (16), battery_manager 3.21:
+
+- `SufficiencyBalance.rest_of_today`: the need is the use from now to midnight (`_need_left_today`, the half hour in progress by its minutes), set against the battery over the reserve and the sun still to come (`_sun_left_today`). It leads until dawn, and past dawn whenever today is short, so a charge queued for 1pm is not dropped at noon.
+- The block may start at any time before 4pm and is judged against the half hours it would spare (`_agile_spared_rate`), found by going back from midnight until the house's use comes to the shortfall.
+- The power-cut reserve still has to be in by dawn. If the rest is cheaper later, the reserve is bought alone.
+- With today covered and tomorrow short, nothing is bought before 4pm (`Decision.import_waits`) unless the block is no dearer than the cheapest half hour from midnight to 6am.
+- The half hour in progress is priced for the minutes it has left. At 3:58pm two minutes at the cheap price made a whole charge at the peak price look cheap.
+- A charge begun between 6am and 4pm stops at 4pm (`_import_window_end_utc`), when the peak begins. A cold battery's slow charge ran on into it.
+- A charge for today that cannot be priced has its own message and its own once-a-day stamp.
+
+Checked on real Agile prices from 1 October to 23 December 2026 with the house's own use and sun, at six strengths of sun from full to a twentieth: cheaper than 5.155.1 at every one, by £4 to £10 over the 84 days. With the Flux controller running the night, with the manager running it on Flux, and on Go, nothing differs in 10,555 half hours each. This replaces the note on Agile under 5.155.1.
+
 ## v5.155.1 - 24 December 2026
 
 **A dull day has a dawn.** `_dawn_times` holds each day's first forecast hour of 500 Wh or more, and a day without one has no entry. `_calculate_24h_balance` skipped such a day, so the night ran to the day after, and neither the need nor the sun of the day between was planned for. On a forecast about the line each refresh put the day in or took it out: 28, 6, 27, 7, 28, 7 kWh at dawn between 8:32am and 12:32pm on one morning. `BatteryManager.next_dawn` (battery_manager 3.20) is now the one owner of the next dawn, for the balance and for `_manager_dawn_follows`: every day the forecast covers has a dawn, and none is later than noon by the house clock (`LATEST_DAWN_HOUR`). With no forecast the 7am stand-in stays. `_dawn_times` itself, `is_daytime` and the Axle daylight test are as they were.

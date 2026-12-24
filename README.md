@@ -2,7 +2,7 @@
 
 **Runs a Sigenergy solar battery from Indigo, so the house buys as little from the grid as it can.**
 
-**Version:** 5.155.1 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
+**Version:** 5.155.2 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
 
 **[Read the full guide](https://highsteads.github.io/SigenEnergyManager/)** — setting up, how it decides what the battery does, and what to do when something goes wrong.
 
@@ -54,6 +54,8 @@ My [Dashboards plugin](https://github.com/Highsteads/Dashboards) reads this plug
 The [full guide](https://highsteads.github.io/SigenEnergyManager/) goes through each step, explains every setting, and covers what to do if something does not work.
 
 ## What's new
+
+**5.155.2 (24 December 2026)** - On Octopus Agile, the plugin now plans the rest of today before it thinks of tomorrow. In the morning it had been counting the whole day's electricity, what the house had already used included, so at 11am on a dull day with the battery at 45% it could buy about 13 units when one would do. It also could not wait for the hours just after noon, which are often the cheapest left. From 6am to 4pm it now works out what the house still needs before midnight, and buys that at the cheapest time before 4pm, if that costs less than the hours it would save you buying. Tomorrow's electricity waits until its own prices are out, at about 4pm, unless the afternoon is as cheap as the night before. A battery that would fall below its power-cut reserve is still charged before the sun takes over. Nothing changes on any other tariff.
 
 **5.155.1 (24 December 2026)** - The battery at sunrise on the **Battery Manager** device is now the figure the plugin's web page gives, read from the plan ahead with tonight's charge in it. It had been the manager's own sum, which leaves out the 4pm to 7pm sale and the charge at 2am, so on winter evenings it stood at next to nothing until that charge. It is blank when there is no fresh plan. The two reports in the Event Log follow it, and the device's two labels are now **Battery at Sunrise (kWh)** and **Lasts Until Sunrise**. A day too dull to have one good hour of sun is also no longer passed over. The plugin took the night to end at the first hour forecast to make half a kilowatt-hour, and on a day with no such hour it planned for the day after instead. On a forecast sitting on that line the answer changed each time the forecast was refreshed. Now no night runs past noon. On Octopus Flux this changes nothing about when the battery charges or sells. It matters when the plugin plans the night by its own sum, on another tariff or when the Flux strategy cannot run the 2am charge.
 

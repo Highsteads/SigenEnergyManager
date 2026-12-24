@@ -847,13 +847,23 @@ class ImportControlMixin:
         """When a manager grid import started NOW must stop: the end of the
         time-of-use cheap window it started in (5.141.0), or None.
 
-        None for Tracker, Agile and Flexible, which have no single window, and for
+        On Agile a charge begun between 6am and 4pm stops at 4pm, when the evening peak
+        begins (5.155.2): a cold battery takes a slow charge, which ran on into it. The
+        manager then decides afresh.
+
+        None for Tracker and Flexible, which have no single window, and for
         an import started outside the window (an Axle cover bought at the day rate
         on purpose). Same tariffs and same window as
         _scheduled_import_missed_its_window.
         """
         try:
             tariff = self._build_tariff_data()
+            if tariff.tariff_key == TARIFF_AGILE:
+                here = now_utc.astimezone(_london_tz())
+                if not AGILE_MORNING_HOUR <= here.hour < AGILE_PEAK_HOUR:
+                    return None
+                peak = _london_localise(datetime.combine(here.date(), dtime(AGILE_PEAK_HOUR)))
+                return peak.astimezone(timezone.utc) if peak else None
             if tariff.tariff_key not in (TARIFF_GO, TARIFF_FLUX, TARIFF_IGO, TARIFF_IFLUX):
                 return None
             start, end = tariff.cheap_start, tariff.charging_end

@@ -340,7 +340,20 @@ class TestImportWindowEnd(unittest.TestCase):
         self.assertEqual(p._import_window_end_utc(now),
                          datetime(2026, 11, 3, 5, 30, tzinfo=timezone.utc))
 
-    def test_outside_the_window_or_on_agile_there_is_no_end(self):
+    def test_on_agile_a_daytime_charge_ends_when_the_peak_begins(self):
+        """5.155.2: a cold battery's slow charge ran on from 3pm to 5:20pm."""
+        p = _mk()
+        p._build_tariff_data = lambda: _tariff(TARIFF_AGILE, None, None)
+        for now, end in ((datetime(2026, 12, 21, 15, 0, tzinfo=timezone.utc),
+                          datetime(2026, 12, 21, 16, 0, tzinfo=timezone.utc)),
+                         (datetime(2026, 7, 1, 5, 0, tzinfo=timezone.utc),      # 06:00 BST
+                          datetime(2026, 7, 1, 15, 0, tzinfo=timezone.utc))):
+            self.assertEqual(p._import_window_end_utc(now), end)
+        for now in (datetime(2026, 12, 21, 16, 0, tzinfo=timezone.utc),
+                    datetime(2026, 12, 21, 5, 59, tzinfo=timezone.utc)):
+            self.assertIsNone(p._import_window_end_utc(now), now)
+
+    def test_outside_the_window_or_on_agile_at_night_there_is_no_end(self):
         p = _mk()
         p._build_tariff_data = lambda: _tariff()
         self.assertIsNone(p._import_window_end_utc(

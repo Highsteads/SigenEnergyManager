@@ -15,6 +15,7 @@ import threading
 import time
 import types
 import unittest
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
@@ -493,6 +494,23 @@ class TestImportHoldIsAudible(unittest.TestCase):
                 patch.object(plugin, "_london_today", return_value=date(2026, 12, 2)):
             p._note_import_hold(self._held())
         self.assertEqual(p._send_pushover.call_count, 2)
+
+    def test_a_morning_hold_speaks_of_today_and_leaves_tonights_note_unspent(self):
+        """5.155.2: it said 'tonight' and 'tomorrow' of a charge for this afternoon."""
+        p = _p(import_active=False)
+        morning = replace(self._held(), import_held_today=True)
+        with patch.object(plugin, "log"), \
+                patch.object(plugin, "_london_today", return_value=date(2026, 12, 1)):
+            p._note_import_hold(morning)
+            p._note_import_hold(morning)
+            p._note_import_hold(self._held())
+        sent = [c.args[:2] for c in p._send_pushover.call_args_list]
+        self.assertEqual([title for title, _ in sent],
+                         ["Battery charge held today", "Battery import held tonight"])
+        body = sent[0][1]
+        self.assertTrue(body.isascii() and len(body) <= 1024)
+        self.assertIn("19 kWh more before midnight", body)
+        self.assertNotIn("omorrow", body)
 
     def test_an_ordinary_decision_is_silent(self):
         p = _p(import_active=False)

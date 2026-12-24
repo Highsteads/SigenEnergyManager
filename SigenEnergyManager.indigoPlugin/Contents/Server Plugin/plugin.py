@@ -154,9 +154,10 @@
 #              Claude Opus 5.6 (5.154.3 - the plan ahead ends a power cut's hold when it ends);
 #              Claude Opus 5.6 (5.154.4 - log line only: on Flux, Go and fixed tariffs the tariff line gives the price now and no longer says tomorrow's is not published);
 #              Claude Opus 5.6 (5.155.0 - money by the half hour, credits on their free hour, live figures in weak light; for show only);
-#              Claude Opus 5.6 (5.155.1 - a dull day keeps its morning; the device's battery at sunrise comes from the plan ahead)
+#              Claude Opus 5.6 (5.155.1 - a dull day keeps its morning; the device's battery at sunrise comes from the plan ahead);
+#              Claude Opus 5.6 (5.155.2 - on Agile the rest of today is planned first, and tomorrow waits for its prices)
 # Date:        24-12-2026 UK
-# Version:     5.155.1
+# Version:     5.155.2
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of
@@ -409,6 +410,7 @@ from battery_manager  import (
     ACTION_SELF_CONSUMPTION, ACTION_START_IMPORT, ACTION_STOP_IMPORT,
     ACTION_SCHEDULE_IMPORT, ACTION_START_EXPORT, ACTION_STOP_EXPORT,
     ACTION_VPP_EXPORT, ACTION_SAVING_SESSION, ACTION_HAPPY_HOUR_IMPORT,
+    AGILE_MORNING_HOUR, AGILE_PEAK_HOUR,  # noqa: F401  (used by the methods in plugin_import.py)
     HAPPY_HOUR_FAIR_USE_KWH,  # noqa: F401  (used by the methods in plugin_events.py)
     CHEAP_WINDOW_PURPOSE,  # noqa: F401  (used by the methods in plugin_manager.py)
     ACTION_SOLAR_OVERFLOW, FLOOD_PREV_SOC_THRESHOLD_PCT, FLOOD_PREV_TARGET_PCT,

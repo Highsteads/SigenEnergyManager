@@ -11,8 +11,12 @@
 #              3.18: Claude Fable 5.2, 10-11-2026
 #              3.19: Claude Fable 5.2, 10-12-2026 (clip check: the tracking
 #              factor may raise the forecast, never lower it)
-#              3.20: Claude Opus 5.6, 24-12-2026
-# Version:     3.20
+#              3.20-3.21: Claude Opus 5.6, 24-12-2026
+# Version:     3.21
+# 3.21 - ON AGILE, 6AM TO 4PM, THE REST OF TODAY COMES FIRST (rest_of_today) and tomorrow waits
+#       for its prices (import_waits). Until dawn it counted the whole day's need, what had been
+#       used already included, and could buy only before dawn: noon, on a dull day. Then it
+#       bought tomorrow at the afternoon's price. Agile alone; no other tariff's sum changed.
 # 3.20 - A DAY TOO DULL TO HAVE AN HOUR OF USEFUL SUN STILL HAS A MORNING (next_dawn). It had
 #       no entry in dawn_times and was skipped, so the night ran on to the day after. On
 #       24-12-2026 the forecast sat about the 500 Wh line and the battery at dawn went from
@@ -473,6 +477,13 @@ SOLAR_DUSK_THRESHOLD_WH       = 500   # Wh/hr below which a slot is considered p
 # v3.20 - by this hour (London) the night's part of a day is over, however little sun the
 # forecast gives it. See BatteryManager.next_dawn.
 LATEST_DAWN_HOUR = 12
+
+# On Agile, between these hours, what the rest of today needs is planned first (3.21).
+# The first is when the cheap night is over. The second is the start of the evening peak,
+# when a half-hour costs half as much again: a charge for today has to begin before it,
+# and tomorrow's prices are out by then.
+AGILE_MORNING_HOUR = 6
+AGILE_PEAK_HOUR = 16
 
 # v3.10 — hysteresis on the ENGAGE side of the physics gate. The gate asks whether
 # today's remaining solar exceeds the room left in the battery; sitting on that
@@ -989,6 +1000,10 @@ class SufficiencyBalance:
     # not part of the day's shortfall (import_kwh): it is added to the level a
     # household charge is taken to (_household_import_target).
     drawn_before_dawn_kwh:    float = 0.0
+    # 3.21: Agile, 6am to 4pm. The import check is for the house from now to midnight and
+    # no longer, and available_tomorrow_kwh, tomorrow_need_kwh and solar_used_kwh are for
+    # those hours.
+    rest_of_today:            bool  = False
 
 
 @dataclass
@@ -1012,6 +1027,10 @@ class Decision:
     # pages once a day on the flag; import_held_why is the plain phrase it quotes.
     import_held:     bool  = False
     import_held_why: str   = ""
+    # 3.21: the charge that is held was for the rest of today, not for tomorrow.
+    import_held_today: bool = False
+    # 3.21: tomorrow is short, and on Agile it is left until its own prices are out.
+    import_waits: bool = False
     # v5.101.0 — what an Agile import (or hold) is FOR: "tomorrow" buys the deficit
     # and is gated on the round-trip comparison; "reserve" buys the power-cut floor
     # and is not. plugin.py words the hold notice from it. v5.117.0: the flat/TOU
@@ -1094,7 +1113,10 @@ def _refill_word(balance, capital=False):
     it the next dawn falls today. The reasons said "tomorrow" at every hour, so at
     3am a line about today's sun and today's need named the wrong day.
     """
-    word = "today" if getattr(balance, "refill_is_today", False) else "tomorrow"
+    if getattr(balance, "rest_of_today", False):
+        word = "the rest of today"
+    else:
+        word = "today" if getattr(balance, "refill_is_today", False) else "tomorrow"
     return word.capitalize() if capital else word
 
 
@@ -1245,7 +1267,8 @@ class BatteryManager:
             if decision.action in (ACTION_START_IMPORT, ACTION_SCHEDULE_IMPORT):
                 decision.dawn_viable = False
             decision.soc_at_dawn_kwh = balance.battery_at_dawn_kwh
-            decision.import_kwh      = balance.import_kwh_grid
+            if decision.import_purpose != "reserve":      # that one is its own size
+                decision.import_kwh  = balance.import_kwh_grid
             decision.reason         += _forecast_note(balance)
             audit.append(("IMPORT", f"matched -> {decision.action}: {decision.reason}"))
             decision.audit_trail = audit
@@ -1644,15 +1667,35 @@ class BatteryManager:
         reserve shortfall, in ONE block. If the round-trip gate turns the deficit
         down, the reserve is bought on its own regardless — the gate is about
         arbitrage and the reserve is not.
+
+        For the rest of today (3.21) the two have different deadlines: the reserve has
+        to be in by dawn and the rest by 4pm. One block does for both when it starts
+        before dawn and is big enough. Otherwise the reserve is bought alone, and the
+        rest waits for its own cheapest hour. Past dawn there is tonight for tomorrow's
+        reserve.
         """
         short      = self._agile_reserve_shortfall_kwh(snapshot, balance)
         short_grid = short / max(0.01, snapshot.efficiency)
+        if balance.rest_of_today:
+            decision = self._plan_agile_import(snapshot, balance, target_soc)
+            if not balance.refill_is_today or short_grid < MIN_IMPORT_KWH:
+                return decision
+            starts = (snapshot.now if decision.action == ACTION_START_IMPORT
+                      else decision.scheduled_time)
+            if starts is not None and starts < balance.dawn_dt and balance.import_kwh >= short:
+                return decision
+            return self._plan_agile_import(
+                snapshot, replace(balance, import_kwh=round(short, 2),
+                                  import_kwh_grid=round(short_grid, 2)),
+                self._target_for(snapshot, short), purpose="reserve")
         combined, combined_target = balance, target_soc
         if short > balance.import_kwh:
             combined        = replace(balance, import_kwh=round(short, 2),
                                       import_kwh_grid=round(short_grid, 2))
             combined_target = self._target_for(snapshot, short)
         decision = self._plan_agile_import(snapshot, combined, combined_target)
+        if decision.import_waits:
+            return decision
         declined = decision.action == ACTION_SELF_CONSUMPTION and not decision.import_held
         if declined and short_grid >= MIN_IMPORT_KWH:
             reserve_balance = replace(balance, import_kwh=round(short, 2),
@@ -1695,6 +1738,7 @@ class BatteryManager:
         # ── Daily consumption estimate (today and tomorrow) ─────────────────
         day_of_week       = local_now.weekday()       # 0=Mon … 5=Sat, 6=Sun
         need_24h_kwh      = need_for_weekday(snapshot, day_of_week)
+        whole_day_kwh     = need_24h_kwh
 
         tomorrow_date     = local_now.date() + timedelta(days=1)
         tomorrow_weekday  = tomorrow_date.weekday()
@@ -1853,25 +1897,8 @@ class BatteryManager:
         # measured mean, and with no mean either it plans nothing: import_needed
         # stays False, the reserve and the cheap-window minimum are still bought by
         # their own branches, and every export gate treats the day as unknown.
-        solar_basis    = SOLAR_BASIS_FORECAST
-        solar_used_kwh = tomorrow_solar_kwh
-        if (not snapshot.forecast_valid
-                or self._forecast_day_kwh(snapshot, refill_date) is None):
-            try:
-                _mean = (None if snapshot.recent_pv_mean_kwh is None
-                         else float(snapshot.recent_pv_mean_kwh))
-            except (TypeError, ValueError):
-                _mean = None
-            if _mean is not None and math.isfinite(_mean) and _mean >= 0.0:
-                solar_basis, solar_used_kwh = SOLAR_BASIS_AVERAGE, _mean
-                # A partial fetch still says something: scaled up to all the
-                # arrays it is an estimate of the day, and a dull day it has seen
-                # must not be planned on a sunny week's mean. The lower one wins.
-                _scaled = self._partial_forecast_day_kwh(snapshot, refill_date)
-                if _scaled is not None:
-                    solar_used_kwh = min(_mean, _scaled)
-            else:
-                solar_basis, solar_used_kwh = SOLAR_BASIS_UNKNOWN, 0.0
+        solar_basis, solar_used_kwh = self._sun_to_plan_on(
+            snapshot, refill_date, tomorrow_solar_kwh)
 
         # review 06-12-2026 (finding 29). The house stops drawing the battery at the
         # discharge reserve, so what sits under it at dawn is not there to be used.
@@ -1881,6 +1908,29 @@ class BatteryManager:
         reserve_kwh = (max(snapshot.health_cutoff_pct, snapshot.reserve_floor_pct)
                        / 100.0 * cap_kwh)
         available_tomorrow_kwh = max(0.0, battery_at_dawn - reserve_kwh) + solar_used_kwh
+        rest_of_today          = False
+        if (snapshot.tariff.tariff_key == TARIFF_AGILE
+                and AGILE_MORNING_HOUR <= local_now.hour < AGILE_PEAK_HOUR):
+            # 3.21 (24-12-2026). The day's whole need counts what the house has used
+            # since midnight, and the battery at dawn has lost what it uses until then,
+            # so at 11am on a dull day (dawn: noon) most of the day was counted twice
+            # and the charge was a whole day too big, bought at the morning's price.
+            # From now to midnight each unit is counted once. It is asked until 4pm and
+            # not until dawn, or a charge queued for 1pm is dropped at noon, and today
+            # comes before tomorrow: it is today that has the evening peak still in it.
+            # The level kept back is the power-cut reserve where that is the higher.
+            _basis, _sun = self._sun_left_today(snapshot, local_now, today_p50)
+            _kept  = max(reserve_kwh, snapshot.dawn_target_pct / 100.0 * cap_kwh)
+            _need  = self._need_left_today(whole_day_kwh, _profile, local_now)
+            _avail = max(0.0, current_soc_kwh - _kept) + _sun
+            _short = (_need - _avail) / max(0.01, snapshot.efficiency)
+            # Not import_pending's lower limit: that is as true of a charge queued for
+            # tonight, and the two plans then took turns, a minute each, until 4pm.
+            rest_of_today = refill_is_today or (
+                _basis != SOLAR_BASIS_UNKNOWN and _short >= MIN_IMPORT_KWH)
+            if rest_of_today:
+                solar_basis, solar_used_kwh = _basis, _sun
+                tomorrow_need_kwh, available_tomorrow_kwh = _need, _avail
         import_kwh             = max(0.0, tomorrow_need_kwh - available_tomorrow_kwh)
         import_kwh_grid        = import_kwh / max(0.01, snapshot.efficiency)
         # review 06-12-2026 (batch C audit). The clamp above is right for the DAY:
@@ -1894,7 +1944,8 @@ class BatteryManager:
         # on the same night) and the cheap-window charge, which asks every tick,
         # climbed to the higher figure in steps. It is kept apart from import_kwh
         # so that it can never turn a day that is not short into an import.
-        drawn_before_dawn_kwh  = max(0.0, reserve_kwh - dawn_projection)
+        drawn_before_dawn_kwh  = (0.0 if rest_of_today
+                                  else max(0.0, reserve_kwh - dawn_projection))
         # v3.12 hysteresis: MIN_IMPORT_KWH to START a plan, any shortfall at all to
         # KEEP one. A plan already running or queued only lets go once the
         # shortfall is genuinely gone, so a 1.6 -> 0.4 kWh wobble in the forecast
@@ -1933,9 +1984,72 @@ class BatteryManager:
             need_today_measured      = need_today_measured,
             refill_is_today          = refill_is_today,
             drawn_before_dawn_kwh    = round(drawn_before_dawn_kwh, 2),
+            rest_of_today            = rest_of_today,
             solar_basis              = solar_basis,
             solar_used_kwh           = round(solar_used_kwh, 2),
         )
+
+    @staticmethod
+    def _use_left_today(day_kwh: float, profile: List[float],
+                        local_now: datetime) -> Dict[int, float]:
+        """The house's use in each half-hour from now to midnight (kWh), by its number.
+
+        The one in progress counts for the minutes it has left: counted whole, the
+        shortfall climbed through each half-hour and fell back at the end of it, and a
+        plan near its limit went on and off with it. Empty with no profile to go by.
+        """
+        if len(profile) != 48 or sum(profile) <= 0.0:
+            return {}
+        now_slot = local_now.hour * 2 + local_now.minute // 30
+        scale    = day_kwh / sum(profile)
+        out      = {slot: max(0.0, profile[slot]) * scale for slot in range(now_slot, 48)}
+        out[now_slot] *= (30 - local_now.minute % 30) / 30.0
+        return out
+
+    @classmethod
+    def _need_left_today(cls, day_kwh: float, profile: List[float],
+                         local_now: datetime) -> float:
+        """What the house will use from now to midnight: the profile's share of the
+        day's figure, or the clock's where there is no profile."""
+        left = cls._use_left_today(day_kwh, profile, local_now)
+        if left:
+            return sum(left.values())
+        return day_kwh * (24.0 - local_now.hour - local_now.minute / 60.0) / 24.0
+
+    def _sun_to_plan_on(self, snapshot: ManagerSnapshot, date, forecast_kwh: float):
+        """(basis, kWh) of sun to count on for a whole day: forecast_kwh where there is
+        a forecast for it, else the last week's mean, else nothing known."""
+        if snapshot.forecast_valid and self._forecast_day_kwh(snapshot, date) is not None:
+            return SOLAR_BASIS_FORECAST, forecast_kwh
+        try:
+            mean = (None if snapshot.recent_pv_mean_kwh is None
+                    else float(snapshot.recent_pv_mean_kwh))
+        except (TypeError, ValueError):
+            mean = None
+        if mean is None or not math.isfinite(mean) or mean < 0.0:
+            return SOLAR_BASIS_UNKNOWN, 0.0
+        # A partial fetch still says something: scaled up to all the arrays it is an
+        # estimate of the day, and a dull day it has seen must not be planned on a
+        # sunny week's mean. The lower one wins.
+        scaled = self._partial_forecast_day_kwh(snapshot, date)
+        return SOLAR_BASIS_AVERAGE, mean if scaled is None else min(mean, scaled)
+
+    def _sun_left_today(self, snapshot: ManagerSnapshot, local_now: datetime,
+                        today_p50: Dict[str, float]):
+        """(basis, kWh) of the sun still to come today.
+
+        With no hourly forecast to add up, it is the day's figure times the share of
+        6am to 6pm that is left, which is right at noon and near enough about it.
+        """
+        midnight = datetime(local_now.year, local_now.month, local_now.day) + timedelta(days=1)
+        by_hour  = self._forecast_solar_kwh(snapshot, local_now, midnight) if today_p50 else None
+        basis, kwh = self._sun_to_plan_on(
+            snapshot, local_now.date(),
+            by_hour if by_hour is not None else snapshot.corrected_today_kwh)
+        if basis == SOLAR_BASIS_FORECAST and by_hour is not None:
+            return basis, kwh
+        share = (18.0 - local_now.hour - local_now.minute / 60.0) / 12.0
+        return basis, float(kwh or 0.0) * min(1.0, max(0.0, share))
 
     # ================================================================
     # Solar Helper
@@ -2549,6 +2663,7 @@ class BatteryManager:
             import_kwh      = round(float(balance.import_kwh_grid), 2),
             import_held     = True,
             import_held_why = why,
+            import_held_today = balance.rest_of_today and purpose != "reserve",
             import_purpose  = purpose,
         )
 
@@ -2590,6 +2705,11 @@ class BatteryManager:
         evening rate) instead of buying the whole deficit at that rate — on the
         29-Nov-2025 shape that is 19 kWh at 32.5p against ~2 kWh at 17p.
 
+        A plan for the rest of today (balance.rest_of_today, 3.21) may begin at any time
+        before the evening peak: on a dull day "dawn" is noon, and the hours just after
+        it are often the cheapest left. It is judged against the hours that it would
+        spare the house (_agile_spared_rate), not the whole afternoon and evening.
+
         purpose (v5.101.0): "tomorrow" buys the deficit and is gated on the
         round-trip comparison; "reserve" buys the power-cut floor through the same
         block selection and is not gated — see _plan_agile_reserve.
@@ -2609,14 +2729,29 @@ class BatteryManager:
         n_slots   = max(1, int(-(-need_grid // per_slot)))
         energies  = [per_slot] * (n_slots - 1) + [need_grid - per_slot * (n_slots - 1)]
 
+        if balance.rest_of_today and purpose != "reserve":
+            local_now  = _to_london(now)
+            begin_by   = self._local_hour(local_now.date(), AGILE_PEAK_HOUR, now, local_now)
+            begin_word = self._clock_label(begin_by)
+        else:
+            begin_by, begin_word = dawn_dt, "dawn"
+
         half  = timedelta(minutes=30)
         slots = sorted(tariff.agile_slots, key=lambda s: s[0])
         by_dt = {dt: rate for dt, rate in slots}
         best  = None                    # (cost, start_dt, block rates)
         for start_dt, _ in slots:
-            if start_dt + half <= now or start_dt >= dawn_dt:
-                continue                # already over, or after dawn
+            if start_dt + half <= now or start_dt >= begin_by:
+                continue                # already over, or too late to be of use
             block = []
+            if balance.rest_of_today:
+                # Half an hour with two minutes left buys two minutes' worth: priced as
+                # a whole one, a charge at 3:58pm was all but wholly at the 4pm price.
+                share    = min(1.0, (start_dt + half - now) / half)
+                first    = min(need_grid, per_slot * share)
+                n_slots  = 1 + max(0, math.ceil((need_grid - first) / per_slot - 1e-9))
+                energies = [first] + [per_slot] * (n_slots - 2)
+                energies += [need_grid - sum(energies)] if n_slots > 1 else []
             for k in range(n_slots):
                 rate = by_dt.get(start_dt + k * half)
                 if rate is None:
@@ -2631,7 +2766,7 @@ class BatteryManager:
 
         if best is None:
             return self._hold_import(
-                balance, "the published Agile slots do not cover a charge before dawn",
+                balance, f"the published Agile slots do not cover a charge before {begin_word}",
                 purpose, snapshot.dawn_target_pct)
 
         cost, start_dt, block = best
@@ -2639,10 +2774,38 @@ class BatteryManager:
         # block exact at the break-even boundary instead of a float hair under it.
         mean_p    = round(cost / need_grid, 4)
         effective = mean_p / max(0.01, snapshot.efficiency)
-        reference = self._agile_daytime_reference_rate(tariff, dawn_dt)
-        end_dt    = start_dt + n_slots * half
+        against   = "daytime average"
+        reference = None
+        if balance.rest_of_today:
+            against   = "for the hours it would spare"
+            reference = self._agile_spared_rate(snapshot, balance.import_kwh)
+        if reference is None:
+            against   = "daytime average"
+            reference = self._agile_daytime_reference_rate(tariff, dawn_dt)
+        end_dt    = start_dt + len(block) * half
         span      = (f"{self._to_local(start_dt).strftime('%H:%M')}-"
                      f"{self._to_local(end_dt).strftime('%H:%M')}")
+
+        # 3.21: until 4pm tomorrow's night has no prices, and a dull day bought the whole
+        # of tomorrow at this afternoon's. It waits, unless this is as cheap as the night
+        # just gone. (The rest of today has been seen to first: see rest_of_today.)
+        night_p = self._agile_last_night_low(tariff, now)
+        local_start = self._to_local(start_dt)
+        if (purpose == "tomorrow" and not balance.rest_of_today and night_p is not None
+                and AGILE_MORNING_HOUR <= _to_london(now).hour < AGILE_PEAK_HOUR
+                and local_start.date() == _to_london(now).date()
+                and local_start.hour < AGILE_PEAK_HOUR and mean_p > night_p):
+            return Decision(
+                action          = ACTION_SELF_CONSUMPTION,
+                reason          = (
+                    f"{_refill_word(balance, capital=True)} is short by "
+                    f"{balance.import_kwh:.1f} kWh - waiting for tomorrow's prices, due "
+                    f"about 4pm: {span} averages {mean_p:.2f}p and last night went as low "
+                    f"as {night_p:.2f}p"),
+                dawn_viable     = True,
+                soc_at_dawn_kwh = balance.battery_at_dawn_kwh,
+                import_waits    = True,
+            )
 
         # Round-trip break-even (v5.44.0): pre-charging loses ~6% in AC->DC->AC
         # conversion, so the block only beats letting the inverter pass grid
@@ -2656,7 +2819,7 @@ class BatteryManager:
                     f"block {span} averages "
                     f"{mean_p:.2f}p, {effective:.2f}p after "
                     f"~{(1 - snapshot.efficiency) * 100:.0f}% conversion loss, vs "
-                    f"{reference:.2f}p daytime average. Grid imports direct to house "
+                    f"{reference:.2f}p {against}. Grid imports direct to house "
                     f"instead; pre-charging would cost more than it saves"
                 ),
                 dawn_viable     = True,
@@ -2691,6 +2854,46 @@ class BatteryManager:
             import_kwh     = round(need_grid, 2),
             import_purpose = purpose,
         )
+
+    @staticmethod
+    def _agile_last_night_low(tariff: TariffData, now: datetime) -> Optional[float]:
+        """The cheapest half-hour from midnight to 6am today, or None if none is held."""
+        today = _to_london(now).date()
+        night = [rate for dt, rate in tariff.agile_slots
+                 if _to_london(dt).date() == today and _to_london(dt).hour < AGILE_MORNING_HOUR]
+        return min(night) if night else None
+
+    def _agile_spared_rate(self, snapshot: ManagerSnapshot,
+                           short_kwh: float) -> Optional[float]:
+        """Mean price of the half-hours a charge for the rest of today would spare.
+
+        The house runs on the battery first, so a day that is short is short at its
+        end: the hours are found by going back from midnight until the house's use
+        comes to the shortfall. A small shortfall falls in the late evening, which is
+        cheap, and a large one reaches back into the peak. None when nothing today has
+        a price, or the house's use by the half-hour is not known.
+        """
+        local_now = _to_london(snapshot.now)
+        use       = self._use_left_today(
+            need_for_weekday(snapshot, local_now.weekday()),
+            profile_for_weekday(snapshot, local_now.weekday()) or [], local_now)
+        prices = {}
+        for dt, rate in snapshot.tariff.agile_slots:
+            local = self._to_local(dt)
+            if local.date() == local_now.date():
+                prices[local.hour * 2 + local.minute // 30] = rate
+        if not use or not prices or short_kwh <= 0.0:
+            return None
+        cost = met = 0.0
+        for slot in sorted(use, reverse=True):
+            # 11pm to midnight is not published until the afternoon: the nearest is.
+            near  = min(prices, key=lambda have: (abs(have - slot), have))
+            part  = min(use[slot], short_kwh - met)
+            cost += part * prices[near]
+            met  += part
+            if met >= short_kwh - 1e-9:
+                break
+        return cost / met if met > 0.0 else None
 
     @staticmethod
     def _agile_daytime_reference_rate(tariff: TariffData, dawn_dt):
