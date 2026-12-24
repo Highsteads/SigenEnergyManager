@@ -406,8 +406,8 @@
             </State>
             <State id="dawnViable">
                 <ValueType>String</ValueType>
-                <TriggerLabel>Dawn viability changed</TriggerLabel>
-                <ControlPageLabel>Dawn SOC Viable</ControlPageLabel>
+                <TriggerLabel>Lasts until sunrise changed</TriggerLabel>
+                <ControlPageLabel>Lasts Until Sunrise</ControlPageLabel>
             </State>
             <!-- v5.152.0. The plan ahead (forward_plan.py), redone every five
                  minutes. The two times are words ("1:30pm", "2am tomorrow"), blank
@@ -434,8 +434,8 @@
             </State>
             <State id="socAtDawn">
                 <ValueType>String</ValueType>
-                <TriggerLabel>Projected dawn SOC changed</TriggerLabel>
-                <ControlPageLabel>Projected SOC at Dawn (kWh)</ControlPageLabel>
+                <TriggerLabel>Battery at sunrise changed</TriggerLabel>
+                <ControlPageLabel>Battery at Sunrise (kWh)</ControlPageLabel>
             </State>
             <State id="importActive">
                 <ValueType>String</ValueType>

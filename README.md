@@ -2,7 +2,7 @@
 
 **Runs a Sigenergy solar battery from Indigo, so the house buys as little from the grid as it can.**
 
-**Version:** 5.155.0 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
+**Version:** 5.155.1 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
 
 **[Read the full guide](https://highsteads.github.io/SigenEnergyManager/)** — setting up, how it decides what the battery does, and what to do when something goes wrong.
 
@@ -54,6 +54,8 @@ My [Dashboards plugin](https://github.com/Highsteads/Dashboards) reads this plug
 The [full guide](https://highsteads.github.io/SigenEnergyManager/) goes through each step, explains every setting, and covers what to do if something does not work.
 
 ## What's new
+
+**5.155.1 (24 December 2026)** - The battery at sunrise on the **Battery Manager** device is now the figure the plugin's web page gives, read from the plan ahead with tonight's charge in it. It had been the manager's own sum, which leaves out the 4pm to 7pm sale and the charge at 2am, so on winter evenings it stood at next to nothing until that charge. It is blank when there is no fresh plan. The two reports in the Event Log follow it, and the device's two labels are now **Battery at Sunrise (kWh)** and **Lasts Until Sunrise**. A day too dull to have one good hour of sun is also no longer passed over. The plugin took the night to end at the first hour forecast to make half a kilowatt-hour, and on a day with no such hour it planned for the day after instead. On a forecast sitting on that line the answer changed each time the forecast was refreshed. Now no night runs past noon. On Octopus Flux this changes nothing about when the battery charges or sells. It matters when the plugin plans the night by its own sum, on another tariff or when the Flux strategy cannot run the 2am charge.
 
 **5.155.0 (22 December 2026)** - **Money by the half hour, and live figures in weak light.** The cost of a day is now worked out at the price of each half hour, including the half hour still open, and a settled day uses Octopus's own half-hour readings. A free-hour credit counts on the day of its free hour. A past day with no price of its own shows as unknown instead of borrowing today's price, and a day that Octopus never completes is settled after a week from the plugin's own record. Totals always add up to the pennies on show. In weak light the live solar and house watts no longer read low, because they go by what the solar arrays add up to when the inverter's own figure falls short, and the day's solar peak needs two readings in a row. All of this is what is shown: when the battery charges and sells is decided exactly as before.
 

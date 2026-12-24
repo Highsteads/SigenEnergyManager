@@ -590,20 +590,20 @@ class DevicesMixin:
             if _bank_first_holding else decision.reason
         )
 
+        soc_at_dawn, dawn_viable = self._dawn_states(decision)
+
         states = [
             {"key": "managerStatus",       "value": "Running" if not self.store["vpp_active"] else "VPP Active"},
             {"key": "currentAction",       "value": action_display},
             # currentMode (List enum) appended below, guarded — see note before
             # the updateStatesOnServer call.
             {"key": "currentReason",       "value": _reason_display[:255]},
-            # 5.145.2: blank with socAtDawn, never the default True (CliveS,
-            # 10-Nov-2026: blank rather than keep the last answer).
-            {"key": "dawnViable",          "value": _dawn_viable_state_value(decision)},
-            # 5.145.1: blank when this decision made no dawn forecast (a VPP or
-            # Saving Session export, a free hour, a stand-down). It used to be
-            # published as 0, and on 01-Nov-2026 the morning brief repeated that
-            # as "about 0% full by the time the panels get going".
-            {"key": "socAtDawn",           "value": _dawn_state_value(decision.soc_at_dawn_kwh)},
+            # Both blank when there is no answer, never a default True or a 0
+            # (CliveS, 10-Nov-2026: blank rather than keep the last answer; on
+            # 01-Nov-2026 the morning brief repeated a 0 as "about 0% full by the
+            # time the panels get going"). See _dawn_states.
+            {"key": "dawnViable",          "value": dawn_viable},
+            {"key": "socAtDawn",           "value": soc_at_dawn},
             {"key": "importActive",        "value": str(self.store["import_active"])},
             {"key": "importScheduled",     "value": str(bool(self.store["import_scheduled_time"]))},
             {"key": "importScheduledTime", "value": scheduled_str},

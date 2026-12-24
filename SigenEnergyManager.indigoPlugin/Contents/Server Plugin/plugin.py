@@ -153,9 +153,10 @@
 #              Claude Opus 5.6 (5.154.2 - the plan ahead runs on today's Flux prices until tomorrow's arrive);
 #              Claude Opus 5.6 (5.154.3 - the plan ahead ends a power cut's hold when it ends);
 #              Claude Opus 5.6 (5.154.4 - log line only: on Flux, Go and fixed tariffs the tariff line gives the price now and no longer says tomorrow's is not published);
-#              Claude Opus 5.6 (5.155.0 - money by the half hour, credits on their free hour, live figures in weak light; for show only)
-# Date:        22-12-2026 UK
-# Version:     5.155.0
+#              Claude Opus 5.6 (5.155.0 - money by the half hour, credits on their free hour, live figures in weak light; for show only);
+#              Claude Opus 5.6 (5.155.1 - a dull day keeps its morning; the device's battery at sunrise comes from the plan ahead)
+# Date:        24-12-2026 UK
+# Version:     5.155.1
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of
@@ -2873,6 +2874,15 @@ def _dawn_viable_words(value):
     return f'"{text}"'
 
 
+def _sunrise_words(kwh, viable):
+    """The battery at the next sunrise as the two log reports say it, from the
+    socAtDawn and dawnViable states."""
+    kwh = "" if kwh is None else str(kwh).strip()
+    if not kwh:
+        return "Not worked out just now"
+    return f"Battery about {kwh} kWh  |  Lasts until then: {_dawn_viable_words(viable)}"
+
+
 def _finite_or_none(value, places):
     """A real, finite number rounded to `places`, or None.
 
@@ -3680,16 +3690,12 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
     def _write_site_config(self):
         """Write a shared site_config.json that companion scripts can read.
 
-        The optimiser script (Python Scripts/openmeteo_battery_optimiser.py)
-        used to hardcode duplicates of every site constant — a maintenance
-        hazard that caused FLOOD_PREV_FORECAST_MULT to drift (script had 4.0
-        while the plugin had 3.0).  Now the plugin is the single source of
-        truth: every plugin start, and every PluginConfig save, writes this
-        JSON to a stable path.  The script reads it with fallbacks to its
-        existing constants in case the file is missing.
-
-        Written to the Python Scripts folder — same place the optimiser
-        already reads openmeteo_forecast.json from, so no extra plumbing.
+        A script that kept its own copies of the site constants drifted from
+        the plugin (FLOOD_PREV_FORECAST_MULT was 4.0 there and 3.0 here), so
+        the plugin is the one source: every plugin start, and every PluginConfig
+        save, writes this JSON to a stable path in the Python Scripts folder.
+        That script was retired on 22-12-2026. winter_import_forecast.py reads
+        the file now.
         """
         prefs = self.pluginPrefs
         try:
@@ -3791,14 +3797,9 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
                 return {k: round((a[k] * wa + b[k] * wb) / (wa + wb), 4) for k in a}
 
             # The four real buckets are monday / tuefri / saturday / sunday.
-            # `weekday` and `weekend` are KEPT as the Mon-Fri and Sat-Sun blends
-            # they used to mean, because an older copy of
-            # openmeteo_battery_optimiser.py asks for them by name and a config
-            # file that silently lost the key it reads would send that script to
-            # its Octopus-grid-only fallback — which under-counts a solar house
-            # by about half, and warns about it in a log nobody reads at 20:00.
-            # Publishing them as BLENDS rather than as one of the buckets keeps
-            # such a reader unbiased over the week instead of merely working.
+            # `weekday` and `weekend` are the Mon-Fri and Sat-Sun blends of them.
+            # winter_import_forecast.py reads those two by name, so keep them. As
+            # BLENDS, not one of the buckets, they are unbiased over the week.
             hourly_tf  = _hourly(_tf_scale)
             hourly_mon = _hourly(_mon_scale)
             hourly_sat = _hourly(_sat_scale)
@@ -3825,8 +3826,8 @@ class Plugin(FluxMixin, VppMixin, OctopusEventsMixin, ResilienceMixin, Dashboard
             if len(_days_48.get(6) or []) == 48:
                 hourly_sun = {str(h): round(_days_48[6][2 * h] + _days_48[6][2 * h + 1], 4)
                               for h in range(24)}
-            hourly_wd  = _blend(hourly_mon, hourly_tf, 1.0, 4.0)   # Mon-Fri, legacy
-            hourly_we  = _blend(hourly_sat, hourly_sun)            # Sat-Sun, legacy
+            hourly_wd  = _blend(hourly_mon, hourly_tf, 1.0, 4.0)   # Mon-Fri
+            hourly_we  = _blend(hourly_sat, hourly_sun)            # Sat-Sun
             consumption_block = {
                 "source":            "sigen_inverter_48slot",
                 "daily_kwh_tuefri":   round(_total * _tf_scale,  2),

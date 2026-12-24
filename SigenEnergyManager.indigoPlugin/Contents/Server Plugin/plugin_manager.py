@@ -217,7 +217,6 @@ class ManagerMixin:
                 self.store["manager_hands_off_reason"] = (
                     "the Flux supervisor holds the inverter")
                 self._update_manager_device(decision, snapshot)
-                self._publish_flood_preview(snapshot, decision)
                 return
         self.store["manager_hands_off_reason"] = ""
         self._check_pv_first_charge()
@@ -238,11 +237,6 @@ class ManagerMixin:
 
         # 9. Push device state
         self._update_manager_device(decision, snapshot)
-
-        # 10. Publish the flood-export gate preview for the openmeteo advisory so it
-        #     reports the SAME gate the manager acts on (single source of truth — stops
-        #     the advisory re-deriving and drifting; see the 23/24-Jun-2026 case).
-        self._publish_flood_preview(snapshot, decision)
 
     def _tariff_pending(self):
         """True while the first Octopus tariff read after a restart is still awaited.
@@ -638,40 +632,6 @@ class ManagerMixin:
             # forecast/input shape occurs.
             self.store["shadow_skip_reason"] = f"sample raised {exc!r}"
             self.logger.debug(f"[Shadow] pacing sample skipped: {exc!r}")
-
-    def _publish_flood_preview(self, snapshot, decision):
-        """Write sigen_flood_preview.json so openmeteo_battery_optimiser.py can report
-        the flood-export gate verbatim instead of re-deriving it.  Best-effort and
-        side-effect-free with respect to control — any failure is logged and swallowed
-        so it can never disrupt the manager tick.  Published every tick (incl. daytime)
-        because the preview is forward-looking: would_fire answers "would the gate drain
-        tonight given the current forecast and SOC", which is exactly what the advisory's
-        20:00 (still-daylight) run needs."""
-        try:
-            preview = self.manager.compute_flood_preview(snapshot)
-        except Exception as exc:
-            self.logger.debug(f"[FloodPreview] compute failed: {exc!r}")
-            return
-        try:
-            today_export_kwh = float(
-                self.latest_inverter_data.get("gridDailyExportKwh", 0.0) or 0.0
-            )
-        except (TypeError, ValueError):
-            today_export_kwh = 0.0
-        preview["today_export_kwh"] = round(today_export_kwh, 2)
-        preview["export_active"]    = bool(getattr(snapshot, "export_active", False))
-        preview["decision_action"]  = decision.action
-        preview["generated_at"]     = datetime.now(timezone.utc).isoformat()
-        preview["plugin_version"]   = self.pluginVersion
-        path = ("/Library/Application Support/Perceptive Automation/"
-                "Python Scripts/sigen_flood_preview.json")
-        tmp = path + ".tmp"
-        try:
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(preview, f, indent=2)
-            os.replace(tmp, path)   # atomic — readers never see a half-written file
-        except OSError as exc:
-            self.logger.warning(f"[FloodPreview] Cannot write {path}: {exc}")
 
     def _build_manager_snapshot(self, soc_pct, export_enabled, vpp_reserved_kwh):
         """Construct the immutable snapshot passed to manager.evaluate().

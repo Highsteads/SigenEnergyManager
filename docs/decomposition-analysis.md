@@ -67,8 +67,8 @@ of the writers of `export_active`. It also calls `_save_home_profile()` as a sid
 
 `daily_history.json` is touched by **14 methods**, the widest ownership spread of any store.
 
-`sigen_site_config.json` and `sigen_flood_preview.json` are **published contracts** — the
-companion optimiser script reads both — so their shape is fixed.
+`sigen_site_config.json` is a **published contract** — other scripts read it — so its shape is
+fixed.
 
 ## Test coverage
 

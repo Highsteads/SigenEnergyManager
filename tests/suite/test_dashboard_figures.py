@@ -41,6 +41,7 @@ PRICE_P   = 20.0                     # one price all day
 STORED_P  = PRICE_P / 0.948          # what a kWh in the battery is worth
 UTC       = timezone.utc
 LONDON    = ZoneInfo("Europe/London")
+NEXT_DAWN = plugin.BatteryManager.__dict__["next_dawn"]     # the real one, under _first_sun
 
 
 def _anchor(p, day, soc, after_midnight_s=30.0):
@@ -521,13 +522,19 @@ class TestDawnOnTheStatusReply(unittest.TestCase):
     def _decision(self, p):
         return _status(p)["decision"]
 
-    @staticmethod
-    def _first_sun(p, **hours_from_now):
-        """What the forecast gives the manager as its dawn times."""
-        now = datetime.now(UTC)
-        p.latest_forecast_data = {"_dawn_times": {
-            str(i): now + timedelta(hours=h)
-            for i, h in enumerate(hours_from_now.values())}}
+    def _first_sun(self, p, **hours_from_now):
+        """The dawns the manager goes by, whatever the time of day the suite runs.
+
+        Which dawn is the next one for a forecast is next_dawn's own work, tested
+        with its clock pinned in test_dull_day_dawn.py.
+        """
+        now   = datetime.now(UTC)
+        dawns = [now + timedelta(hours=h) for h in hours_from_now.values()]
+        p.latest_forecast_data = {"_dawn_times": {"made up": dawns[0]}}
+        patcher = patch.object(plugin.BatteryManager, "next_dawn",
+                               side_effect=lambda after, *_: min(d for d in dawns if d > after))
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_the_plan_is_quoted_with_its_charge_counted(self):
         p = self._plugin()
@@ -542,7 +549,7 @@ class TestDawnOnTheStatusReply(unittest.TestCase):
         self.assertLess(abs((when - datetime.now(UTC)) - timedelta(hours=10)),
                         timedelta(seconds=10))
         self.assertEqual(self.sunrise.call_args[0][1:], (51.5, 0.0))
-        # the manager's own decision, which the device states come from, is untouched
+        # the manager's own decision is untouched
         self.assertEqual(p.latest_decision.soc_at_dawn_kwh, 0.3)
         self.assertIs(p.latest_decision.dawn_viable, False)
 
@@ -688,7 +695,8 @@ class TestDawnOnTheStatusReply(unittest.TestCase):
         p.latest_forecast_data = {}
         self.sunrise.side_effect = lambda after, lat, lon: after + timedelta(hours=22)
         for hours, quoted in ((1, False), (21, True)):
-            with patch.object(plugin.BatteryManager, "_fallback_dawn",
+            with patch.object(plugin.BatteryManager, "next_dawn", NEXT_DAWN), \
+                 patch.object(plugin.BatteryManager, "_fallback_dawn",
                               side_effect=lambda now, local: now + timedelta(hours=hours)):
                 got = self._decision(p)
                 self.assertEqual(got["soc_at_dawn_kwh"] is not None, quoted, hours)

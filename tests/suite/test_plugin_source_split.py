@@ -89,7 +89,7 @@ MIN_METHODS = {"FluxMixin": 46, "VppMixin": 62, "OctopusEventsMixin": 37,
                 "ImportControlMixin": 36,
                 "ProfileMixin": 19,
                 "DevicesMixin": 10,
-                "ManagerMixin": 20}
+                "ManagerMixin": 19}
 
 
 # Tariff methods that left Plugin in stage 7 (checked by name so none comes back by accident).

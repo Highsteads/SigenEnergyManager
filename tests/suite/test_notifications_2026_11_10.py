@@ -435,7 +435,10 @@ class TestDawnForecastIsBlankWhenThereIsNone(unittest.TestCase):
         self.assertIn('"soc_at_dawn_kwh": (_finite_or_none(dawn_dec.soc_at_dawn_kwh, 1)', src)
 
     def _published(self, decision):
+        """With the Flux strategy off: see test_dawn_viable_blank._published."""
         p = MagicMock()
+        p._flux_armed.return_value = False
+        p._dawn_states = lambda dec: plugin.Plugin._dawn_states(p, dec)
         p.store = defaultdict(lambda: None, vpp_active=True, import_active=False,
                               export_active=False, import_scheduled_time=None)
         p.pluginPrefs = {}

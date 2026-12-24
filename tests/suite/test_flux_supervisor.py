@@ -983,7 +983,7 @@ class TestManagerWaitsForTheTariff(unittest.TestCase):
         for name in ("_check_vpp_overrun", "_update_pv_tracking", "_apply_seasonal_override",
                      "_apply_storm_override", "_record_solar_overflow_shadow",
                      "_record_bank_first_metrics", "_log_manager_decision",
-                     "_note_import_hold", "_update_manager_device", "_publish_flood_preview",
+                     "_note_import_hold", "_update_manager_device",
                      "_verify_ems_registers", "_act_on_decision", "_build_manager_snapshot"):
             setattr(p, name, MagicMock())
         p.manager = MagicMock()
@@ -2052,7 +2052,7 @@ class TestManagerStandsDown(unittest.TestCase):
                      "_update_pv_tracking", "_record_solar_overflow_shadow",
                      "_record_bank_first_metrics", "_log_manager_decision",
                      "_note_import_hold", "_check_vpp_overrun",
-                     "_update_manager_device", "_publish_flood_preview",
+                     "_update_manager_device",
                      "_verify_ems_registers", "_act_on_decision"):
             setattr(p, name, MagicMock())
         p._resolve_export_lockout = MagicMock(return_value=True)

@@ -50,7 +50,11 @@ HERE = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
 
 
 def _published(decision):
+    """The states with the Flux strategy off, when the manager's own figure is the
+    device's. With it on they come from the plan ahead: test_dull_day_dawn.py."""
     p = MagicMock()
+    p._flux_armed.return_value = False
+    p._dawn_states = lambda dec: plugin.Plugin._dawn_states(p, dec)
     p.store = defaultdict(lambda: None, vpp_active=True, import_active=False,
                           export_active=False, import_scheduled_time=None)
     p.pluginPrefs = {}
@@ -158,7 +162,9 @@ class TestTheStatusLogLines(unittest.TestCase):
         src = _plugin_source.plugin_source()
         self.assertFalse("Viable={viable}" in src)
         self.assertFalse("Dawn viability:      {viable}" in src)
-        self.assertEqual(src.count("_dawn_viable_words(viable)"), 2)
+        # both through the one function that words the pair (5.155.1)
+        self.assertEqual(src.count("_dawn_viable_words(viable)"), 1)
+        self.assertEqual(src.count("{_sunrise_words(soc_dawn, viable)}"), 2)
 
 
 class TestAHeldManagerHasNoAnswer(unittest.TestCase):

@@ -414,11 +414,10 @@ class MenusActionsMixin:
             action   = mgr.states.get("currentAction", "unknown")
             reason   = mgr.states.get("currentReason", "")
             viable   = mgr.states.get("dawnViable", "")
-            soc_dawn = mgr.states.get("socAtDawn", "?")
+            soc_dawn = mgr.states.get("socAtDawn", "")
             sched    = mgr.states.get("importScheduledTime", "")
             log(f"[Status] Manager:  {action}  |  {reason}")
-            _dawn_txt = f"{soc_dawn} kWh" if str(soc_dawn).strip() else "not forecast just now"
-            log(f"[Status] Dawn:     Viable {_dawn_viable_words(viable)}  |  SOC at dawn {_dawn_txt}"
+            log(f"[Status] Sunrise:  {_sunrise_words(soc_dawn, viable)}"
                 + (f"  |  Import scheduled {sched}" if sched else ""))
 
         # --- Tomorrow ---
@@ -721,7 +720,7 @@ class MenusActionsMixin:
         action   = mgr.states.get("currentAction", "Unknown") if mgr else "Unknown"
         reason   = mgr.states.get("currentReason", "") if mgr else ""
         viable   = mgr.states.get("dawnViable", "") if mgr else ""
-        soc_dawn = mgr.states.get("socAtDawn", "?") if mgr else "?"
+        soc_dawn = mgr.states.get("socAtDawn", "") if mgr else ""
 
         fcast         = self._find_device("solarForecast")
         # correctedTodayKwh is the WHOLE-day bias-corrected forecast.  For the
@@ -765,8 +764,7 @@ class MenusActionsMixin:
         log(f"[Today] Manager action:      {action}")
         if reason:
             log(f"[Today] Reason:              {reason}")
-        _dawn_txt = f"{soc_dawn} kWh" if str(soc_dawn).strip() else "not forecast just now"
-        log(f"[Today] Dawn viability:      {_dawn_viable_words(viable)}  |  SOC at dawn: {_dawn_txt}")
+        log(f"[Today] At sunrise:          {_sunrise_words(soc_dawn, viable)}")
         log(f"[Today] Tariff:              {t_name}{rate_str}{tmrw_str}")
         log(f"[Today] Tomorrow forecast:   {fcst_tmrw} kWh solar expected")
         log(f"[Today] Live:                PV {pv_now} W  |  Grid {grid_now} W")

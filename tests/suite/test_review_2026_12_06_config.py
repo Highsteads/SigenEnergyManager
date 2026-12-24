@@ -487,6 +487,7 @@ def _manager_states(**store):
                           export_active=False, import_scheduled_time=None)
     p.store.update(store)
     p.pluginPrefs = {}
+    p._dawn_states.return_value = ("", "")
     dev = MagicMock()
     dev.states = {}
     p._find_device.return_value = dev

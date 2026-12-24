@@ -696,6 +696,29 @@ class DashboardMixin:
         out["dawn_viable"]              = True if lasts else None
         return out
 
+    def _dawn_states(self, decision):
+        """(socAtDawn, dawnViable) as the Battery Manager device shows them.
+
+        5.155.1: the plan ahead's figure for the next sunrise, the one the
+        dashboards give, and blank when no fresh plan reaches it. Until then the
+        device had the manager's own sum. That leaves out the 4pm sale and
+        tonight's charge, so it stood at the 1% floor from the evening until the
+        2am charge, and a device has no room to say so beside it.
+
+        With the Flux strategy off there is no plan and no planned sale or
+        charge: the manager does the night itself, and its own sum stands.
+        """
+        if not self._flux_armed():
+            return _dawn_state_value(decision.soc_at_dawn_kwh), _dawn_viable_state_value(decision)
+        # given no figure of the manager's to fall back on, so with no plan both are None
+        # (a name of its own, or a pass here would clear the page's "already said")
+        shown  = self._shown_or_blank(
+            "The device's battery at sunrise",
+            lambda: self._dawn_outlook(self.store, self.latest_forecast_data, None, {}),
+            lambda: {"soc_at_dawn_kwh": None, "dawn_viable": None})
+        viable = shown["dawn_viable"]
+        return _dawn_state_value(shown["soc_at_dawn_kwh"]), "" if viable is None else str(viable)
+
     def _sale_before(self, sunrise, now):
         """Whether the 4pm to 7pm sale could still take from the battery before `sunrise`.
 
@@ -713,16 +736,17 @@ class DashboardMixin:
         """Whether the manager's projection runs to the dawn after `sunrise`.
 
         The manager's dawn is the first forecast hour with real sun in it, often
-        10am or 11am in winter. Between sunrise and that hour it is still
-        projecting to this morning, so its figure is not about the next sunrise:
-        it read 30 kWh there and then fell to 10 as that hour passed.
+        10am or 11am in winter and never after noon (BatteryManager.next_dawn).
+        Between sunrise and that hour it is still projecting to this morning, so
+        its figure is not about the next sunrise: it read 30 kWh there and then
+        fell to 10 as that hour passed.
         """
         # A decision can be a minute or two old, so allow for its age.
         as_at = now - timedelta(seconds=2 * MANAGER_EVAL_INTERVAL)
-        dawns = (fcast or {}).get("_dawn_times") or {}
-        dawn = min((d for d in dawns.values() if d > as_at), default=None)
-        if dawn is None:
-            dawn = BatteryManager._fallback_dawn(as_at, as_at.astimezone(_london_tz()))
+        fcast = fcast or {}
+        dawn = BatteryManager.next_dawn(
+            as_at, as_at.astimezone(_london_tz()), fcast.get("_dawn_times") or {},
+            fcast.get("_hourly_p50_today") or {})
         return abs((dawn - sunrise).total_seconds()) < 12 * 3600
 
     def get_dashboard_history(self, hours=24):

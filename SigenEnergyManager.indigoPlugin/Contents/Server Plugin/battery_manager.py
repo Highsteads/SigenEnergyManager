@@ -11,7 +11,12 @@
 #              3.18: Claude Fable 5.2, 10-11-2026
 #              3.19: Claude Fable 5.2, 10-12-2026 (clip check: the tracking
 #              factor may raise the forecast, never lower it)
-# Version:     3.19
+#              3.20: Claude Opus 5.6, 24-12-2026
+# Version:     3.20
+# 3.20 - A DAY TOO DULL TO HAVE AN HOUR OF USEFUL SUN STILL HAS A MORNING (next_dawn). It had
+#       no entry in dawn_times and was skipped, so the night ran on to the day after. On
+#       24-12-2026 the forecast sat about the 500 Wh line and the battery at dawn went from
+#       28 to 7 kWh and back five times. Now no morning runs past noon.
 # 3.18 - Decision.soc_at_dawn_kwh defaults to None, not 0.0. Fifteen decisions (VPP and
 #       Saving Session exports, free hours, stand-downs) are made without a dawn forecast,
 #       and the plugin published their 0.0 as a forecast of an empty battery.
@@ -464,6 +469,10 @@ except ImportError:
 SOLAR_OVERFLOW_MIN_CHARGE_W   = 200   # minimum charge cap floor (avoid writing 0W to register)
 SOLAR_OVERFLOW_CAP_DEADBAND_W = 500   # only rewrite limit if cap changes by > this
 SOLAR_DUSK_THRESHOLD_WH       = 500   # Wh/hr below which a slot is considered post-dusk
+
+# v3.20 - by this hour (London) the night's part of a day is over, however little sun the
+# forecast gives it. See BatteryManager.next_dawn.
+LATEST_DAWN_HOUR = 12
 
 # v3.10 — hysteresis on the ENGAGE side of the physics gate. The gate asks whether
 # today's remaining solar exceeds the room left in the battery; sitting on that
@@ -1668,7 +1677,7 @@ class BatteryManager:
                           falls on: tomorrow before local midnight, today after it.
                           Never True on an unknown forecast with no weekly mean.
 
-        Dawn is found by forward-scan (safe across BST/UTC midnight boundary).
+        Dawn is the next one after now: see next_dawn.
         Dusk is the last P50 slot >= SOLAR_DUSK_THRESHOLD_WH today.
         """
         cap_kwh         = snapshot.capacity_kwh
@@ -1691,20 +1700,7 @@ class BatteryManager:
         tomorrow_weekday  = tomorrow_date.weekday()
         tomorrow_need_kwh = need_for_weekday(snapshot, tomorrow_weekday)
 
-        # ── Find next dawn (forward-scan prevents BST/UTC date mismatch) ────
-        # dawn_times is keyed by LOCAL date, so scan from local_now.date(), not the
-        # UTC now.date() (which is a day behind in the 00:00-01:00 BST window).
-        dawn_dt = None
-        for _days in range(3):
-            _candidate = snapshot.dawn_times.get(
-                (local_now.date() + timedelta(days=_days)).strftime("%Y-%m-%d")
-            )
-            if _candidate is not None and _candidate > now:
-                dawn_dt = _candidate
-                break
-
-        if dawn_dt is None:
-            dawn_dt = self._fallback_dawn(now, local_now)
+        dawn_dt = self.next_dawn(now, local_now, snapshot.dawn_times, snapshot.forecast_p50)
 
         hours_to_dawn  = max(0.0, (dawn_dt - now).total_seconds() / 3600.0)
         overnight_kwh  = self._estimate_consumption_until(
@@ -1945,23 +1941,64 @@ class BatteryManager:
     # Solar Helper
     # ================================================================
 
+    @classmethod
+    def next_dawn(cls, now: datetime, local_now: datetime, dawn_times: Dict[str, datetime],
+                  hourly: Dict[str, float]) -> datetime:
+        """The next time after `now` at which the sun takes over from the battery.
+
+        dawn_times has each day's first hour of useful sun (500 Wh or more), keyed by
+        LOCAL date, so the scan starts from local_now.date() and not the UTC date, which
+        is a day behind from midnight to 1am in summer. `hourly` is the forecast's
+        hour-by-hour figures for its own today, wanted only for which day that is.
+
+        v3.20 (24-12-2026): a day too dull to have such an hour has no entry, and it was
+        skipped. The night then ran on to the day after, and the day in between was not
+        planned for at all: neither its need nor its sun. On a forecast about the line
+        each refresh put the day in or took it out, and the battery at dawn went from 28
+        to 7 kWh and back five times in one morning. So a day the forecast covers always
+        has a dawn, and no dawn is later than LATEST_DAWN_HOUR. Such a day now runs to
+        noon whether its best hour is a little under the line or a little over it.
+
+        A day is covered when it is the forecast's own today or tomorrow. With no dawn and
+        no day covered there is no forecast, and _fallback_dawn stands in.
+        """
+        named = {str(key)[:10] for key in hourly}
+        for days in range(3):
+            date   = local_now.date() + timedelta(days=days)
+            day    = date.strftime("%Y-%m-%d")
+            before = (date - timedelta(days=1)).strftime("%Y-%m-%d")
+            dawn   = dawn_times.get(day)
+            if dawn is None and day not in named and before not in named:
+                continue
+            latest = cls._local_hour(date, LATEST_DAWN_HOUR, now, local_now)
+            dawn   = latest if dawn is None else min(dawn, latest)
+            if dawn > now:
+                return dawn
+        return cls._fallback_dawn(now, local_now)
+
     @staticmethod
-    def _fallback_dawn(now: datetime, local_now: datetime) -> datetime:
+    def _local_hour(date, hour: int, now: datetime, local_now: datetime) -> datetime:
+        """`hour` o'clock London time on `date`, in a form that compares with `now`."""
+        naive = datetime(date.year, date.month, date.day, hour)
+        if now.tzinfo is None:                 # a naive clock is already local
+            return naive
+        aware = _london_localise(naive)
+        if aware is None:                      # no zone database: keep the wall clock
+            aware = naive.replace(tzinfo=local_now.tzinfo or now.tzinfo)
+        return aware
+
+    @classmethod
+    def _fallback_dawn(cls, now: datetime, local_now: datetime) -> datetime:
         """The next 07:00 London time after `now`, for when no dawn time is known.
 
         review 06-12-2026 (finding 30). This was 07:00 on the NEXT calendar day in
         the zone of `now` (UTC), so at 03:00 the "night" ran about 28 hours and the
         projection fell to the floor. Before 07:00 local the next dawn is today's.
         """
-        naive = local_now.replace(tzinfo=None, hour=7, minute=0, second=0, microsecond=0)
-        if local_now.replace(tzinfo=None) >= naive:
-            naive += timedelta(days=1)
-        if now.tzinfo is None:                 # a naive clock is already local
-            return naive
-        dawn = _london_localise(naive)
-        if dawn is None:                       # no zone database: keep the wall clock
-            dawn = naive.replace(tzinfo=local_now.tzinfo or now.tzinfo)
-        return dawn
+        date = local_now.date()
+        if local_now.hour >= 7:
+            date += timedelta(days=1)
+        return cls._local_hour(date, 7, now, local_now)
 
     @classmethod
     def _partial_forecast_day_kwh(cls, snapshot: ManagerSnapshot, day) -> Optional[float]:
@@ -3334,9 +3371,8 @@ class BatteryManager:
         automatically. The cutoff is reset to health_floor on return to self-consumption.
         """
         # Nighttime only — daytime export handled by solar overflow. The gate MATH
-        # lives in _compute_flood_preview (the single source of truth plugin.py also
-        # publishes for the openmeteo advisory); here we apply the nighttime guard and
-        # turn a would_fire=True preview into an actionable START_EXPORT decision.
+        # lives in _compute_flood_preview; here we apply the nighttime guard and turn a
+        # would_fire=True preview into an actionable START_EXPORT decision.
         if balance.is_daytime:
             return None
 
@@ -3386,12 +3422,9 @@ class BatteryManager:
         """Pure flood-export gate evaluation — NO nighttime guard, NO side effects.
 
         Single source of truth for the flood-prevention gate. _check_flood_prevention
-        applies the nighttime guard and builds the START_EXPORT Decision from this;
-        plugin.py publishes the returned dict (sigen_flood_preview.json) so the
-        openmeteo advisory reports the SAME gate the plugin acts on rather than
-        re-deriving it and drifting — the 23/24-Jun-2026 "promised export that never
-        ran" case, where the advisory used the plugin's day+2 'tomorrow' states at
-        01:45 instead of the refill day (today).
+        applies the nighttime guard and builds the START_EXPORT Decision from this.
+        Until 5.155.1 the plugin also wrote the returned dict to a file for a script
+        that has since been retired.
 
         Conditions (same algebra _check_flood_prevention used before, minus daytime):
           - Export MPAN active
@@ -3401,8 +3434,7 @@ class BatteryManager:
           - current SOC >= FLOOD_PREV_SOC_THRESHOLD_PCT (worth draining)
 
         would_fire answers "would the gate drain the battery if it were night now,
-        with the current forecast and SOC". The daytime guard is deliberately omitted
-        so a 20:00 (still-daylight) advisory run gets a forward signal for tonight.
+        with the current forecast and SOC". The daytime guard is the caller's.
         """
         refill_solar_kwh, refill_need_kwh, refill_vpp_kwh = self._refill_day_view(
             snapshot, balance
@@ -3454,9 +3486,8 @@ class BatteryManager:
         }
 
     def compute_flood_preview(self, snapshot: ManagerSnapshot) -> dict:
-        """Public entry: flood-export gate preview for the current snapshot, for
-        plugin.py to publish to the advisory. Recomputes the (pure, side-effect-free)
-        24h balance so evaluate()'s control path is left completely untouched."""
+        """The flood-export gate for a snapshot, balance and all, with no side effects.
+        Nothing in the plugin calls it since 5.155.1; the tests judge the gate by it."""
         balance = self._calculate_24h_balance(snapshot)
         return self._compute_flood_preview(snapshot, balance)
 

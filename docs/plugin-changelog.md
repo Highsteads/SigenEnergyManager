@@ -21,6 +21,16 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.155.1 - 24 December 2026
+
+**A dull day has a dawn.** `_dawn_times` holds each day's first forecast hour of 500 Wh or more, and a day without one has no entry. `_calculate_24h_balance` skipped such a day, so the night ran to the day after, and neither the need nor the sun of the day between was planned for. On a forecast about the line each refresh put the day in or took it out: 28, 6, 27, 7, 28, 7 kWh at dawn between 8:32am and 12:32pm on one morning. `BatteryManager.next_dawn` (battery_manager 3.20) is now the one owner of the next dawn, for the balance and for `_manager_dawn_follows`: every day the forecast covers has a dawn, and none is later than noon by the house clock (`LATEST_DAWN_HOUR`). With no forecast the 7am stand-in stays. `_dawn_times` itself, `is_daytime` and the Axle daylight test are as they were.
+
+Checked by running the old code and the new over every half hour on record since May (228 days, 10,555 half hours): with the Flux controller running the night, no action and no target differs. With the manager running it, 76 half hours differ, all on dull days or on one whose first good hour came at 1pm: it no longer says that tomorrow is short on the morning of a dull day with the battery at 85% to 98%, and an import queued then has a lower target. Agile was not replayed. There a dull morning now looks for blocks before noon, as a bright one does before its own dawn.
+
+**The battery at sunrise on the device.** `socAtDawn` and `dawnViable` come from the plan ahead through `_dawn_states`, by the same method as `/api/status`, while the Flux strategy is on, and are blank with no plan to go by. With it off there is no plan, and they are the manager's own figure as before. The state ids have not changed; the labels have.
+
+**Gone.** `sigen_flood_preview.json` is no longer written. The script that read it was retired on 22 December.
+
 ## v5.155.0 - 22 December 2026
 
 From the 21 December review of the Dashboards figures. For show only: no decision reads a value changed here.
