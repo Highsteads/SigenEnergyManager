@@ -7,6 +7,10 @@ nav_order: 9
 
 The newest version is at the top. A fuller, technical record of the recent versions is in the [developer changelog](plugin-changelog.md).
 
+## 5.157.0 - 27 December 2026
+
+**What the inverter uses itself.** An inverter takes some power to run, and loses some in turning battery power into mains power and back. The plugin now measures that, in the same reading as the solar and the battery, and shows it on the **Sigenergy Inverter** device as Inverter's Own Use. Here it is about 170 W all night, which used to look like something in the house with no meter. Home Consumption still has it in, as before, and nothing that charges or sells reads the new figure.
+
 ## 5.156.0 - 24 December 2026
 
 **Your closed bills from Octopus.** Once a day the plugin now reads your closed bills and keeps them, so that the Dashboards plugin can show what Octopus really charged beside what this plugin worked out for the same days. Other software can read them at `/api/bills`. A bill that Octopus splits over two statements, changes the price inside or makes again still comes out as one bill, and one that is not finished says what it waits for. The file that holds them has no account or meter number in it and only the Mac account that runs Indigo can open it. If Octopus does not answer, the last copy stays and the plugin asks again six hours later. Nothing about the battery has changed.

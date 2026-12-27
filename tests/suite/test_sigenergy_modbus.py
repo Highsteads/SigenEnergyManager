@@ -526,6 +526,7 @@ class TestSignedRegisterDecode(unittest.TestCase):
 
 from sigenergy_modbus import (   # noqa: E402
     PLANT_BATTERY_SOC, PLANT_ESS_SOH, INV_PV_STRING_BLOCK, PLANT_PV_POWER,
+    ABSENT_REPROBE_S, OUTPUT_BLOCK, PLANT_OUTPUT_POWER, inverter_loss_w,
     SLOW_CACHE_MAX_AGE_S, SLOW_READS_PER_CYCLE, decode_s32_pair,
 )
 
@@ -559,6 +560,8 @@ class TestReadAllPartial(unittest.TestCase):
         def _blk(register, count, slave=None, *a, **k):
             if register in fail:
                 return None
+            if register == PLANT_OUTPUT_POWER:            # 1.27: 6030 W out, then the same two
+                return None if PLANT_PV_POWER in fail else [0, 6030, 0, 0, 0, 5000, 0xFFFF, 0xFB50]
             if register == PLANT_PV_POWER:
                 # 30035-30038 as two big-endian S32s: PV 5000 W, ESS -1200 W.
                 return [0, 5000, 0xFFFF, 0xFB50]
@@ -617,8 +620,8 @@ class TestReadAllPartial(unittest.TestCase):
         calls = []
         def _blk_ok(register, count, slave=None, *a, **k):
             calls.append(register)
-            if register == PLANT_PV_POWER:
-                return [0, 5000, 0xFFFF, 0xFB50]
+            if register == PLANT_OUTPUT_POWER:
+                return [0, 6030, 0, 0, 0, 5000, 0xFFFF, 0xFB50]
             return [4, 4, 2101, 633, 3081, 624, 3146, 651, 2044, 615]
         m._read_block_u16 = _blk_ok
         data = m.read_all(force_full=True)
@@ -630,11 +633,11 @@ class TestReadAllPartial(unittest.TestCase):
         # v1.14: the four plant energy blocks go through the same primitive on a
         # full sweep, so the fast block is no longer the ONLY caller — but it is
         # still the first, and the latched string block still never appears.
-        self.assertEqual(calls[0], PLANT_PV_POWER)
+        self.assertEqual(calls[0], PLANT_OUTPUT_POWER)
         # 1.26: and the three alarm-word blocks (30605-30609, 30027-30030,
         # 30280-30281).
         from sigenergy_modbus import INV_ALARM1, PLANT_MERGED_ALARM1, PLANT_MERGED_ALARM6
-        self.assertEqual(set(calls) - {PLANT_PV_POWER},
+        self.assertEqual(set(calls) - {PLANT_OUTPUT_POWER},
                          {PLANT_PV_TOTAL_KWH, PLANT_LOAD_TOTAL_KWH,
                           PLANT_ESS_CHARGE_TOTAL_KWH, PLANT_TOTAL_IMPORT_KWH,
                           INV_ALARM1, PLANT_MERGED_ALARM1, PLANT_MERGED_ALARM6})
@@ -688,7 +691,7 @@ class TestReadAllPartial(unittest.TestCase):
         m._seen.clear()
         m.read_all()
         self.assertIn(PLANT_BATTERY_SOC, m._seen)
-        self.assertIn(PLANT_PV_POWER, m._seen)      # the block covers PV + ESS
+        self.assertIn(PLANT_OUTPUT_POWER, m._seen)  # the block covers PV + ESS
 
     def test_slow_keys_are_served_from_cache_not_dropped(self):
         """A cycle that did not re-read a slow register still returns its key.
@@ -711,7 +714,70 @@ class TestReadAllPartial(unittest.TestCase):
         data = m.read_all()
         self.assertEqual(data["pvPowerWatts"], 5000)
         self.assertEqual(data["batteryPowerWatts"], -1200)
-        self.assertEqual(m._seen.count(PLANT_PV_POWER), 1)
+        self.assertEqual((m._seen.count(PLANT_OUTPUT_POWER), m._seen.count(PLANT_PV_POWER)), (1, 0))
+
+    # --- the inverter's own use (1.27) ---------------------------------
+
+    def test_what_the_inverter_keeps_is_what_goes_in_less_what_comes_out(self):
+        """Eight readings of the real inverter, 27-12-2026 07:57, before dawn."""
+        for out, batt, lost in ((817, -986, 169), (837, -995, 158), (817, -989, 172), (814, -993, 179),
+                                (812, -1002, 190), (811, -984, 173), (812, -985, 173), (808, -992, 184)):
+            self.assertEqual(inverter_loss_w(out, 0, batt), lost)
+        self.assertEqual(inverter_loss_w(-10370, 0, 9976), 394)   # drawing from the grid to charge
+        self.assertEqual(inverter_loss_w(1005, 1000, 0), 0)       # a few watts of disagreement
+        for bad in ((None, 0, -986), (817, None, -986), (817, 0, None), (0, 0, -9000), (9000, 0, 0)):
+            self.assertIsNone(inverter_loss_w(*bad), bad)
+
+    def test_the_loss_comes_with_the_same_read_and_changes_no_other_figure(self):
+        data = self._mk().read_all()
+        self.assertEqual(data["inverterLossWatts"], 170)
+        bare = self._mk(fail_addrs={PLANT_OUTPUT_POWER}).read_all()
+        self.assertNotIn("inverterLossWatts", bare)
+        for key in ("pvPowerWatts", "batteryPowerWatts", "gridPowerWatts", "homePowerWatts"):
+            self.assertEqual(data[key], bare[key], key)
+
+    def test_without_the_output_the_flows_are_read_as_they_always_were(self):
+        m = self._counting(fail_addrs={PLANT_OUTPUT_POWER})
+        for n in range(1, 5):
+            m._seen.clear()
+            self.assertIsNotNone(m.read_all())
+            self.assertEqual(m._seen.count(PLANT_OUTPUT_POWER), 1 if n <= 3 else 0)   # three strikes
+            self.assertEqual(m._seen.count(PLANT_PV_POWER), 1)
+        m._absent_since[OUTPUT_BLOCK] -= ABSENT_REPROBE_S + 1
+        m.read_all(force_full=True)                   # the slow tier lets the latch go
+        for asked in (1, 0):                          # one try, and one failure latches it again
+            m._seen.clear()
+            m.read_all()
+            self.assertEqual(m._seen.count(PLANT_OUTPUT_POWER), asked)
+            self.assertIn(OUTPUT_BLOCK, m._energy_block_absent)
+
+    def test_the_figure_comes_back_after_a_latch_and_a_short_reply_is_no_reading(self):
+        m, whole = self._mk(), [0, 6030, 0, 0, 0, 5000, 0xFFFF, 0xFB50]
+        good = m._read_block_u16
+        m._read_block_u16 = lambda r, c, slave=None: whole[:7] if r == PLANT_OUTPUT_POWER else good(r, c, slave)
+        for _ in range(3):
+            self.assertEqual(m._read_flows(), ((5000, -1200), None))
+        self.assertIn(OUTPUT_BLOCK, m._energy_block_absent)
+        m._read_block_u16 = good
+        m._absent_since[OUTPUT_BLOCK] -= ABSENT_REPROBE_S + 1
+        m._release_old_latches()
+        self.assertEqual(m._read_flows(), ((5000, -1200), 6030))
+        self.assertEqual((m._energy_block_misses[OUTPUT_BLOCK], OUTPUT_BLOCK in m._reprobing), (0, False))
+
+    def test_a_busy_inverter_is_no_strike_and_a_dead_link_is_not_asked_twice(self):
+        m = self._mk(fail_addrs={PLANT_OUTPUT_POWER})
+        m._last_block_error_code = 6
+        for _ in range(4):
+            m._read_flows()
+        self.assertNotIn(OUTPUT_BLOCK, m._energy_block_absent)
+        asked = []
+
+        def _dead(register, count, slave=None):
+            asked.append(register)
+            m._connected = False
+        m._read_block_u16 = _dead
+        self.assertEqual(m._read_flows(), (None, None))
+        self.assertEqual(asked, [PLANT_OUTPUT_POWER])
 
     def test_failed_fast_block_costs_both_keys_and_returns_none(self):
         m = self._mk(fail_addrs={PLANT_PV_POWER})
@@ -1242,7 +1308,7 @@ class TestLifetimeEnergyBlocks(unittest.TestCase):
         self.assertIn("batteryChargeLifetimeKwh", data)
         seen = []
         m._read_block_u16 = (lambda register, count, slave=None, *a, **k:
-                             seen.append(register) or [0, 5000, 0xFFFF, 0xFB50])
+                             seen.append(register) or [0, 6030, 0, 0, 0, 5000, 0xFFFF, 0xFB50])
         m.read_all(force_full=True)
         self.assertNotIn(PLANT_LOAD_TOTAL_KWH, seen)
 

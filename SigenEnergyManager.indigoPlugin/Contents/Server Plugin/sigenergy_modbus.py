@@ -3,15 +3,17 @@
 # Filename:    sigenergy_modbus.py
 # Description: Sigenergy inverter Modbus TCP client - reads all registers
 #              and controls battery via Remote EMS
-# Author:      CliveS & Claude Opus 5; Claude Opus 5.5 (1.16-1.24, 1.26); Claude Fable 5.2 (1.25)
+# Author:      CliveS & Claude Opus 5; Claude Opus 5.5 (1.16-1.24, 1.26); Claude Opus 5.6 (1.27); Claude Fable 5.2 (1.25)
 # Date:        27-09-2026 21:40; 1.18 01-10-2026; 1.19 02-10-2026; 1.20 28-10-2026; 1.21 28-10-2026;
-#              1.22 01-11-2026; 1.23 01-11-2026; 1.24 03-11-2026; 1.25 06-12-2026; 1.26 07-12-2026
-# Version:     1.26 (07-12-2026: every alarm word is read, not just inverter word 1:
+#              1.22 01-11-2026; 1.23 01-11-2026; 1.24 03-11-2026; 1.25 06-12-2026; 1.26 07-12-2026; 1.27 27-12-2026
+# Version:     1.27 (27-12-2026: 30031, the inverter's own output, in the same read as PV and
+#              battery, for inverterLossWatts. Read only and for show.)
+# Previous:    1.26 (07-12-2026: every alarm word is read, not just inverter word 1:
 #              30605-30609 as one block in place of the single 30605 read, and the
 #              plant's 30027-30030, 30072 and 30280-30281, all in the slow tier. Each
 #              arrives as alarmWordNNNNN for sigen_alarms.py to name; alarm1Raw is
 #              unchanged. Read only: no register this plugin writes is touched.)
-# Previous:    1.25 (review 06-12-2026: every transaction after the TCP connect runs on a
+#              prior 1.25 (review 06-12-2026: every transaction after the TCP connect runs on a
 #              3 s timeout and one retry, so a silent inverter holds the plugin thread
 #              for 6 s, not 40; a busy or gateway exception reply is not a strike towards
 #              an absent-latch, and a latched block is tried again every three hours; a
@@ -200,6 +202,8 @@ PLANT_GRID_SENSOR_STATUS   = 30004    # U16: 0=not connected, 1=connected
 PLANT_GRID_ACTIVE_POWER    = 30005    # S32 (2 regs), gain 1000, kW. >0=import, <0=export
 PLANT_ON_OFF_GRID_STATUS   = 30009    # U16: 0=on-grid, 1=off-grid(auto), 2=off-grid(manual)
 PLANT_BATTERY_SOC          = 30014    # U16, gain 10, %
+PLANT_OUTPUT_POWER         = 30031    # S32 (2 regs), gain 1000, kW. The inverter's own AC output:
+                                      #   >0=supplying, <0=drawing to charge (probed 27-12-2026)
 PLANT_PV_POWER             = 30035    # S32 (2 regs), gain 1000, kW
 PLANT_ESS_POWER            = 30037    # S32 (2 regs), gain 1000, kW. >0=charge, <0=discharge
 PLANT_RUNNING_STATE        = 30051    # U16: 0=Standby, 1=Running, 2=Fault, 3=Shutdown
@@ -551,6 +555,9 @@ TRANSIENT_EXCEPTION_CODES = frozenset((5, 6, 10, 11))
 # it again without a line in the log; one good read brings it back and says so.
 ABSENT_REPROBE_S = 3 * 3600
 
+# The latch key of the block that starts at the inverter's own output (1.27).
+OUTPUT_BLOCK = "_output"
+
 # How many cycles running a slow read that was asked for by name is asked for
 # again after it fails (1.25). After that the rotation has it, as before.
 SLOW_DUE_MAX_TRIES = 3
@@ -692,6 +699,28 @@ def decode_s32_pair(regs):
         return None
 
 
+# What the inverter keeps for itself, between these it is believed. A week of
+# records put it between about 160 W (its own running, all night) and 675 W
+# (with 9.8 kW going into the battery).
+INVERTER_LOSS_SANE_W = (-100, 2000)
+
+
+def inverter_loss_w(output_w, pv_w, batt_w):
+    """Watts the inverter uses to run itself and loses in converting, or None.
+
+    What goes in on the DC side (panels, and the battery while it empties) less
+    what comes out on the AC side. homePowerWatts is worked out from the DC
+    side, so it holds these watts too: no meter in the house can see them.
+    All three come from one block read, so from one instant. For show only:
+    nothing that decides reads it.
+    """
+    if output_w is None or pv_w is None or batt_w is None:
+        return None
+    loss = pv_w - batt_w - output_w
+    low, high = INVERTER_LOSS_SANE_W
+    return max(0, loss) if low <= loss <= high else None
+
+
 def _locked(fn):
     """Serialise a primitive on the instance's RLock.
 
@@ -785,7 +814,8 @@ class SigenergyModbus:
         # plugin (30094 load lifetime, 30200/30204 ESS lifetime). Block A (30088)
         # and D (30216) have been read since v1.0 and carry no latch: a firmware
         # without them has bigger problems than a missing daily figure.
-        self._energy_block_misses  = {"_energyB": 0, "_energyC": 0}
+        # 1.27: and for the inverter's own output (30031), which is for show only.
+        self._energy_block_misses  = {"_energyB": 0, "_energyC": 0, OUTPUT_BLOCK: 0}
         self._energy_block_absent  = set()
 
         # Read tiering (v1.13). _slow_cache holds the last good value of every
@@ -1236,6 +1266,40 @@ class SigenergyModbus:
                         "are tried again every three hours.")
         return False
 
+    def _read_flows(self):
+        """((pv, battery) or None, the inverter's own output or None) (1.27).
+
+        30031-30038 in one transaction: output, reactive power, PV, battery.
+        PV and battery are what the controller decides by and the output is for
+        show, so if the longer read fails on a link that is up they are read by
+        themselves, as they always were, and only the output is missing.
+        """
+        if OUTPUT_BLOCK not in self._energy_block_absent:
+            regs = self._read_block_u16(PLANT_OUTPUT_POWER, 8)
+            if regs is not None and len(regs) >= 8:
+                out, flows = decode_s32_pair(regs[:4]), decode_s32_pair(regs[4:8])
+                if out is not None and flows is not None:
+                    self._energy_block_misses[OUTPUT_BLOCK] = 0
+                    if OUTPUT_BLOCK in self._reprobing:
+                        self._reprobing.discard(OUTPUT_BLOCK)
+                        self.logger.info("The inverter's own output (30031) is answering again, "
+                                         "so what it uses itself is measured again.")
+                    return flows, out[0]
+            if not self._connected:
+                return None, None
+            if self._last_block_error_code not in TRANSIENT_EXCEPTION_CODES:
+                self._energy_block_misses[OUTPUT_BLOCK] += 1
+                if self._energy_block_misses[OUTPUT_BLOCK] >= 3:
+                    self._energy_block_absent.add(OUTPUT_BLOCK)
+                    self._absent_since[OUTPUT_BLOCK] = time.monotonic()
+                    if OUTPUT_BLOCK in self._reprobing:
+                        self.logger.debug("The inverter's own output is still not answering")
+                    else:
+                        self.logger.info("The inverter's own output (30031) is not answering, so "
+                                         "what it uses itself is not measured. It is tried again "
+                                         "every three hours. Nothing else is affected.")
+        return decode_s32_pair(self._read_block_u16(PLANT_PV_POWER, 4)), None
+
     def _release_old_latches(self):
         """Let a block latched off ABSENT_REPROBE_S ago be tried once more (1.25).
 
@@ -1508,6 +1572,7 @@ class SigenergyModbus:
           batteryDailyDischargeKwh, batteryTempC, batteryCellVoltage,
           batteryMaxTempC, batteryMinTempC, homePowerWatts,
           modbusConnected, lastUpdate,
+          inverterLossWatts (1.27: only on a cycle it was read; for show),
           pvLifetimeKwh, homeLifetimeKwh, gridImportLifetimeKwh,
           gridExportLifetimeKwh, batteryChargeLifetimeKwh,
           batteryDischargeLifetimeKwh (v1.14 — lifetime counters, cached
@@ -1565,11 +1630,14 @@ class SigenergyModbus:
         # 30035-30038: PV power then ESS power, four consecutive DEFINED
         # registers, so the block is safe — a block containing an undefined
         # address fails whole.
-        pv_ess = self._read_block_u16(PLANT_PV_POWER, 4)
-        pair   = decode_s32_pair(pv_ess)
+        # 1.27: read from 30031 so that the inverter's own output is of that instant too.
+        pair, output = self._read_flows()
         if pair is not None:
             data["pvPowerWatts"]      = max(0, pair[0])
             data["batteryPowerWatts"] = pair[1]
+            loss = inverter_loss_w(output, data["pvPowerWatts"], pair[1])
+            if loss is not None:
+                data["inverterLossWatts"] = loss
         else:
             plant_errors += 1
         fast_reads = 5

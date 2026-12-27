@@ -157,9 +157,10 @@
 #              Claude Opus 5.6 (5.155.1 - a dull day keeps its morning; the device's battery at sunrise comes from the plan ahead);
 #              Claude Opus 5.6 (5.155.2 - on Agile the rest of today is planned first, and tomorrow waits for its prices);
 #              Claude Opus 5.6 (5.155.3 - on Agile a full battery is topped up only when it has room for 2 kWh);
-#              Claude Opus 5.6 (5.156.0 - Octopus's closed bills, read once a day, at /api/bills)
-# Date:        24-12-2026 UK
-# Version:     5.156.0
+#              Claude Opus 5.6 (5.156.0 - Octopus's closed bills, read once a day, at /api/bills);
+#              Claude Opus 5.6 (5.157.0 - what the inverter uses itself, measured; for show only)
+# Date:        27-12-2026 UK
+# Version:     5.157.0
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of

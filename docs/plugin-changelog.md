@@ -21,6 +21,12 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.157.0 - 27 December 2026
+
+`sigenergy_modbus.py` 1.27 reads 30031 to 30038 as one block (the inverter's AC output, reactive power, PV, battery) where it read 30035 to 30038, so there is no extra transaction. `inverter_loss_w` is PV - battery - output, and goes out as the state `inverterLossWatts`, -1 on a poll without it. Eight readings before dawn on 27 December gave 158 to 190 W, as a week of records had (house less every meter).
+
+PV and battery are what the controller decides by, so if the longer read fails on a live link they are read by themselves as before. Three failures leave the output alone for three hours. `homePowerWatts` is unchanged, own use included: every decision and record is built on it. 16,000 random situations and 18 whole days, old code against new, gave no difference.
+
 ## v5.156.0 - 24 December 2026
 
 New `bills.py`, pure, turns Octopus's statements into billing periods. `octopus_api.get_statements` asks for the newest six closed statements on a thread of its own with a limit of 60 seconds for the whole answer, and stands aside when the hour's requests are near the soft limit. `plugin_events._read_bills` runs on a worker, looks two minutes after a start and then every six hours, and asks only when the last good read is about a day old. `octopus_bills.json` is written whole or not at all, mode 0600, with no id in it. A damaged file is put aside and never written over. A bill that comes back with no lines at all is treated as a failure and the old copy stays. `GET /api/bills` answers from memory with each period's lines, what is still waited for, and the plugin's own sum for the same days, which is null while a day is missing. `_write_private_text` now writes until every byte is out. The controller's files are byte for byte the same.

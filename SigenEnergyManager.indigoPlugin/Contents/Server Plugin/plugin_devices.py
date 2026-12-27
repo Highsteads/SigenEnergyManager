@@ -232,6 +232,12 @@ class DevicesMixin:
                               ("batteryMaxTempC", 1), ("batteryMinTempC", 1)):
             if data.get(_key) is not None:
                 states.append(_num_state(_key, _as_float(data.get(_key), 0.0), _places))
+        # What the inverter keeps for itself (5.157.0). It goes with this poll's
+        # homePowerWatts, so a poll without it says -1, not known: the last one
+        # would be taken for a part of a figure it does not belong to.
+        if "inverterLossWatts" in dev.states:
+            states.append({"key": "inverterLossWatts",
+                           "value": _as_int(data.get("inverterLossWatts"), -1)})
         # Per-PV-string readings (v5.67.0). Written only for strings the
         # inverter actually reported — an unreported string's states stay at
         # their last value rather than being stamped with a fabricated 0

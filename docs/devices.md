@@ -19,7 +19,8 @@ The live readings from the inverter, brought up to date every 10 seconds unless 
 | **PV Power (W)** | What the solar panels are making now. |
 | **Grid Power (W, +import/-export)** | What the house is buying from or selling to the grid now. |
 | **Battery Power (W, +charge/-discharge)** | What is going into or out of the battery now. |
-| **Home Consumption (W)** | What the house is using now. |
+| **Home Consumption (W)** | What the house is using now, with the inverter's own use in it. |
+| **Inverter's Own Use (W)** | What the inverter takes to run itself and loses in turning battery power into mains power or back. It is measured, and it is -1 when it could not be read. |
 | **PV Daily**, **Grid Daily Import**, **Grid Daily Export**, **Home Daily** (kWh) | Today's totals, from midnight. |
 | **Battery Daily Charge** and **Battery Daily Discharge** (kWh) | What went into and came out of the battery today. |
 | **Energy Balance Today (kWh)** | A check that today's figures add up — solar and grid in against house, battery and grid out. It should stay close to zero. |

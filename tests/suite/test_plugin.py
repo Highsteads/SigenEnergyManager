@@ -1440,6 +1440,21 @@ class TestUpdateInverterDevice(unittest.TestCase):
         st, _ = self._run({"gridStatus": "Unknown (9)"})
         self.assertEqual(st["gridOnline"]["value"], 1)
 
+    def test_the_inverters_own_use_is_never_an_old_one(self):
+        p = plugin.Plugin.__new__(plugin.Plugin)
+        dev = MagicMock()
+        p._find_device, p.store = lambda which: dev, {}
+
+        def wrote(states, data):
+            dev.states = states
+            p._update_inverter_device(data)
+            return {s["key"]: s["value"] for s in dev.updateStatesOnServer.call_args[0][0]}
+        has = {"inverterLossWatts": 5}
+        self.assertEqual(wrote(has, {"inverterLossWatts": 172})["inverterLossWatts"], 172)
+        self.assertEqual(wrote(has, {"inverterLossWatts": 0})["inverterLossWatts"], 0)
+        self.assertEqual(wrote(has, {"homePowerWatts": 900})["inverterLossWatts"], -1)
+        self.assertNotIn("inverterLossWatts", wrote({}, {"inverterLossWatts": 172}))   # not on the device yet
+
     def test_no_device_is_safe(self):
         p = plugin.Plugin.__new__(plugin.Plugin)
         p._find_device = lambda which: None

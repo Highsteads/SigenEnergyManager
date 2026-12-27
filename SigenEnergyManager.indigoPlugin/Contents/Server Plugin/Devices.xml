@@ -41,6 +41,14 @@
                 <TriggerLabel>Home power changed</TriggerLabel>
                 <ControlPageLabel>Home Consumption (W)</ControlPageLabel>
             </State>
+            <!-- What the inverter uses to run itself and loses in converting
+                 (30031 against PV and battery). It is inside homePowerWatts.
+                 -1 while it is not known. For show only. -->
+            <State id="inverterLossWatts">
+                <ValueType>Integer</ValueType>
+                <TriggerLabel>Inverter's own use changed</TriggerLabel>
+                <ControlPageLabel>Inverter's Own Use (W)</ControlPageLabel>
+            </State>
             <State id="emsWorkMode">
                 <ValueType>String</ValueType>
                 <TriggerLabel>EMS mode changed</TriggerLabel>
