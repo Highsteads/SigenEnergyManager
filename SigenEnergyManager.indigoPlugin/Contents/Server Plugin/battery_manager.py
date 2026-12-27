@@ -12,7 +12,12 @@
 #              3.19: Claude Fable 5.2, 10-12-2026 (clip check: the tracking
 #              factor may raise the forecast, never lower it)
 #              3.20-3.22: Claude Opus 5.6, 24-12-2026
-# Version:     3.22
+#              3.23: Claude Opus 5.6, 27-12-2026
+# Version:     3.23
+# 3.23 - A FULL BATTERY ON GO, INTELLIGENT GO AND INTELLIGENT FLUX is topped up only when it has
+#       room, as on Agile, and in the last half hour of the window for LAST_TOP_UP_KWH. On Agile
+#       a top-up that could not finish before the price goes up waits. charge_stalled_pct: where
+#       the battery stopped taking a charge counts as full. No sum on Flux changes.
 # 3.22 - ON AGILE A FULL BATTERY IS TOPPED UP ONLY WHEN IT HAS ROOM for AGILE_TOP_UP_KWH. A dull
 #       day is short by more than the battery holds, so a one-minute charge began every ten.
 # 3.21 - ON AGILE, 6AM TO 4PM, THE REST OF TODAY COMES FIRST (rest_of_today) and tomorrow waits
@@ -490,6 +495,10 @@ AGILE_PEAK_HOUR = 16
 # Agile, once full, it is topped up only when it has room for this much (kWh).
 FULL_BATTERY_PCT = 98.0
 AGILE_TOP_UP_KWH = 2.0
+# 3.23: the same on Go, Intelligent Go and Intelligent Flux. In the last half hour
+# of their cheap window this much is enough: what is not bought by then is bought dearer.
+LAST_TOP_UP_KWH  = 0.5
+LAST_TOP_UP_TIME = timedelta(minutes=30)
 
 # v3.10 — hysteresis on the ENGAGE side of the physics gate. The gate asks whether
 # today's remaining solar exceeds the room left in the battery; sitting on that
@@ -912,6 +921,9 @@ class ManagerSnapshot:
     # shortfall is genuinely gone, so a forecast wobble across MIN_IMPORT_KWH cannot
     # flip the plan off and on (26-Sep-2026: 11:24 on, 11:30 off, 11:36 on).
     import_pending:      bool = False
+    # 3.23: the level (%) at which the battery last stopped taking a charge short of 98%,
+    # or None. That is as full as it gets for now. Never set on Flux.
+    charge_stalled_pct:  Optional[float] = None
     # v3.13 — the cheap window belongs to the Flux controller. plugin.py sets this
     # while Flux is armed on a Flux account and, inside the window, only while its
     # own plan is a charge or a hold with nothing outranking it. False on every
@@ -1581,6 +1593,9 @@ class BatteryManager:
             return self._plan_agile_reserve(snapshot, balance)
         if snapshot.current_soc_pct >= snapshot.dawn_target_pct:
             return None
+        if (snapshot.charge_stalled_pct is not None
+                and self._top_up_waits(snapshot, self._full_pct(snapshot), snapshot.now)):
+            return None                 # it takes no more than this
 
         if is_tou:
             # The import planner already lifts SOC above the floor whenever
@@ -1600,7 +1615,7 @@ class BatteryManager:
                 return None
 
         buffer_pct    = snapshot.dawn_target_pct          # default 15%, minimum 15
-        buffer_target = min(buffer_pct + 2.0, 98.0)       # +2% prevents cycling
+        buffer_target = min(buffer_pct + 2.0, self._full_pct(snapshot))  # +2% prevents cycling
         cap_kwh       = snapshot.capacity_kwh
         deficit_kwh   = (buffer_pct - snapshot.current_soc_pct) / 100.0 * cap_kwh
         rate_str      = (f"{snapshot.tariff.today_rate_p:.2f}p/kWh"
@@ -1641,7 +1656,33 @@ class BatteryManager:
     def _target_for(snapshot: ManagerSnapshot, gain_kwh: float) -> float:
         """Executor target SOC for a charge that adds gain_kwh now (+2% anti-cycling)."""
         battery_kwh = snapshot.current_soc_pct / 100.0 * snapshot.capacity_kwh
-        return min(98.0, (battery_kwh + gain_kwh) / max(1.0, snapshot.capacity_kwh) * 100.0 + 2.0)
+        return min(BatteryManager._full_pct(snapshot),
+                   (battery_kwh + gain_kwh) / max(1.0, snapshot.capacity_kwh) * 100.0 + 2.0)
+
+    @staticmethod
+    def _full_pct(snapshot: ManagerSnapshot) -> float:
+        """As full as a charge can make the battery: 98%, or where it stopped taking one."""
+        stalled = snapshot.charge_stalled_pct
+        return FULL_BATTERY_PCT if stalled is None else min(FULL_BATTERY_PCT, float(stalled))
+
+    def _top_up_waits(self, snapshot: ManagerSnapshot, target_soc: float, when: datetime,
+                      last_chance: bool = False) -> bool:
+        """True when the charge is only a top-up of a full battery, and too small to begin.
+
+        A dull day is short by more than the battery holds, so a charge that ended at 98%
+        was wanted again as soon as the battery read a tenth of a per cent less.
+        """
+        if target_soc < self._full_pct(snapshot):
+            return False
+        least = AGILE_TOP_UP_KWH / 2.0 if snapshot.import_pending else AGILE_TOP_UP_KWH
+        if last_chance:
+            least = LAST_TOP_UP_KWH
+        return self._room_at(snapshot, target_soc, when) < least
+
+    def _full_words(self, snapshot: ManagerSnapshot) -> str:
+        return (f"the battery is at {snapshot.current_soc_pct:.0f}%. A charge stops at "
+                f"{self._full_pct(snapshot):.0f}%, so it is topped up when it has room for "
+                f"{AGILE_TOP_UP_KWH:.0f} kWh")
 
     def _plan_agile_reserve(self, snapshot: ManagerSnapshot,
                             balance: SufficiencyBalance):
@@ -2279,7 +2320,8 @@ class BatteryManager:
         Uses cheapest available time window for the active tariff.
         """
         tariff     = snapshot.tariff
-        target_soc = self._household_import_target(snapshot, balance)
+        target_soc = min(self._household_import_target(snapshot, balance),
+                         self._full_pct(snapshot))
 
         # Defensive guard: battery already above target → no import needed.
         # Can occur if viability and snapshot are inconsistent (e.g. forecast race).
@@ -2423,6 +2465,12 @@ class BatteryManager:
         if not snapshot.event_cover_active:
             return None
         target = float(snapshot.event_cover_target_pct)
+        if snapshot.charge_stalled_pct is not None:         # it takes no more than this
+            target = min(target, float(snapshot.charge_stalled_pct))
+            if (float(snapshot.event_cover_target_pct) > target
+                    and (target - snapshot.current_soc_pct) / 100.0 * snapshot.capacity_kwh
+                    < AGILE_TOP_UP_KWH):
+                return None
         if target <= snapshot.current_soc_pct:
             return None
         return Decision(
@@ -2475,6 +2523,24 @@ class BatteryManager:
             if snapshot.flux_owns_cheap_window:
                 return self._leave_cheap_window_to_flux(balance, cheap_start, cheap_end,
                                                         now_open=True)
+            # Go, Intelligent Go and Intelligent Flux. Holding the battery at full to the
+            # end of the window was the other cure, but Intelligent Flux's is 21 hours long.
+            closes = self._next_window_start(now, cheap_end)
+            if (tariff.tariff_key != TARIFF_FLUX
+                    and self._top_up_waits(
+                        snapshot, target_soc, now,
+                        last_chance=(closes is not None
+                                     and closes - now <= LAST_TOP_UP_TIME))):
+                return Decision(
+                    action          = ACTION_SELF_CONSUMPTION,
+                    reason          = (
+                        f"{_refill_word(balance, capital=True)} is short by about "
+                        f"{short_kwh:.0f} kWh, and {self._full_words(snapshot)}, or for "
+                        f"{LAST_TOP_UP_KWH:.1f} kWh in the last half hour before "
+                        f"{_spoken_hm(cheap_end)}"),
+                    dawn_viable     = True,
+                    soc_at_dawn_kwh = balance.battery_at_dawn_kwh,
+                )
             return Decision(
                 action         = ACTION_START_IMPORT,
                 reason         = (
@@ -2831,25 +2897,33 @@ class BatteryManager:
                 dawn_viable     = True,
                 soc_at_dawn_kwh = balance.battery_at_dawn_kwh,
             )
-        # Full, or nearly: the day is short by more than the battery holds, and every
-        # few minutes it had dropped a tenth of a per cent and was charged for a minute.
-        # A battery under its power-cut reserve is never kept waiting.
-        least = AGILE_TOP_UP_KWH / 2.0 if snapshot.import_pending else AGILE_TOP_UP_KWH
-        if (target_soc >= FULL_BATTERY_PCT
-                and self._room_at(snapshot, target_soc, start_dt) < least
-                and (purpose == "tomorrow"
-                     or snapshot.current_soc_pct >= snapshot.dawn_target_pct)):
-            return Decision(
-                action          = ACTION_SELF_CONSUMPTION,
-                reason          = (
-                    f"{_refill_word(balance, capital=True)} is short by "
-                    f"{balance.import_kwh:.1f} kWh, and the battery is at "
-                    f"{snapshot.current_soc_pct:.0f}%. A charge stops at "
-                    f"{FULL_BATTERY_PCT:.0f}%, so it is topped up when it has room for "
-                    f"{AGILE_TOP_UP_KWH:.0f} kWh"),
-                dawn_viable     = True,
-                soc_at_dawn_kwh = balance.battery_at_dawn_kwh,
-            )
+        # Full, or nearly: see _top_up_waits. A battery under its power-cut reserve is never
+        # kept waiting, unless it has shown that it takes no more.
+        if ((purpose == "tomorrow" or snapshot.current_soc_pct >= snapshot.dawn_target_pct
+                or snapshot.charge_stalled_pct is not None)
+                and target_soc >= self._full_pct(snapshot)):
+            if self._top_up_waits(snapshot, target_soc, start_dt):
+                return Decision(
+                    action          = ACTION_SELF_CONSUMPTION,
+                    reason          = (
+                        f"{_refill_word(balance, capital=True)} is short by "
+                        f"{balance.import_kwh:.1f} kWh, and {self._full_words(snapshot)}"),
+                    dawn_viable     = True,
+                    soc_at_dawn_kwh = balance.battery_at_dawn_kwh,
+                )
+            if start_dt <= now and self._top_up_runs_into_dearer(
+                    by_dt, start_dt, now, self._room_at(snapshot, target_soc, now), charge_kw):
+                return Decision(
+                    action          = ACTION_SELF_CONSUMPTION,
+                    reason          = (
+                        f"{_refill_word(balance, capital=True)} is short by "
+                        f"{balance.import_kwh:.1f} kWh, but the battery is at "
+                        f"{snapshot.current_soc_pct:.0f}% and the price goes up at "
+                        f"{self._to_local(start_dt + half).strftime('%H:%M')}, before a "
+                        f"top-up could finish. It waits for a better half hour"),
+                    dawn_viable     = True,
+                    soc_at_dawn_kwh = balance.battery_at_dawn_kwh,
+                )
         if purpose == "reserve":
             head = "Reserve short"
             tail = f" to hold {snapshot.dawn_target_pct:.0f}% at dawn"
@@ -2879,6 +2953,28 @@ class BatteryManager:
             import_kwh     = round(need_grid, 2),
             import_purpose = purpose,
         )
+
+    @staticmethod
+    def _top_up_runs_into_dearer(by_dt, slot_dt: datetime, now: datetime, room_kwh: float,
+                                 charge_kw: float) -> bool:
+        """True when a top-up begun now would run on into a dearer half hour.
+
+        3.23. The planner prices the whole shortfall, and a full battery takes only what it
+        has room for, so a 2 kWh top-up could begin at 6:27am at the 6am price and be bought
+        at the 6:30 one. Only for what fits in half an hour: a bigger charge is a real one,
+        and its block has been priced. On real prices, 1 October to 22 December 2026, it is
+        cheaper than beginning at once; beginning early, to be done in time, was dearer.
+        Not in the last half hour before the peak: that charge is stopped at 4pm, and what
+        it buys is wanted straight away.
+        """
+        half = timedelta(minutes=30)
+        end  = _to_london(slot_dt + half)
+        if (end.hour, end.minute) == (AGILE_PEAK_HOUR, 0):
+            return False
+        after = by_dt.get(slot_dt + half)
+        if after is None or after <= by_dt[slot_dt] or room_kwh > charge_kw * 0.5:
+            return False
+        return room_kwh / charge_kw > (slot_dt + half - now) / timedelta(hours=1)
 
     def _room_at(self, snapshot: ManagerSnapshot, target_soc: float, when: datetime) -> float:
         """kWh the battery could take at that time, before it reaches target_soc."""

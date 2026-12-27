@@ -158,9 +158,10 @@
 #              Claude Opus 5.6 (5.155.2 - on Agile the rest of today is planned first, and tomorrow waits for its prices);
 #              Claude Opus 5.6 (5.155.3 - on Agile a full battery is topped up only when it has room for 2 kWh);
 #              Claude Opus 5.6 (5.156.0 - Octopus's closed bills, read once a day, at /api/bills);
-#              Claude Opus 5.6 (5.157.0 - what the inverter uses itself, measured; for show only)
+#              Claude Opus 5.6 (5.157.0 - what the inverter uses itself, measured; for show only);
+#              Claude Opus 5.6 (5.157.1 - three charging faults on Go, the Intelligent tariffs and Agile)
 # Date:        27-12-2026 UK
-# Version:     5.157.0
+# Version:     5.157.1
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of
@@ -414,7 +415,7 @@ from battery_manager  import (
     ACTION_SELF_CONSUMPTION, ACTION_START_IMPORT, ACTION_STOP_IMPORT,
     ACTION_SCHEDULE_IMPORT, ACTION_START_EXPORT, ACTION_STOP_EXPORT,
     ACTION_VPP_EXPORT, ACTION_SAVING_SESSION, ACTION_HAPPY_HOUR_IMPORT,
-    AGILE_MORNING_HOUR, AGILE_PEAK_HOUR,  # noqa: F401  (used by the methods in plugin_import.py)
+    AGILE_PEAK_HOUR,  # noqa: F401  (used by the methods in plugin_import.py)
     HAPPY_HOUR_FAIR_USE_KWH,  # noqa: F401  (used by the methods in plugin_events.py)
     CHEAP_WINDOW_PURPOSE,  # noqa: F401  (used by the methods in plugin_manager.py)
     ACTION_SOLAR_OVERFLOW, FLOOD_PREV_SOC_THRESHOLD_PCT, FLOOD_PREV_TARGET_PCT,

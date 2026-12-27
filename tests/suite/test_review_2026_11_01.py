@@ -347,20 +347,19 @@ class TestImportWindowEnd(unittest.TestCase):
         for now, end in ((datetime(2026, 12, 21, 15, 0, tzinfo=timezone.utc),
                           datetime(2026, 12, 21, 16, 0, tzinfo=timezone.utc)),
                          (datetime(2026, 7, 1, 5, 0, tzinfo=timezone.utc),      # 06:00 BST
-                          datetime(2026, 7, 1, 15, 0, tzinfo=timezone.utc))):
+                          datetime(2026, 7, 1, 15, 0, tzinfo=timezone.utc)),
+                         # 5.157.1: one begun by night or in the evening as well
+                         (datetime(2026, 12, 21, 5, 59, tzinfo=timezone.utc),
+                          datetime(2026, 12, 21, 16, 0, tzinfo=timezone.utc)),
+                         (datetime(2026, 12, 21, 16, 0, tzinfo=timezone.utc),
+                          datetime(2026, 12, 22, 16, 0, tzinfo=timezone.utc))):
             self.assertEqual(p._import_window_end_utc(now), end)
-        for now in (datetime(2026, 12, 21, 16, 0, tzinfo=timezone.utc),
-                    datetime(2026, 12, 21, 5, 59, tzinfo=timezone.utc)):
-            self.assertIsNone(p._import_window_end_utc(now), now)
 
-    def test_outside_the_window_or_on_agile_at_night_there_is_no_end(self):
+    def test_outside_the_window_there_is_no_end(self):
         p = _mk()
         p._build_tariff_data = lambda: _tariff()
         self.assertIsNone(p._import_window_end_utc(
             datetime(2026, 11, 2, 12, 0, tzinfo=timezone.utc)))
-        p._build_tariff_data = lambda: _tariff(TARIFF_AGILE, None, None)
-        self.assertIsNone(p._import_window_end_utc(
-            datetime(2026, 11, 2, 3, 0, tzinfo=timezone.utc)))
 
 
 class TestImportStopsAtItsWindowEnd(unittest.TestCase):

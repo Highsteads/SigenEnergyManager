@@ -21,6 +21,14 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.157.1 - 27 December 2026
+
+`battery_manager.py` 3.23. (1) `_top_up_waits`, the rule 5.155.3 gave Agile, now holds in `_plan_tou_import` too, except on Flux: at the cap a charge waits for `AGILE_TOP_UP_KWH`, or `LAST_TOP_UP_KWH` in the last half hour of the window. Holding the battery at full to the end of the window was the other cure. It was not taken because Intelligent Flux's window is 21 hours long. Over 1 October to 22 December 2026, in steps of two minutes with a made-up house, the most charges in a day fall from 54 to 2 on Go and 213 to 8 on Intelligent Flux. The 82 days cost about 30p more on Go and £3 to £6 more on Intelligent Flux, in charging losses. (2) `_top_up_runs_into_dearer`: on Agile a top-up of a full battery waits when it could not finish before a dearer half hour, except just before 4pm. On the real prices it is a few pence cheaper. Beginning early, to be done in time, was dearer.
+
+`plugin_import.py`: `_import_has_stalled` ends a charge whose level has not risen by 0.1% in half an hour (0.5% from 90% up, where a trickle is a stop too), on every known tariff but Flux. From 90% up that level then counts as full for a day, or until the battery goes higher (`charge_stalled_pct`). Lower down it is a fault, with one warning a day, and the charge is planned again. An Agile charge begun by night now ends at the next 4pm, as one begun by day did.
+
+16,000 random situations on Flux and 18 whole days, old code against new, gave no difference.
+
 ## v5.157.0 - 27 December 2026
 
 `sigenergy_modbus.py` 1.27 reads 30031 to 30038 as one block (the inverter's AC output, reactive power, PV, battery) where it read 30035 to 30038, so there is no extra transaction. `inverter_loss_w` is PV - battery - output, and goes out as the state `inverterLossWatts`, -1 on a poll without it. Eight readings before dawn on 27 December gave 158 to 190 W, as a week of records had (house less every meter).

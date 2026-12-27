@@ -738,6 +738,7 @@ class ManagerMixin:
             wear_p_per_kwh     = self._wear_p_per_kwh(),
             import_pending     = bool(self.store.get("import_active")
                                       or self.store.get("import_scheduled_time") is not None),
+            charge_stalled_pct = self._charge_stalled_pct(),
             flux_owns_cheap_window = self._flux_owns_cheap_window(),
             # 5.130.0: the agreed overnight minimum, from the same function Flux uses.
             cheap_window_min_pct   = self._cheap_window_minimum_pct(),
@@ -1466,6 +1467,8 @@ class ManagerMixin:
                 self._restore_import_cutoff()
                 self.store["import_active"]      = False
                 self.store["import_target_soc"]  = 0.0
+            elif self._import_has_stalled(current_soc):
+                self._stop_stalled_import(current_soc)
 
     def _set_flood_prev_target(self, target_soc_pct):
         """Set or clear flood-prevention target SOC, persisted to pluginPrefs.

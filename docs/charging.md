@@ -36,6 +36,10 @@ If the battery runs out before the cheap hours arrive, the house simply draws fr
 
 The reserve is topped up in the cheap hours too, never at the day rate.
 
+On Go, Intelligent Go and Intelligent Flux, a battery that has been charged to 98% is topped up only when the house has made room for about 2 kWh, or for half a kWh in the last half hour of the cheap hours.
+
+If the battery stops taking a charge before it reaches its target, the charge ends after half an hour. This is so on every tariff but Flux, whose charge ends with its cheap hours. Near full, the level it reached is taken as full for a day. Lower down, the plugin says so in the Event Log and plans the charge again.
+
 ### Before a dear peak
 
 Flux charges its dearest price between 4pm and 7pm. When the battery will not last through that peak, the plugin buys at the day rate, before 4pm, just enough to carry the house through it — but only when that works out cheaper than buying in the peak, once the loss of charging and a charge for battery wear are counted. The rest of tomorrow's need still waits for the cheap hours. On a day it has bought at the day rate, the plugin does not sell from the battery in the peak, because buying at the day rate and selling at the peak rate gains nothing once the losses are paid.
@@ -50,9 +54,9 @@ Agile's price changes every half hour. When tomorrow will fall short, the plugin
 
 From 6am to 4pm it looks after the rest of today first. If the battery and the sun to come will not last until midnight, it charges at the cheapest time before 4pm, when the dear evening hours begin, as long as that costs less than the hours it would save you buying. Tomorrow waits until its prices are out, at about 4pm, unless the afternoon is as cheap as the cheapest part of the night before. If the battery is due to fall below its power-cut reserve, it is still charged before the sun takes over.
 
-After a very dull day tomorrow can need more than the battery holds. Once it is charged to 98%, it is topped up only when the house has made room for about 2 kWh, not every few minutes.
+After a very dull day tomorrow can need more than the battery holds. Once it is charged to 98%, it is topped up only when the house has made room for about 2 kWh, not every few minutes. A top-up that could not finish before the price goes up waits for a better half hour.
 
-A charge begun in the daytime stops at 4pm, even if the battery is cold and has not taken all of it.
+A charge stops at 4pm, even if the battery is cold and has not taken all of it.
 
 It buys the reserve the same way, in the cheapest run of half hours before dawn, so the battery still holds the reserve when the sun comes up.
 

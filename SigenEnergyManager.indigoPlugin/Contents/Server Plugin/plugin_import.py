@@ -503,6 +503,7 @@ class ImportControlMixin:
             self.store["import_until"]          = None
             self.store["import_ems_mode"]       = EMS_CHARGE_PV_FIRST
             self.store["import_power_w"]        = int(power_w)
+            self.store["import_rise"]           = None      # see _import_has_stalled
             self.store["pv_first_short_passes"] = 0
             self.store["solar_overflow_active"]       = False
             self.store["solar_overflow_charge_cap_w"] = 0
@@ -847,9 +848,9 @@ class ImportControlMixin:
         """When a manager grid import started NOW must stop: the end of the
         time-of-use cheap window it started in (5.141.0), or None.
 
-        On Agile a charge begun between 6am and 4pm stops at 4pm, when the evening peak
-        begins (5.155.2): a cold battery takes a slow charge, which ran on into it. The
-        manager then decides afresh.
+        On Agile a charge stops at the next 4pm, when the evening peak begins (5.155.2,
+        and since 5.157.1 one begun by night as well): a cold battery takes a slow charge,
+        which ran on into it. The manager then decides afresh.
 
         None for Tracker and Flexible, which have no single window, and for
         an import started outside the window (an Axle cover bought at the day rate
@@ -860,9 +861,8 @@ class ImportControlMixin:
             tariff = self._build_tariff_data()
             if tariff.tariff_key == TARIFF_AGILE:
                 here = now_utc.astimezone(_london_tz())
-                if not AGILE_MORNING_HOUR <= here.hour < AGILE_PEAK_HOUR:
-                    return None
-                peak = _london_localise(datetime.combine(here.date(), dtime(AGILE_PEAK_HOUR)))
+                day  = here.date() + timedelta(days=1 if here.hour >= AGILE_PEAK_HOUR else 0)
+                peak = _london_localise(datetime.combine(day, dtime(AGILE_PEAK_HOUR)))
                 return peak.astimezone(timezone.utc) if peak else None
             if tariff.tariff_key not in (TARIFF_GO, TARIFF_FLUX, TARIFF_IGO, TARIFF_IFLUX):
                 return None
@@ -916,6 +916,71 @@ class ImportControlMixin:
         log(f"[Manager] Grid import stopped: its cheap window closed at "
             f"{_local_time(until)} with the battery at {soc:.0f}% of a {target:.0f}% target")
         return True
+
+    # 5.157.1: how long a charge may go without the battery's level rising, how long that
+    # level is then taken for full, and the lowest one that is.
+    IMPORT_STALL_S      = 30 * 60
+    CHARGE_STALLED_S    = 24 * 3600
+    CHARGE_STALLED_FULL = 90.0
+
+    def _import_has_stalled(self, soc):
+        """True when a running charge has all but stopped raising the level for half an hour.
+
+        A charge used to end only at its target, so a battery that stopped taking one at
+        96% of 98% kept the house on the grid, on Agile through the 4pm peak. Not on Flux,
+        whose charges all have an end of their own, nor with an unknown tariff.
+        """
+        now = time.time()
+        if (not (self.modbus and self.modbus.connected) or not soc
+                or self._build_tariff_data().tariff_key not in (
+                    TARIFF_AGILE, TARIFF_TRACKER, TARIFF_FLEXIBLE,
+                    TARIFF_GO, TARIFF_IGO, TARIFF_IFLUX)):
+            self.store["import_rise"] = None
+            return False
+        level, since, seen = self.store.get("import_rise") or (0.0, now, now)
+        # A gap in the readings says nothing about the battery: start the clock again. Near
+        # full a trickle is a stop too: half a per cent in half an hour is about 350 W.
+        step = 0.49 if soc >= self.CHARGE_STALLED_FULL else 0.09
+        if soc >= level + step or now - seen > 300:
+            level, since = soc, now
+        self.store["import_rise"] = (level, since, now)
+        return now - since >= self.IMPORT_STALL_S
+
+    def _stop_stalled_import(self, soc):
+        """End a charge that the battery has stopped taking. The manager plans again."""
+        target = float(self.store.get("import_target_soc") or 0.0)
+        # A level that has fallen is a fault, not a full battery.
+        level  = (self.store.get("import_rise") or (soc,))[0]
+        full   = soc >= self.CHARGE_STALLED_FULL and soc >= level - 0.2
+        if full:
+            self.store["charge_stalled"] = (soc, time.time())
+        self._hand_back_confirmed("the end of a charge that had stopped rising")
+        self._restore_import_cutoff()
+        self.store["import_active"]     = False
+        self.store["import_target_soc"] = 0.0
+        self.store["import_until"]      = None
+        self.store["import_rise"]       = None
+        today  = _local_today_str()
+        repeat = self.store.get("import_stall_warned") == today
+        if not full:
+            self.store["import_stall_warned"] = today
+        log(f"[Manager] Grid import stopped: the battery has stayed at about {soc:.1f}% for half "
+            f"an hour, short of its {target:.0f}% target. "
+            + ("It is taken as full there for a day" if full
+               else "The manager will plan the charge again"),
+            level="INFO" if full or repeat else "WARNING")
+
+    def _charge_stalled_pct(self):
+        """The level the battery is taken as full at after a stalled charge, or None."""
+        level, when = self.store.get("charge_stalled") or (None, 0.0)
+        if level is None:
+            return None
+        soc = float(self.latest_inverter_data.get("batterySoc", 0.0) or 0.0)
+        if (time.time() - when > self.CHARGE_STALLED_S or soc > level + 0.5
+                or self._build_tariff_data().tariff_key == TARIFF_FLUX):
+            self.store["charge_stalled"] = None
+            return None
+        return level
 
     def _check_scheduled_import_impl(self):
         """Check if a scheduled import time has arrived."""
