@@ -2,8 +2,8 @@
 # -*- coding: utf-8 -*-
 # Filename:    plugin_accounting.py
 # Description: The energy accounting, daily history, costs and saved-totals methods of the Plugin class, moved out of plugin.py unchanged.
-# Author:      CliveS & Claude Sonnet 5.5
-# Date:        04-12-2026
+# Author:      CliveS & Claude Sonnet 5.5; Claude Opus 5.6 (5.157.2)
+# Date:        28-12-2026
 # Version:     1.0
 
 """The energy accounting, daily history, costs and saved-totals methods of the Plugin class, moved out of plugin.py unchanged.
@@ -2584,6 +2584,8 @@ class AccountingMixin:
         try:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
+            # First, so that a bad field further down cannot cost the export hold.
+            self._reseed_power_cut_hold(data, path)
             # Storm state is restored regardless of day (a warning can span midnight),
             # so a restart during an active warning won't re-send the Pushover.
             if data.get("storm_alerted_level"):
@@ -2704,12 +2706,6 @@ class AccountingMixin:
                         self.store["export_active"] = True
                     self.logger.debug(
                         f"VPP {_vpp_state} window restored from accumulators (crash-safe copy)")
-            _prt = data.get("power_restored_time")
-            if _prt and not self.pluginPrefs.get("powerRestoredTime", ""):
-                # _resolve_export_lockout reads the PREF — reseed it so the
-                # 4h lockout survives a non-graceful stop. It self-expires.
-                self.pluginPrefs["powerRestoredTime"]  = _prt
-                self.store["power_cut_lockout_active"] = True
             # v5.89.0: the anchor object, restored regardless of day — it carries
             # its own dates and prunes what is stale itself.
             _de = data.get("daily_energy")

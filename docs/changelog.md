@@ -7,6 +7,11 @@ nav_order: 9
 
 The newest version is at the top. A fuller, technical record of the recent versions is in the [developer changelog](plugin-changelog.md).
 
+## 5.157.2 - 28 December 2026
+
+- **The four-hour hold after a power cut is no longer lost.** After a cut, the battery sells nothing for four hours in case there is another. The time of the cut is saved in two places, and if they disagreed, after a second cut and a crash, the older one could win and selling could start again. Now the newest one wins.
+- **Free hours already used today are counted.** When the plugin worked out how many Happy Hours it could still book, it forgot the ones that had finished, so in the afternoon it could ask Octopus for a third. Now they count towards the two a day and two a weekend.
+
 ## 5.157.1 - 27 December 2026
 
 Three charging faults on tariffs other than Octopus Flux. **Nothing changes on Flux.** On Go, Intelligent Go and Intelligent Flux, a full battery began a charge of a minute or so again and again through the cheap hours. It now waits until there is room for 2 units, or for half a unit in the last half hour, so it still ends the cheap hours all but full. On every tariff but Flux, a charge that the battery has stopped taking now ends after half an hour, where it could keep the house on the grid for hours, and on Agile no charge runs past 4pm. On Agile, a small top-up that could not finish before the price goes up now waits for a better half hour. All three were seen in the checks of 5.155.3 and never here, because this house is on Flux.

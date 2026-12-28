@@ -2,8 +2,8 @@
 # -*- coding: utf-8 -*-
 # Filename:    plugin_resilience.py
 # Description: The storm, power-cut and export-lockout methods of the Plugin class, moved out of plugin.py unchanged.
-# Author:      CliveS & Claude Sonnet 5.5
-# Date:        04-12-2026
+# Author:      CliveS & Claude Sonnet 5.5; Claude Opus 5.6 (5.157.2)
+# Date:        28-12-2026
 # Version:     1.0
 
 """The storm, power-cut and export-lockout methods of the Plugin class, moved out of plugin.py unchanged.
@@ -57,6 +57,60 @@ class ResilienceMixin:
             return None
         return max(self._storm_export_release_pct(),
                    STORM_SOC_YELLOW if level == "yellow" else STORM_SOC_AMBER)
+
+    def _newest_power_restore(self, *saved):
+        """The latest of the `saved` grid-restored times, or "" when none can be read.
+
+        A blank is skipped, and a value that is not a time is skipped with a warning.
+        No time zone means UTC, as the window reads it. A time still to come counts as
+        now: the Mac may have started with its clock behind, so the hold runs its full
+        length from this start, and no longer however far ahead the time was.
+        """
+        now    = datetime.now(timezone.utc)
+        newest = None
+        for text in saved:
+            if not text:
+                continue
+            try:
+                when = datetime.fromisoformat(text)
+                if when.tzinfo is None:
+                    when = when.replace(tzinfo=timezone.utc)
+                ahead = when > now
+            except (ValueError, TypeError, OverflowError) as exc:
+                log(f"[PowerCut] Ignoring a saved grid-restored time, {text!r}: {exc}",
+                    level="WARNING")
+                continue
+            if ahead:
+                log(f"[PowerCut] The saved grid-restored time {text} is ahead of this "
+                    f"Mac's clock, so it is counted as now", level="WARNING")
+                when, text = now, now.isoformat()
+            if newest is None or when > newest[0]:
+                newest = (when, text)
+        return newest[1] if newest else ""
+
+    def _reseed_power_cut_hold(self, data, path):
+        """Settle the grid-restored time at startup, from the pref and the saved file.
+
+        _resolve_export_lockout reads the PREF, so it is reseeded here and the hold
+        survives a non-graceful stop. After one, the pref on disk can be an EARLIER
+        cut's, so the newest usable time wins. Whichever copy differs is written to
+        disk now: a time counted as now must be found there by the next start, or each
+        restart would begin the four hours again. `data` is the file as just read, so
+        writing it back changes that one field.
+        """
+        restored = self._newest_power_restore(self.pluginPrefs.get("powerRestoredTime", ""),
+                                              data.get("power_restored_time"))
+        if restored != self.pluginPrefs.get("powerRestoredTime", ""):
+            self.pluginPrefs["powerRestoredTime"]  = restored
+            self.store["power_cut_lockout_active"] = self._power_cut_window_active()
+            _save_prefs_now(self, "The time the grid came back")
+        if restored != (data.get("power_restored_time") or ""):
+            data["power_restored_time"] = restored
+            try:
+                _atomic_write_json(path, data)
+            except Exception as exc:                            # noqa: BLE001
+                log(f"[PowerCut] Could not write the grid-restored time to {path}: {exc}",
+                    level="WARNING")
 
     def _power_cut_window_active(self):
         """True while inside the POWER_CUT_LOCKOUT_HOURS window after a restore.

@@ -482,6 +482,7 @@ class TestPluginWiring(unittest.TestCase):
             json.dump(saved, fh)
         q = plugin.Plugin.__new__(plugin.Plugin)
         q.logger = MagicMock()
+        q.pluginPrefs = {}
         q.store  = {"day_shapes_announced": []}
         q._get_data_dir = lambda: self.tmp
         q._load_accumulators()

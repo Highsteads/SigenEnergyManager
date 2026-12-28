@@ -4,8 +4,8 @@
 # Description: Decides which Octopus Weekend Happy Hour slots to book, and says so
 #              in plain English. Pure: slots, tokens, a solar forecast, the house
 #              profile and the battery in; a booking plan and its messages out.
-# Author:      CliveS & Claude Opus 5.5
-# Date:        10-11-2026 (1.4, Claude Fable 5.2); 29-11-2026 (1.5, Claude Opus 5.5)
+# Author:      CliveS & Claude Opus 5.5; Claude Opus 5.6 (5.157.2)
+# Date:        28-12-2026 (1.4, Claude Fable 5.2); 29-11-2026 (1.5, Claude Opus 5.5)
 # Version:     1.5  (SigenEnergyManager 5.150.0: the hours are chosen by the battery's free
 #              energy plus the house's own load in them, so the Sunday wash and roast count;
 #              whether to book is still the battery's figure)
@@ -194,15 +194,19 @@ def free_energy_kwh(site, house, pv, slots, day, tz, per_hour_kwh,
 
 def plan_day(*, day, slots, tokens, tokens_per_hour, now, tz, site, house, pv,
              per_hour_kwh, scheme_end, refused=(), start_kwh=None,
-             min_useful_kwh=MIN_USEFUL_KWH_PER_HOUR, weekend_booked=0):
+             min_useful_kwh=MIN_USEFUL_KWH_PER_HOUR, weekend_booked=0, used_today=0):
     """What to book on one day's slots. Pure; nothing here touches the account.
 
     `weekend_booked` is the hours already booked on the OTHER day of the same
     weekend. Octopus allow two a weekend, and from 1 November 2026 a weekend can
     have Saturday slots as well as Sunday ones, so a day's room is shared.
 
+    `used_today` is the booked hours of this day that have already ended. `slots`
+    holds only those still to come, so without it two used hours look like none.
+
     Order of thought:
-      1. room — two hours a day and two a weekend at most, less any already booked;
+      1. room — two hours a day and two a weekend at most, less any already booked
+         or used;
       2. tokens — whole hours only, and none at all if Octopus did not say;
       3. which slots can still be booked — not full, not refused before, and
          more than five minutes from starting;
@@ -218,8 +222,9 @@ def plan_day(*, day, slots, tokens, tokens_per_hour, now, tz, site, house, pv,
     plan   = BookingPlan(day=day, outcome="", booked=booked, tokens=tokens,
                          tokens_per_hour=int(tokens_per_hour or 0), sundays_after=after)
 
-    room = min(MAX_HOURS_PER_DAY - len(booked),
-               MAX_HOURS_PER_WEEKEND - len(booked) - max(0, int(weekend_booked or 0)))
+    taken = len(booked) + max(0, int(used_today or 0))
+    room  = min(MAX_HOURS_PER_DAY - taken,
+                MAX_HOURS_PER_WEEKEND - taken - max(0, int(weekend_booked or 0)))
     if room <= 0:
         return replace(plan, outcome=DAY_FULL)
     if not tokens_per_hour or int(tokens_per_hour) <= 0:

@@ -2,7 +2,7 @@
 
 **Runs a Sigenergy solar battery from Indigo, so the house buys as little from the grid as it can.**
 
-**Version:** 5.157.1 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
+**Version:** 5.157.2 | **Author:** CliveS & Claude | **Needs:** Indigo 2025.2 or later and a Sigenergy inverter
 
 **[Read the full guide](https://highsteads.github.io/SigenEnergyManager/)** — setting up, how it decides what the battery does, and what to do when something goes wrong.
 
@@ -54,6 +54,8 @@ My [Dashboards plugin](https://github.com/Highsteads/Dashboards) reads this plug
 The [full guide](https://highsteads.github.io/SigenEnergyManager/) goes through each step, explains every setting, and covers what to do if something does not work.
 
 ## What's new
+
+**5.157.2 (28 December 2026)** - Two faults mended. After a second power cut and a crash, the plugin now remembers the latest cut, so the four-hour hold on selling is kept. Free hours already used today now count towards Octopus's limit of two a day and two a weekend, so it no longer tries to book a third. No other decision changes.
 
 **5.157.1 (27 December 2026)** - Three charging faults on tariffs other than Octopus Flux. **Nothing changes on Flux.** On Go, Intelligent Go and Intelligent Flux, a full battery began a charge of a minute or so again and again through the cheap hours. It now waits until there is room for 2 units, or for half a unit in the last half hour, so it still ends the cheap hours all but full. On every tariff but Flux, a charge that the battery has stopped taking now ends after half an hour, where it could keep the house on the grid for hours, and on Agile no charge runs past 4pm. On Agile, a small top-up that could not finish before the price goes up now waits for a better half hour.
 

@@ -5,7 +5,7 @@
 #              Sigenergy solar/battery systems. Replaces SigenergySolar v3.1.
 #              Core philosophy: never import from grid unless battery cannot
 #              reach next-day solar at minimum SOC. Export to prevent 100% cap.
-# Author:      CliveS & Claude Fable 5 (5.67.0); Claude Opus 5 (5.68-5.69, 5.71.1,
+# Author:      CliveS & Claude Fable 5 (5.67.0); Claude Opus 5 (5.68-5.69, 5.71.1,; Claude Opus 5.6 (5.157.2)
 #              5.72.0, 5.75.0, 5.78.0-5.78.1); Claude Sonnet 5 (5.80.0); Claude Opus 5 (5.80.1, 5.81.0-5.88.0);
 #              Claude Fable 5.1 (5.89.0-5.90.2); Claude Opus 5 (5.91.0-5.99.2); Claude Sonnet 5 (5.99.3);
 #              Claude Fable 5.1 (5.100.0-5.101.0); Claude Opus 5 (5.102.0, 5.103.0, 5.104.0-5.108.0);
@@ -160,8 +160,8 @@
 #              Claude Opus 5.6 (5.156.0 - Octopus's closed bills, read once a day, at /api/bills);
 #              Claude Opus 5.6 (5.157.0 - what the inverter uses itself, measured; for show only);
 #              Claude Opus 5.6 (5.157.1 - three charging faults on Go, the Intelligent tariffs and Agile)
-# Date:        27-12-2026 UK
-# Version:     5.157.1
+# Date:        28-12-2026 UK
+# Version:     5.157.2
 #
 # CHANGELOG: docs/plugin-changelog.md
 #   The full technical history used to live here and had reached 2,002 lines - 17.4% of

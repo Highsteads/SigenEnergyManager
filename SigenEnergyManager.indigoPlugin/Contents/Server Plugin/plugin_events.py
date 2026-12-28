@@ -2,8 +2,8 @@
 # -*- coding: utf-8 -*-
 # Filename:    plugin_events.py
 # Description: The Octopus Happy Hour, Saving Sessions and free-hour methods of the Plugin class, moved out of plugin.py unchanged.
-# Author:      CliveS & Claude Sonnet 5.5
-# Date:        04-12-2026
+# Author:      CliveS & Claude Sonnet 5.5; Claude Opus 5.6 (5.157.2)
+# Date:        28-12-2026
 # Version:     1.0
 
 """The Octopus Happy Hour, Saving Sessions and free-hour methods of the Plugin class, moved out of plugin.py unchanged.
@@ -451,6 +451,23 @@ class OctopusEventsMixin:
                 n += 1
         return n
 
+    def _happy_hour_used_on(self, data, day, now_utc, tz):
+        """Booked hours of `day` that have already ended.
+
+        _happy_hour_slots_by_day leaves ended slots out, being no longer a choice,
+        but they still count against the two a day and two a weekend.
+        """
+        n = 0
+        for e in data.get("events") or []:
+            if e.get("direction") != SAVING_SESSION_HAPPY_HOUR or not e.get("joined"):
+                continue
+            start, end = e.get("start_at"), e.get("end_at")
+            if not start or not end or end > now_utc or not self._saving_session_for_us(e):
+                continue
+            if start.astimezone(tz).date() == day:
+                n += 1
+        return n
+
     def _auto_book_happy_hours(self, data, now_utc):
         """Book Weekend Happy Hour slots, if the owner asked us to. v5.112.0.
 
@@ -528,7 +545,8 @@ class OctopusEventsMixin:
                     house=house, pv=pv, per_hour_kwh=per_hour,
                     scheme_end=HAPPY_HOUR_SCHEME_END, refused=refused,
                     start_kwh=start_kwh,
-                    weekend_booked=self._happy_hour_weekend_booked(data, day, tz))
+                    weekend_booked=self._happy_hour_weekend_booked(data, day, tz),
+                    used_today=self._happy_hour_used_on(data, day, now_utc, tz))
             except Exception as exc:                                # noqa: BLE001
                 log(f"[HappyHour] Could not work out a booking for {day:%a %d %b}: "
                     f"{exc}", level="WARNING")

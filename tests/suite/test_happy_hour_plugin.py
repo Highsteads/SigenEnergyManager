@@ -242,6 +242,53 @@ class TestAutoBooking(unittest.TestCase):
         self.assertEqual(p._happy_hour_weekend_booked(data, SUNDAY + timedelta(days=1),
                                                       LONDON), 0)
 
+    def _on_the_day(self, now_h, now_m, joined, hours=(10, 11, 14, 15), day=SUNDAY, extra=()):
+        """What is booked by a poll on the day itself, dull, with tokens in hand."""
+        p   = _mk(pv_kwh=8.0, day=day)
+        now = datetime(day.year, day.month, day.day, now_h, now_m, tzinfo=LONDON)
+        p._auto_book_happy_hours(
+            {"token_balance": 7,
+             "events": _slot_events(day=day, hours=hours, joined=joined) + list(extra)},
+            now.astimezone(timezone.utc))
+        return _booked_codes(p)
+
+    def test_two_finished_hours_fill_the_day(self):
+        """Two hours used by midday: the afternoon poll must not ask for a third."""
+        for day in (SUNDAY, datetime(2026, 11, 29).date()):     # summer and winter time
+            with self.subTest(day=day):
+                self.assertEqual(self._on_the_day(12, 30, (10, 11), day=day), [])
+
+    def test_one_finished_hour_leaves_room_for_one(self):
+        self.assertEqual(len(self._on_the_day(12, 30, (11,))), 1)
+
+    def test_a_finished_hour_and_one_to_come_fill_the_day(self):
+        self.assertEqual(self._on_the_day(12, 30, (11, 14)), [])
+
+    def test_an_hour_under_way_is_counted_once(self):
+        self.assertEqual(len(self._on_the_day(11, 30, (11,))), 1)
+
+    def test_a_finished_hour_nobody_booked_takes_no_room(self):
+        self.assertEqual(self._on_the_day(12, 30, ()), ["EVENT_14", "EVENT_15"])
+
+    def test_a_finished_hour_counts_with_the_other_day_of_the_weekend(self):
+        """One on Saturday and one finished this morning are the weekend's two."""
+        sat = [dict(e, id=7000, code="SAT") for e in
+               _slot_events(day=SUNDAY - timedelta(days=1), hours=(12,), joined=(12,))]
+        self.assertEqual(self._on_the_day(12, 30, (11,), extra=sat), [])
+
+    def test_hours_used_today_take_nothing_from_another_day(self):
+        """Two used on Saturday are the weekend's count for Sunday, not Saturday's twice;
+        a slot a week later keeps its full room."""
+        nxt = SUNDAY + timedelta(days=7)
+        p   = _mk(pv_kwh=8.0, day=nxt)
+        now = datetime(2026, 9, 27, 12, 30, tzinfo=LONDON).astimezone(timezone.utc)
+        later = [dict(e, id=8000 + i, code=f"NEXT_{i}")
+                 for i, e in enumerate(_slot_events(day=nxt, hours=(13, 14)))]
+        p._auto_book_happy_hours(
+            {"token_balance": 7, "events": _slot_events(joined=(11, 12), hours=(11, 12)) + later},
+            now)
+        self.assertEqual(_booked_codes(p), ["NEXT_0", "NEXT_1"])
+
     def test_slots_after_the_scheme_are_never_booked(self):
         after = datetime(2027, 2, 14, tzinfo=LONDON).date()
         now   = datetime(2027, 2, 11, 14, 0, tzinfo=LONDON).astimezone(timezone.utc)
@@ -342,6 +389,7 @@ class TestItSurvivesARestart(unittest.TestCase):
 
         q = plugin.Plugin.__new__(plugin.Plugin)
         q.logger = MagicMock()
+        q.pluginPrefs = {}
         q.store  = {"happy_hour_notes_sent": [], "happy_hour_book_refused": [],
                     "happy_hour_booked_codes": [], "happy_hour_used": {}}
         q._get_data_dir = lambda: d

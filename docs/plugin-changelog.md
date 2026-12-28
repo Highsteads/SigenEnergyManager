@@ -21,6 +21,12 @@ New entries go at the top, as they were kept in the file.
 
 ---
 
+## v5.157.2 - 28 December 2026
+
+- **The power-cut hold.** The restoration time is kept in the prefs and in accumulators.json. At startup the pref won, even when an older one had been left there by a crash after a second cut, so the four-hour hold could be missed. `_newest_power_restore` now takes the newest valid time and the loader puts it in the pref, straight after the JSON is read. A time ahead of the clock counts as now and is written back at once.
+- **Happy Hour limits.** `_happy_hour_used_on` counts booked slots that have finished, and `plan_day` takes them off the daily and weekend limits only.
+- Tests: `tests/suite/test_power_cut_hold_restart.py`, and cases in `test_happy_hour_plugin.py`. Old and new decisions compared over 16,000 states and 43,680 bookings: no difference but these faults.
+
 ## v5.157.1 - 27 December 2026
 
 `battery_manager.py` 3.23. (1) `_top_up_waits`, the rule 5.155.3 gave Agile, now holds in `_plan_tou_import` too, except on Flux: at the cap a charge waits for `AGILE_TOP_UP_KWH`, or `LAST_TOP_UP_KWH` in the last half hour of the window. Holding the battery at full to the end of the window was the other cure. It was not taken because Intelligent Flux's window is 21 hours long. Over 1 October to 22 December 2026, in steps of two minutes with a made-up house, the most charges in a day fall from 54 to 2 on Go and 213 to 8 on Intelligent Flux. The 82 days cost about 30p more on Go and £3 to £6 more on Intelligent Flux, in charging losses. (2) `_top_up_runs_into_dearer`: on Agile a top-up of a full battery waits when it could not finish before a dearer half hour, except just before 4pm. On the real prices it is a few pence cheaper. Beginning early, to be done in time, was dearer.
